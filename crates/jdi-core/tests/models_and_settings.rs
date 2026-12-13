@@ -38,7 +38,10 @@ fn test_enum_discriminants_match_v027() {
     assert_eq!(DownloadProtocol::Sftp.as_i32(), 2);
     assert_eq!(DownloadProtocol::Media.as_i32(), 3);
     assert_eq!(DownloadProtocol::Torrent.as_i32(), 4);
-    assert_eq!(DownloadProtocol::try_from(4).unwrap(), DownloadProtocol::Torrent);
+    assert_eq!(
+        DownloadProtocol::try_from(4).unwrap(),
+        DownloadProtocol::Torrent
+    );
     assert!(DownloadProtocol::try_from(99).is_err());
 
     assert_eq!(DownloadStatus::Queued.as_i32(), 0);
@@ -51,7 +54,10 @@ fn test_enum_discriminants_match_v027() {
     assert_eq!(DownloadStatus::Completed.as_i32(), 7);
     assert_eq!(DownloadStatus::Failed.as_i32(), 8);
     assert_eq!(DownloadStatus::Canceled.as_i32(), 9);
-    assert_eq!(DownloadStatus::try_from(7).unwrap(), DownloadStatus::Completed);
+    assert_eq!(
+        DownloadStatus::try_from(7).unwrap(),
+        DownloadStatus::Completed
+    );
 
     assert_eq!(ChunkState::Pending.as_i32(), 0);
     assert_eq!(ChunkState::Active.as_i32(), 1);

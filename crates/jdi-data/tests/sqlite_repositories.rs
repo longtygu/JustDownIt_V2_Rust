@@ -70,7 +70,10 @@ async fn test_migrations_apply_idempotently_and_seed_default_queues() {
     // Idempotent second run must succeed cleanly.
     db.migrate().await.unwrap();
 
-    let queues = SqliteQueueRepository::new(db.clone()).get_all().await.unwrap();
+    let queues = SqliteQueueRepository::new(db.clone())
+        .get_all()
+        .await
+        .unwrap();
     assert_eq!(queues.len(), 2);
     let main = queues.iter().find(|q| q.id == "main").unwrap();
     assert_eq!(main.max_concurrent, 4);
@@ -133,7 +136,10 @@ async fn test_v027_schema_roundtrip_downloads_chunks_logs() {
     assert_eq!(loaded_chunks.len(), 2);
     assert_eq!(loaded_chunks[0].current_offset, 1_048_576);
 
-    dl_repo.append_log("dl-001", "Info", "Started download").await.unwrap();
+    dl_repo
+        .append_log("dl-001", "Info", "Started download")
+        .await
+        .unwrap();
     let logs = dl_repo.get_logs("dl-001", 50).await.unwrap();
     assert_eq!(logs.len(), 1);
     assert_eq!(logs[0].message, "Started download");
@@ -151,7 +157,10 @@ async fn test_v027_schema_roundtrip_downloads_chunks_logs() {
     assert_eq!(rule_repo.get_all().await.unwrap().len(), 1);
 
     settings_repo.set("theme", "Dark").await.unwrap();
-    assert_eq!(settings_repo.get("theme").await.unwrap().as_deref(), Some("Dark"));
+    assert_eq!(
+        settings_repo.get("theme").await.unwrap().as_deref(),
+        Some("Dark")
+    );
 
     // Cascade delete must clear chunks and logs cleanly.
     dl_repo.delete("dl-001").await.unwrap();
@@ -168,7 +177,9 @@ async fn test_concurrent_writers_survive_sqlite_busy() {
 
     let repo = Arc::new(SqliteDownloadRepository::new(db));
     for i in 0..8 {
-        repo.upsert(&sample_download(&format!("dl-c-{i}"))).await.unwrap();
+        repo.upsert(&sample_download(&format!("dl-c-{i}")))
+            .await
+            .unwrap();
     }
 
     let mut handles = Vec::new();
@@ -180,7 +191,9 @@ async fn test_concurrent_writers_survive_sqlite_busy() {
                 repo.update_progress(&id, step * 65_536, DownloadStatus::Downloading)
                     .await
                     .unwrap();
-                repo.append_log(&id, "Debug", &format!("tick {step}")).await.unwrap();
+                repo.append_log(&id, "Debug", &format!("tick {step}"))
+                    .await
+                    .unwrap();
             }
         }));
     }
@@ -206,7 +219,9 @@ async fn test_wal_checkpoint_and_log_pruning() {
     let repo = SqliteDownloadRepository::new(db);
     repo.upsert(&sample_download("dl-log")).await.unwrap();
     for i in 0..25 {
-        repo.append_log("dl-log", "Info", &format!("entry {i}")).await.unwrap();
+        repo.append_log("dl-log", "Info", &format!("entry {i}"))
+            .await
+            .unwrap();
     }
 
     let pruned = repo.prune_old_logs(10).await.unwrap();

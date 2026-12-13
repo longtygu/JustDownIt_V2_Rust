@@ -141,9 +141,8 @@ pub async fn migrate(db: &SqliteDatabase) -> Result<()> {
         if !applied.contains(&2) {
             let columns: HashSet<String> = {
                 let mut stmt = tx.prepare("SELECT name FROM pragma_table_info('downloads');")?;
-                let rows = stmt.query_map([], |row| {
-                    row.get::<_, String>(0).map(|s| s.to_lowercase())
-                })?;
+                let rows =
+                    stmt.query_map([], |row| row.get::<_, String>(0).map(|s| s.to_lowercase()))?;
                 rows.collect::<std::result::Result<HashSet<_>, _>>()?
             };
 

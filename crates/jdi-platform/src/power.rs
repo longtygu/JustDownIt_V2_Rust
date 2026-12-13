@@ -12,8 +12,8 @@ impl PlatformPower for OsPlatformPower {
             use windows_sys::Win32::System::Threading::{
                 GetCurrentProcess, ProcessPowerThrottling, SetPriorityClass, SetProcessInformation,
                 BELOW_NORMAL_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
-                PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-                PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+                PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+                PROCESS_POWER_THROTTLING_STATE,
             };
 
             // SAFETY: `GetCurrentProcess` returns a pseudo-handle that is always valid.

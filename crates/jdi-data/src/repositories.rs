@@ -109,8 +109,7 @@ impl DownloadRepository for SqliteDownloadRepository {
     async fn get_all(&self) -> Result<Vec<DownloadItem>> {
         self.db
             .execute_with_retry(|conn| {
-                let mut stmt =
-                    conn.prepare("SELECT * FROM downloads ORDER BY created_at DESC;")?;
+                let mut stmt = conn.prepare("SELECT * FROM downloads ORDER BY created_at DESC;")?;
                 let rows = stmt.query_map([], map_download_row)?;
                 rows.collect()
             })

@@ -107,12 +107,7 @@ impl SegmentCoordinator {
         }
 
         let pos = victim_pos?;
-        let next_chunk_index = records
-            .iter()
-            .map(|r| r.chunk_index)
-            .max()
-            .unwrap_or(-1)
-            + 1;
+        let next_chunk_index = records.iter().map(|r| r.chunk_index).max().unwrap_or(-1) + 1;
 
         let (download_id, new_start, old_end) = {
             let victim = &mut records[pos];

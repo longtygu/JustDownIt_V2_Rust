@@ -19,7 +19,6 @@ repository = "https://github.com/longtygu/JustDownIt_V2_Rust"
 jdi-core = { path = "crates/jdi-core" }
 jdi-data = { path = "crates/jdi-data" }
 jdi-platform = { path = "crates/jdi-platform" }
-jdi-web = { path = "crates/jdi-web" }
 
 async-trait = "0.1"
 aes-gcm = "0.10"

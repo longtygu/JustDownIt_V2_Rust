@@ -37,7 +37,17 @@ pub fn set_autostart(enable: bool, exe_path: &Path) -> Result<()> {
         let status = if enable {
             let value = format!("\"{}\" --minimized", exe_path.display());
             std::process::Command::new("reg")
-                .args(["add", key, "/v", "JustDownItV2", "/t", "REG_SZ", "/d", &value, "/f"])
+                .args([
+                    "add",
+                    key,
+                    "/v",
+                    "JustDownItV2",
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    &value,
+                    "/f",
+                ])
                 .status()?
         } else {
             std::process::Command::new("reg")

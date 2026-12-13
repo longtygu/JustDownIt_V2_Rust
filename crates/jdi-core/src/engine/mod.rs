@@ -1,6 +1,9 @@
 pub mod backpressure;
 pub mod bandwidth;
 pub mod block_integrity;
+pub mod download_engine;
 pub mod hash_verifier;
+pub mod preview_server;
+pub mod remote_zip;
 pub mod segment_coordinator;
 pub mod zero_merge_writer;

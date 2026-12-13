@@ -4,7 +4,9 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use super::enums::{AuthType, ChunkState, DownloadProtocol, DownloadStatus, HashAlgorithmType, ProxyType};
+use super::enums::{
+    AuthType, ChunkState, DownloadProtocol, DownloadStatus, HashAlgorithmType, ProxyType,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

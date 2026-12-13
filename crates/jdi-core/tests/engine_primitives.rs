@@ -15,13 +15,19 @@ use jdi_platform::fs::OsPlatformFs;
 #[test]
 fn test_filename_sanitizer_blocks_traversal_and_reserved_names() {
     assert_eq!(sanitize_filename("../../etc/passwd"), "passwd");
-    assert_eq!(sanitize_filename(r"..\..\Windows\System32\cmd.exe"), "cmd.exe");
+    assert_eq!(
+        sanitize_filename(r"..\..\Windows\System32\cmd.exe"),
+        "cmd.exe"
+    );
     assert_ne!(sanitize_filename("CON.txt").to_uppercase(), "CON.TXT");
     assert_ne!(sanitize_filename("nul").to_uppercase(), "NUL");
-    assert!(!sanitize_filename("a<b>c:d|e?f*g\0.bin").contains(['<', '>', ':', '|', '?', '*', '\0']));
+    assert!(
+        !sanitize_filename("a<b>c:d|e?f*g\0.bin").contains(['<', '>', ':', '|', '?', '*', '\0'])
+    );
     assert_eq!(sanitize_filename("   ...  "), "download.bin");
 
-    let cd = "attachment; filename=\"fallback.zip\"; filename*=UTF-8''T%E1%BB%87p%20t%E1%BA%A3i.zip";
+    let cd =
+        "attachment; filename=\"fallback.zip\"; filename*=UTF-8''T%E1%BB%87p%20t%E1%BA%A3i.zip";
     assert_eq!(
         parse_content_disposition_filename(cd).as_deref(),
         Some("Tệp tải.zip")
@@ -86,21 +92,17 @@ async fn test_disk_backpressure_blocks_when_ram_cap_reached() {
     let p1 = bp.acquire(16 * 1024 * 1024).await.unwrap();
 
     // Next 1 MiB must block because 16 MiB cap is full.
-    let timed = tokio::time::timeout(
-        Duration::from_millis(80),
-        bp.acquire(1024 * 1024),
-    )
-    .await;
-    assert!(timed.is_err(), "acquire should block while RAM cap is exhausted");
+    let timed = tokio::time::timeout(Duration::from_millis(80), bp.acquire(1024 * 1024)).await;
+    assert!(
+        timed.is_err(),
+        "acquire should block while RAM cap is exhausted"
+    );
 
     drop(p1);
-    let p2 = tokio::time::timeout(
-        Duration::from_millis(200),
-        bp.acquire(1024 * 1024),
-    )
-    .await
-    .expect("acquire should succeed once permit released")
-    .unwrap();
+    let p2 = tokio::time::timeout(Duration::from_millis(200), bp.acquire(1024 * 1024))
+        .await
+        .expect("acquire should succeed once permit released")
+        .unwrap();
     drop(p2);
 }
 
@@ -146,9 +148,10 @@ async fn test_block_integrity_verifier_pinpoints_and_merges_corrupt_ranges() {
     let mut data = vec![0x42u8; 4 * DEFAULT_BLOCK_SIZE_BYTES];
     tokio::fs::write(&file_path, &data).await.unwrap();
 
-    let good_hashes = BlockIntegrityVerifier::compute_block_hashes(&file_path, DEFAULT_BLOCK_SIZE_BYTES)
-        .await
-        .unwrap();
+    let good_hashes =
+        BlockIntegrityVerifier::compute_block_hashes(&file_path, DEFAULT_BLOCK_SIZE_BYTES)
+            .await
+            .unwrap();
     assert_eq!(good_hashes.len(), 4);
 
     // Corrupt bytes in block 1 and block 2.
@@ -179,10 +182,18 @@ async fn test_hash_verifier_md5_sha1_sha256_sha512() {
     let path = dir.path().join("hello.txt");
     tokio::fs::write(&path, b"JustDownIt").await.unwrap();
 
-    let md5 = HashVerifier::compute(&path, HashAlgorithmType::Md5).await.unwrap();
-    let sha1 = HashVerifier::compute(&path, HashAlgorithmType::Sha1).await.unwrap();
-    let sha256 = HashVerifier::compute(&path, HashAlgorithmType::Sha256).await.unwrap();
-    let sha512 = HashVerifier::compute(&path, HashAlgorithmType::Sha512).await.unwrap();
+    let md5 = HashVerifier::compute(&path, HashAlgorithmType::Md5)
+        .await
+        .unwrap();
+    let sha1 = HashVerifier::compute(&path, HashAlgorithmType::Sha1)
+        .await
+        .unwrap();
+    let sha256 = HashVerifier::compute(&path, HashAlgorithmType::Sha256)
+        .await
+        .unwrap();
+    let sha512 = HashVerifier::compute(&path, HashAlgorithmType::Sha512)
+        .await
+        .unwrap();
 
     assert_eq!(md5.len(), 32);
     assert_eq!(sha1.len(), 40);
@@ -205,5 +216,8 @@ async fn test_bandwidth_limiter_throttles_burst() {
     }
     let elapsed = start.elapsed();
     // First burst uses initial bucket, subsequent refills must introduce real pacing.
-    assert!(elapsed >= Duration::from_millis(120), "elapsed was {elapsed:?}");
+    assert!(
+        elapsed >= Duration::from_millis(120),
+        "elapsed was {elapsed:?}"
+    );
 }

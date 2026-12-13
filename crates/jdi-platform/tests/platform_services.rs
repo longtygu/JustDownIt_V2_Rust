@@ -58,7 +58,10 @@ fn test_secret_protector_roundtrip_and_passthrough_legacy_plaintext() {
 
     // Unencrypted legacy plaintext passes through seamlessly.
     assert_eq!(
-        protector.unprotect("legacy-plain-token").unwrap().as_deref(),
+        protector
+            .unprotect("legacy-plain-token")
+            .unwrap()
+            .as_deref(),
         Some("legacy-plain-token")
     );
 }

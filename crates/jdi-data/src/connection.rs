@@ -90,7 +90,8 @@ impl SqliteDatabase {
 
     pub async fn applied_migrations(&self) -> Result<Vec<i32>> {
         self.execute_with_retry(|conn| {
-            let mut stmt = conn.prepare("SELECT version FROM schema_migrations ORDER BY version")?;
+            let mut stmt =
+                conn.prepare("SELECT version FROM schema_migrations ORDER BY version")?;
             let rows = stmt.query_map([], |row| row.get::<_, i32>(0))?;
             rows.collect()
         })

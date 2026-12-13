@@ -39,11 +39,7 @@ pub fn parse_content_disposition_filename(header: &str) -> Option<String> {
 }
 
 pub fn sanitize_filename(raw: &str) -> String {
-    let base = raw
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(raw)
-        .trim();
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
 
     let mut cleaned = String::with_capacity(base.len());
     for ch in base.chars() {

@@ -5,6 +5,7 @@
 pub mod engine;
 pub mod error;
 pub mod models;
+pub mod protocols;
 pub mod settings_store;
 pub mod text;
 pub mod traits;

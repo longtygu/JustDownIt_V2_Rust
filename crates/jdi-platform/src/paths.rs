@@ -124,7 +124,10 @@ pub fn is_directory_writable(dir: &Path) -> bool {
     if !dir.is_dir() {
         return false;
     }
-    let probe = dir.join(format!(".jdi_write_probe_{}.tmp", uuid::Uuid::new_v4().simple()));
+    let probe = dir.join(format!(
+        ".jdi_write_probe_{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
     match std::fs::File::create(&probe) {
         Ok(file) => {
             drop(file);
