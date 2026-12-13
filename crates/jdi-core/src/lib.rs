@@ -1,3 +1,10 @@
 #![forbid(unsafe_code)]
 
 //! Core domain models, adaptive multi-segment download engine, and protocol handlers for JustDownIt V2.
+
+pub mod error;
+pub mod models;
+pub mod settings_store;
+pub mod traits;
+
+pub use error::{CoreError, Result};
