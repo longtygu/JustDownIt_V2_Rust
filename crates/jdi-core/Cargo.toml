@@ -1,0 +1,38 @@
+[package]
+name = "jdi-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+axum.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+crc32fast.workspace = true
+flate2.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+http.workspace = true
+md-5.workspace = true
+parking_lot.workspace = true
+percent-encoding.workspace = true
+rand.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+jdi-data.workspace = true
+jdi-platform.workspace = true
+tempfile.workspace = true

@@ -1,0 +1,14 @@
+/target/
+**/*.rs.bk
+.superpowers/
+.DS_Store
+Thumbs.db
+*.db-wal
+*.db-shm
+*.jdi.part
+*.tmp
+config.json
+justdownit.db
+logs/
+bin/
+torrent-cache/

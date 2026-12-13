@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <title>JustDownIt</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <main class="container">
+    <!-- Brand Header + Master On/Off Switch -->
+    <header class="header">
+      <div class="brand">
+        <img src="icons/icon48.png" alt="JustDownIt" class="brand-icon" />
+        <div class="brand-text">
+          <h1>JustDownIt</h1>
+          <div class="status-row">
+            <span id="connection-badge" class="badge checking">Đang kiểm tra...</span>
+            <span id="ext-version" class="version-tag">v0.1.0</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="header-actions">
+        <button id="diag-toggle-btn" class="icon-btn" type="button" title="Tự gỡ lỗi kết nối">🔧</button>
+        <label class="switch" title="Bật / Tắt tiện ích JustDownIt">
+          <input type="checkbox" id="master-toggle" checked />
+          <span class="slider"></span>
+        </label>
+      </div>
+    </header>
+
+    <!-- Update Banner (auto-shown if Desktop updated extension files on disk) -->
+    <section id="update-banner" class="card update-card hidden">
+      <div class="update-text">
+        <strong>Đã có bản cập nhật Extension mới!</strong>
+        <span>Phần mềm JustDownIt vừa cập nhật mã nguồn Extension mới.</span>
+      </div>
+      <button id="reload-update-btn" class="btn-primary btn-sm" type="button">Cập nhật ngay</button>
+    </section>
+
+    <!-- Auto-Diagnostics / Self-Debug Panel (auto-opens when Desktop is offline) -->
+    <section id="diagnostics-panel" class="card diag-card hidden">
+      <div class="card-header">
+        <span class="card-title">🛠️ Chế độ tự gỡ lỗi kết nối</span>
+        <button id="diag-retry-btn" class="btn-secondary btn-xs" type="button">Thử lại</button>
+      </div>
+      <p id="diag-summary" class="diag-summary">Đang kiểm tra kết nối tới phần mềm JustDownIt...</p>
+      <div class="diag-checks">
+        <div class="diag-row">
+          <span class="diag-label">Local Bridge (127.0.0.1:17891)</span>
+          <span id="diag-bridge-status" class="diag-pill">...</span>
+        </div>
+        <div class="diag-row">
+          <span class="diag-label">Native Messaging Host</span>
+          <span id="diag-native-status" class="diag-pill">...</span>
+        </div>
+      </div>
+      <ol id="diag-steps" class="diag-steps"></ol>
+      <div class="diag-actions">
+        <button id="diag-reload-btn" class="btn-secondary btn-xs" type="button">↻ Tải lại Extension</button>
+        <button id="copy-ext-id" class="btn-secondary btn-xs" type="button">📋 Sao chép ID</button>
+      </div>
+      <div class="ext-id-mini">
+        <span>ID:</span>
+        <code id="extension-id">...</code>
+      </div>
+    </section>
+
+    <!-- Main Controls & Per-Site Rules Card -->
+    <section id="controls-card" class="card">
+      <div class="switch-row">
+        <div class="switch-meta">
+          <span class="switch-title">Tự động bắt link tải về</span>
+          <span class="switch-sub">Giữ <strong>Alt</strong> hoặc <strong>Ctrl</strong> khi bấm để tải bằng trình duyệt</span>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="intercept-toggle" checked />
+          <span class="slider"></span>
+        </label>
+      </div>
+
+      <div class="switch-row compact">
+        <div class="switch-meta">
+          <span class="switch-title">Hiện nút tải nổi ở góc video</span>
+          <span class="switch-sub">Tự hiện nút chọn định dạng trên góc video mọi trang web</span>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="overlay-toggle" checked />
+          <span class="slider"></span>
+        </label>
+      </div>
+
+      <div id="site-rules-block" class="site-rules">
+        <div class="site-header">
+          <span class="site-label">Trang hiện tại:</span>
+          <span id="current-host" class="site-host">—</span>
+        </div>
+
+        <div class="switch-row compact">
+          <div class="switch-meta">
+            <span class="switch-title">Không tự động quét link trang này</span>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="disable-scan-toggle" />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="switch-row compact">
+          <div class="switch-meta">
+            <span class="switch-title">Không tự động tải ở trang này</span>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="disable-autodl-toggle" />
+            <span class="slider"></span>
+          </label>
+        </div>
+      </div>
+    </section>
+
+    <!-- Detected Video / Media Preview Cards -->
+    <section class="streams-section">
+      <div class="section-head">
+        <h2>Video &amp; Luồng phát hiện được</h2>
+        <span id="streams-count" class="count-pill">0</span>
+      </div>
+      <ul id="streams-list"></ul>
+      <div id="empty-streams" class="empty-box">
+        Chưa phát hiện video hoặc luồng media (HLS/DASH/MP4) trên tab này.
+      </div>
+    </section>
+  </main>
+  <script src="popup.js"></script>
+</body>
+</html>
