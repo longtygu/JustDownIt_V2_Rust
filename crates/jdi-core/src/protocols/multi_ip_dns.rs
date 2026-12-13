@@ -17,7 +17,7 @@ struct CachedEntry {
 
 #[derive(Default)]
 pub struct MultiIpDnsResolver {
-    cache: RwLock<HashMap<String, Arc<CachedEntry>>>,
+    cache: Arc<RwLock<HashMap<String, Arc<CachedEntry>>>>,
 }
 
 impl MultiIpDnsResolver {
@@ -41,59 +41,35 @@ impl MultiIpDnsResolver {
 impl Resolve for MultiIpDnsResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let host = name.as_str().to_ascii_lowercase();
-        let cached = {
-            let guard = self.cache.read();
-            guard.get(&host).and_then(|e| {
-                if e.fetched_at.elapsed() < DNS_TTL && !e.addrs.is_empty() {
-                    Some(Self::rotated_addrs(e))
-                } else {
-                    None
-                }
-            })
-        };
+        let cache = Arc::clone(&self.cache);
 
-        if let Some(addrs) = cached {
-            let iter: Addrs = Box::new(addrs.into_iter());
-            return Box::pin(async move { Ok(iter) });
-        }
-
-        // We cannot capture `&self` across `'static`, so resolve fresh via tokio and return all A/AAAA records.
-        // Callers using `resolve_round_robin` directly benefit from the persistent cache.
         Box::pin(async move {
+            if let Some(entry) = cache.read().get(&host).cloned() {
+                if entry.fetched_at.elapsed() < DNS_TTL && !entry.addrs.is_empty() {
+                    let iter: Addrs = Box::new(Self::rotated_addrs(&entry).into_iter());
+                    return Ok(iter);
+                }
+            }
+
             let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
                 .await
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
                 .collect();
+
+            if !addrs.is_empty() {
+                let entry = Arc::new(CachedEntry {
+                    addrs: addrs.clone(),
+                    fetched_at: Instant::now(),
+                    cursor: AtomicUsize::new(0),
+                });
+                let rotated = Self::rotated_addrs(&entry);
+                cache.write().insert(host, entry);
+                let iter: Addrs = Box::new(rotated.into_iter());
+                return Ok(iter);
+            }
+
             let iter: Addrs = Box::new(addrs.into_iter());
             Ok(iter)
         })
-    }
-}
-
-impl MultiIpDnsResolver {
-    pub async fn resolve_round_robin(
-        &self,
-        host: &str,
-        port: u16,
-    ) -> std::io::Result<Vec<SocketAddr>> {
-        let key = format!("{}:{port}", host.to_ascii_lowercase());
-        if let Some(entry) = self.cache.read().get(&key) {
-            if entry.fetched_at.elapsed() < DNS_TTL && !entry.addrs.is_empty() {
-                return Ok(Self::rotated_addrs(entry));
-            }
-        }
-
-        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
-        if !addrs.is_empty() {
-            let entry = Arc::new(CachedEntry {
-                addrs: addrs.clone(),
-                fetched_at: Instant::now(),
-                cursor: AtomicUsize::new(0),
-            });
-            let rotated = Self::rotated_addrs(&entry);
-            self.cache.write().insert(key, entry);
-            return Ok(rotated);
-        }
-        Ok(addrs)
     }
 }

@@ -11,11 +11,11 @@ use tokio::task::JoinSet;
 use url::Url;
 
 use crate::engine::bandwidth::TokenBucketBandwidthLimiter;
-use crate::engine::segment_coordinator::SegmentCoordinator;
+use crate::engine::segment_coordinator::{SegmentCoordinator, MIN_STEAL_THRESHOLD};
 use crate::engine::zero_merge_writer::ZeroMergeFileWriter;
 use crate::models::{ProbeResult, ProxyConfig, ProxyType};
 use crate::protocols::host_cap_tracker::HostCapTracker;
-use crate::protocols::mirror_pool::build_headers_for_url;
+use crate::protocols::mirror_pool::{build_headers_for_url, MirrorPool};
 use crate::protocols::multi_ip_dns::MultiIpDnsResolver;
 use crate::text::{parse_content_disposition_filename, sanitize_filename};
 use crate::{CoreError, Result};
@@ -38,6 +38,9 @@ impl HttpProtocolHandler {
         let mut builder = reqwest::Client::builder()
             .dns_resolver(dns)
             .redirect(reqwest::redirect::Policy::none())
+            .no_gzip()
+            .no_deflate()
+            .no_brotli()
             .connect_timeout(Duration::from_secs(15))
             .read_timeout(read_timeout)
             .user_agent("JustDownIt/1.0.0");
@@ -84,10 +87,32 @@ impl HttpProtocolHandler {
     ) -> Result<(Url, reqwest::Response)> {
         let origin = Url::parse(initial_url)
             .map_err(|e| CoreError::InvalidArgument(format!("invalid URL: {e}")))?;
-        let mut current = origin.clone();
+        self.send_with_origin(
+            method,
+            &origin,
+            initial_url,
+            base_headers,
+            cookies,
+            extra_headers,
+        )
+        .await
+    }
+
+    async fn send_with_origin(
+        &self,
+        method: Method,
+        credential_origin: &Url,
+        initial_url: &str,
+        base_headers: &HashMap<String, String>,
+        cookies: Option<&str>,
+        extra_headers: &[(header::HeaderName, HeaderValue)],
+    ) -> Result<(Url, reqwest::Response)> {
+        let mut current = Url::parse(initial_url)
+            .map_err(|e| CoreError::InvalidArgument(format!("invalid URL: {e}")))?;
 
         for _ in 0..=MAX_REDIRECTS {
-            let mut h: HeaderMap = build_headers_for_url(&origin, &current, base_headers, cookies);
+            let mut h: HeaderMap =
+                build_headers_for_url(credential_origin, &current, base_headers, cookies);
             for (k, v) in extra_headers {
                 h.insert(k.clone(), v.clone());
             }
@@ -145,7 +170,6 @@ impl HttpProtocolHandler {
             }
         }
 
-        // Fallback: GET Range: bytes=0-0 (also handles servers rejecting HEAD).
         let range_extra = [
             (header::RANGE, HeaderValue::from_static("bytes=0-0")),
             (header::CONNECTION, HeaderValue::from_static("close")),
@@ -172,6 +196,7 @@ impl HttpProtocolHandler {
         url: String,
         headers: HashMap<String, String>,
         cookies: Option<String>,
+        mirrors: Option<Arc<MirrorPool>>,
         max_connections: usize,
         enable_overlap_verify: bool,
         coordinator: Arc<SegmentCoordinator>,
@@ -180,14 +205,16 @@ impl HttpProtocolHandler {
         cancel_flag: Arc<AtomicBool>,
         checkpoint_notify: Arc<Notify>,
     ) -> Result<()> {
-        let host = Url::parse(&url)
-            .ok()
-            .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        let primary_origin = Url::parse(&url)
+            .map_err(|e| CoreError::InvalidArgument(format!("invalid URL: {e}")))?;
+        let host = primary_origin
+            .host_str()
+            .map(str::to_ascii_lowercase)
             .unwrap_or_default();
 
         let requested = max_connections.clamp(1, 48);
         let active_workers = Arc::new(AtomicUsize::new(0));
-        let target_workers = Arc::new(AtomicUsize::new(1)); // ACK-paced slow-start begins at 1
+        let target_workers = Arc::new(AtomicUsize::new(1));
         let ack_count = Arc::new(AtomicUsize::new(0));
         let fatal_error: Arc<parking_lot::Mutex<Option<CoreError>>> =
             Arc::new(parking_lot::Mutex::new(None));
@@ -224,10 +251,12 @@ impl HttpProtocolHandler {
 
                     let handler = Arc::clone(self);
                     let dl_id = download_id.clone();
+                    let origin_c = primary_origin.clone();
                     let url_c = url.clone();
                     let host_c = host.clone();
                     let headers_c = headers.clone();
                     let cookies_c = cookies.clone();
+                    let mirrors_c = mirrors.clone();
                     let coord = Arc::clone(&coordinator);
                     let writer_c = Arc::clone(&writer);
                     let limiter_c = Arc::clone(&limiter);
@@ -243,10 +272,12 @@ impl HttpProtocolHandler {
                             .run_worker_loop(
                                 worker_id,
                                 &dl_id,
+                                &origin_c,
                                 &url_c,
                                 &host_c,
                                 &headers_c,
                                 cookies_c.as_deref(),
+                                mirrors_c.as_deref(),
                                 lease,
                                 requested,
                                 enable_overlap_verify,
@@ -278,12 +309,10 @@ impl HttpProtocolHandler {
                 if coordinator.is_all_completed() {
                     break;
                 }
-                // Wait briefly before retrying pending segments (e.g. after 503 yield).
                 tokio::time::sleep(Duration::from_millis(60)).await;
                 if coordinator.try_acquire_next(next_worker_id).is_none()
                     && !coordinator.is_all_completed()
                 {
-                    // No pending/active segments left -> check if anything failed.
                     let snap = coordinator.snapshot();
                     if snap
                         .iter()
@@ -299,7 +328,6 @@ impl HttpProtocolHandler {
                         message: "download stalled with unfinished segments".to_string(),
                     });
                 }
-                // Put the probed segment back cleanly so the top of loop spawns it.
                 for c in coordinator.snapshot() {
                     if c.state == crate::models::ChunkState::Active {
                         coordinator.release_to_pending(c.chunk_index);
@@ -326,10 +354,12 @@ impl HttpProtocolHandler {
         &self,
         worker_id: usize,
         download_id: &str,
-        url: &str,
+        primary_origin: &Url,
+        primary_url: &str,
         host: &str,
         headers: &HashMap<String, String>,
         cookies: Option<&str>,
+        mirrors: Option<&MirrorPool>,
         mut lease: crate::engine::segment_coordinator::SegmentLease,
         requested_max: usize,
         enable_overlap_verify: bool,
@@ -343,6 +373,12 @@ impl HttpProtocolHandler {
         checkpoint_notify: &Notify,
     ) -> Result<()> {
         let mut retries = 0u32;
+        // Keep per-worker buffered flush window strictly below half of MIN_STEAL_THRESHOLD so
+        // work-stealing never splits inside unflushed bytes, and clamp every write to end_offset.
+        let flush_limit = writer
+            .flush_buffer_size()
+            .min((MIN_STEAL_THRESHOLD / 2) as usize)
+            .max(64 * 1024);
 
         loop {
             if cancel_flag.load(Ordering::Acquire) {
@@ -376,10 +412,15 @@ impl HttpProtocolHandler {
             let range_header = HeaderValue::from_str(&format!("bytes={request_start}-{cur_end}"))
                 .map_err(|e| CoreError::InvalidArgument(e.to_string()))?;
 
+            let req_url = mirrors
+                .and_then(|m| m.next_mirror())
+                .unwrap_or_else(|| primary_url.to_string());
+
             let resp = match self
-                .send_following_safe_redirects(
+                .send_with_origin(
                     Method::GET,
-                    url,
+                    primary_origin,
+                    &req_url,
                     headers,
                     cookies,
                     &[(header::RANGE, range_header)],
@@ -388,6 +429,11 @@ impl HttpProtocolHandler {
             {
                 Ok((_, r)) => r,
                 Err(e) => {
+                    if let Some(m) = mirrors {
+                        if req_url != primary_url {
+                            m.evict(&req_url);
+                        }
+                    }
                     retries += 1;
                     if retries >= 5 {
                         coordinator.mark_failed(lease.chunk_index);
@@ -411,6 +457,15 @@ impl HttpProtocolHandler {
             }
 
             if !status.is_success() {
+                if let Some(m) = mirrors {
+                    if req_url != primary_url {
+                        m.evict(&req_url);
+                        retries += 1;
+                        if retries < 5 {
+                            continue;
+                        }
+                    }
+                }
                 coordinator.mark_failed(lease.chunk_index);
                 return Err(CoreError::Http {
                     status: Some(status.as_u16()),
@@ -418,8 +473,29 @@ impl HttpProtocolHandler {
                 });
             }
 
-            // ACK-paced slow-start: ramp 1 -> 2 -> 4 -> 8 -> 16 -> 32 -> 48 on confirmed 206.
+            // Reject 200 OK when requesting a non-zero offset (server ignored Range header),
+            // and validate Content-Range starts at `request_start` on 206 Partial Content.
+            if status == reqwest::StatusCode::OK && request_start > 0 {
+                coordinator.mark_failed(lease.chunk_index);
+                return Err(CoreError::RemoteResourceChanged(
+                    "server ignored Range header and returned 200 OK for non-zero offset"
+                        .to_string(),
+                ));
+            }
             if status == reqwest::StatusCode::PARTIAL_CONTENT {
+                if let Some(cr) = resp
+                    .headers()
+                    .get(header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                {
+                    let expected_prefix = format!("bytes {request_start}-");
+                    if !cr.starts_with(&expected_prefix) {
+                        coordinator.mark_failed(lease.chunk_index);
+                        return Err(CoreError::RemoteResourceChanged(format!(
+                            "unexpected Content-Range '{cr}', expected prefix '{expected_prefix}'"
+                        )));
+                    }
+                }
                 let acks = ack_count.fetch_add(1, Ordering::AcqRel) + 1;
                 let cur_target = target_workers.load(Ordering::Acquire);
                 let host_cap = self.host_caps.effective_cap(host, requested_max);
@@ -441,18 +517,23 @@ impl HttpProtocolHandler {
 
             let mut overlap_buf: Vec<u8> = Vec::with_capacity(overlap as usize);
             let mut overlap_verified = overlap == 0;
-            let flush_limit = writer.flush_buffer_size();
-            let mut write_buf: Vec<u8> = Vec::with_capacity(flush_limit.min(512 * 1024));
+            let mut write_buf: Vec<u8> = Vec::with_capacity(flush_limit);
             let mut write_offset = lease.current_offset as u64;
+            let offset_before_request = lease.current_offset;
 
             let mut stream = resp.bytes_stream();
+            let mut stream_errored = false;
+
             while let Some(chunk_res) = stream.next().await {
                 if cancel_flag.load(Ordering::Acquire) {
-                    if !write_buf.is_empty() {
-                        writer.write_at(write_offset, &write_buf).await?;
-                        lease.current_offset += write_buf.len() as i64;
-                        coordinator.report_progress(lease.chunk_index, lease.current_offset);
-                    }
+                    flush_clamped(
+                        writer,
+                        coordinator,
+                        &mut lease,
+                        &mut write_offset,
+                        &mut write_buf,
+                    )
+                    .await?;
                     coordinator.release_to_pending(lease.chunk_index);
                     checkpoint_notify.notify_one();
                     return Err(CoreError::Canceled);
@@ -461,12 +542,15 @@ impl HttpProtocolHandler {
                 let bytes = match chunk_res {
                     Ok(b) => b,
                     Err(e) => {
-                        if !write_buf.is_empty() {
-                            writer.write_at(write_offset, &write_buf).await?;
-                            lease.current_offset += write_buf.len() as i64;
-                            coordinator.report_progress(lease.chunk_index, lease.current_offset);
-                            write_buf.clear();
-                        }
+                        flush_clamped(
+                            writer,
+                            coordinator,
+                            &mut lease,
+                            &mut write_offset,
+                            &mut write_buf,
+                        )
+                        .await?;
+                        stream_errored = true;
                         retries += 1;
                         if retries >= 5 {
                             coordinator.mark_failed(lease.chunk_index);
@@ -504,7 +588,6 @@ impl HttpProtocolHandler {
                     continue;
                 }
 
-                // Atomic check against stolen EndOffset to guarantee zero overlapping writes.
                 let latest_end = lease.end_offset();
                 let remaining_allowed =
                     (latest_end - (write_offset as i64 + write_buf.len() as i64) + 1).max(0)
@@ -517,11 +600,14 @@ impl HttpProtocolHandler {
                 write_buf.extend_from_slice(&slice[..to_take]);
 
                 if write_buf.len() >= flush_limit {
-                    writer.write_at(write_offset, &write_buf).await?;
-                    write_offset += write_buf.len() as u64;
-                    lease.current_offset = write_offset as i64;
-                    coordinator.report_progress(lease.chunk_index, lease.current_offset);
-                    write_buf.clear();
+                    flush_clamped(
+                        writer,
+                        coordinator,
+                        &mut lease,
+                        &mut write_offset,
+                        &mut write_buf,
+                    )
+                    .await?;
                     checkpoint_notify.notify_one();
                 }
 
@@ -530,13 +616,22 @@ impl HttpProtocolHandler {
                 }
             }
 
-            if !write_buf.is_empty() {
-                writer.write_at(write_offset, &write_buf).await?;
-                write_offset += write_buf.len() as u64;
-                lease.current_offset = write_offset as i64;
-                coordinator.report_progress(lease.chunk_index, lease.current_offset);
-                write_buf.clear();
-                checkpoint_notify.notify_one();
+            flush_clamped(
+                writer,
+                coordinator,
+                &mut lease,
+                &mut write_offset,
+                &mut write_buf,
+            )
+            .await?;
+            checkpoint_notify.notify_one();
+
+            if !stream_errored && !overlap_verified {
+                coordinator.mark_failed(lease.chunk_index);
+                return Err(CoreError::RemoteResourceChanged(
+                    "remote stream terminated before 64-byte resume overlap could be verified"
+                        .to_string(),
+                ));
             }
 
             if lease.current_offset > lease.end_offset() {
@@ -552,6 +647,22 @@ impl HttpProtocolHandler {
                     }
                     None => return Ok(()),
                 }
+            } else if !stream_errored {
+                // Clean premature EOF before reaching end_offset: retry with strict cap.
+                if lease.current_offset > offset_before_request {
+                    retries = retries.saturating_add(1);
+                } else {
+                    retries += 1;
+                }
+                if retries >= 5 {
+                    coordinator.mark_failed(lease.chunk_index);
+                    return Err(CoreError::Http {
+                        status: None,
+                        message: "premature EOF before segment completion after max retries"
+                            .to_string(),
+                    });
+                }
+                tokio::time::sleep(Duration::from_millis(120 * u64::from(retries))).await;
             }
         }
     }
@@ -603,6 +714,30 @@ impl HttpProtocolHandler {
         writer.flush_all().await?;
         Ok(offset as i64)
     }
+}
+
+async fn flush_clamped(
+    writer: &ZeroMergeFileWriter,
+    coordinator: &SegmentCoordinator,
+    lease: &mut crate::engine::segment_coordinator::SegmentLease,
+    write_offset: &mut u64,
+    write_buf: &mut Vec<u8>,
+) -> Result<()> {
+    if write_buf.is_empty() {
+        return Ok(());
+    }
+    let allowed = (lease.end_offset() - (*write_offset as i64) + 1).max(0) as usize;
+    let clamped = write_buf.len().min(allowed);
+    if clamped > 0 {
+        writer
+            .write_at(*write_offset, &write_buf[..clamped])
+            .await?;
+        *write_offset += clamped as u64;
+        lease.current_offset = *write_offset as i64;
+        coordinator.report_progress(lease.chunk_index, lease.current_offset);
+    }
+    write_buf.clear();
+    Ok(())
 }
 
 fn parse_probe_headers(final_url: &Url, headers: &HeaderMap, is_partial: bool) -> ProbeResult {

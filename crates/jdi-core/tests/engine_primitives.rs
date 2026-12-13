@@ -221,3 +221,44 @@ async fn test_bandwidth_limiter_throttles_burst() {
         "elapsed was {elapsed:?}"
     );
 }
+
+#[test]
+fn test_filename_sanitizer_strips_bidi_trims_reserved_and_caps_utf8_bytes() {
+    let bidi = "invoice\u{202E}gpj.exe";
+    assert!(!sanitize_filename(bidi).contains('\u{202E}'));
+
+    let reserved = sanitize_filename("CON .txt");
+    assert!(
+        reserved.starts_with('_'),
+        "expected leading underscore for reserved stem, got {reserved}"
+    );
+
+    let long_vi = format!("{}.zip", "ệ".repeat(200));
+    let sanitized = sanitize_filename(&long_vi);
+    assert!(
+        sanitized.len() <= 240,
+        "UTF-8 byte length {} exceeds Unix NAME_MAX safety cap (240)",
+        sanitized.len()
+    );
+}
+
+#[tokio::test]
+async fn test_bandwidth_limiter_enforces_rate_across_concurrent_workers() {
+    let limiter = Arc::new(TokenBucketBandwidthLimiter::new(512 * 1024));
+    let start = Instant::now();
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let l = Arc::clone(&limiter);
+        handles.push(tokio::spawn(async move {
+            l.throttle("dl-concurrent", 128 * 1024).await;
+        }));
+    }
+    for h in handles {
+        h.await.unwrap();
+    }
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(650),
+        "concurrent workers bypassed bandwidth limit: elapsed {elapsed:?}"
+    );
+}

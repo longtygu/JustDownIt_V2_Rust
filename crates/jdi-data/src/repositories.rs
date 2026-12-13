@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -7,7 +8,8 @@ use jdi_core::models::{
     DownloadLogEntry, DownloadProtocol, DownloadQueue, DownloadStatus, PostCompletionAction,
 };
 use jdi_core::traits::{
-    CategoryRuleRepository, DownloadRepository, QueueRepository, SettingsRepository,
+    CategoryRuleRepository, DownloadRepository, QueueRepository, SecretProtector,
+    SettingsRepository,
 };
 use jdi_core::Result;
 use rusqlite::{params, OptionalExtension, Row};
@@ -79,14 +81,44 @@ fn map_download_row(row: &Row<'_>) -> rusqlite::Result<DownloadItem> {
     })
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SqliteDownloadRepository {
     db: SqliteDatabase,
+    secrets: Option<Arc<dyn SecretProtector>>,
 }
 
 impl SqliteDownloadRepository {
     pub fn new(db: SqliteDatabase) -> Self {
-        Self { db }
+        Self { db, secrets: None }
+    }
+
+    pub fn with_secrets(db: SqliteDatabase, secrets: Arc<dyn SecretProtector>) -> Self {
+        Self {
+            db,
+            secrets: Some(secrets),
+        }
+    }
+
+    fn protect_opt(&self, value: Option<String>) -> Result<Option<String>> {
+        match (value, &self.secrets) {
+            (Some(v), Some(sec)) if !v.is_empty() => Ok(Some(sec.protect(&v)?)),
+            (v, _) => Ok(v),
+        }
+    }
+
+    fn unprotect_item(&self, mut item: DownloadItem) -> Result<DownloadItem> {
+        if let Some(sec) = &self.secrets {
+            if let Some(v) = item.cookies_json.take() {
+                item.cookies_json = sec.unprotect(&v)?;
+            }
+            if let Some(v) = item.auth_payload.take() {
+                item.auth_payload = sec.unprotect(&v)?;
+            }
+            if let Some(v) = item.proxy_json.take() {
+                item.proxy_json = sec.unprotect(&v)?;
+            }
+        }
+        Ok(item)
     }
 }
 
@@ -94,7 +126,8 @@ impl SqliteDownloadRepository {
 impl DownloadRepository for SqliteDownloadRepository {
     async fn get_by_id(&self, id: &str) -> Result<Option<DownloadItem>> {
         let id = id.to_string();
-        self.db
+        let row = self
+            .db
             .execute_with_retry(move |conn| {
                 conn.query_row(
                     "SELECT * FROM downloads WHERE id = ?1;",
@@ -103,21 +136,29 @@ impl DownloadRepository for SqliteDownloadRepository {
                 )
                 .optional()
             })
-            .await
+            .await?;
+        row.map(|item| self.unprotect_item(item)).transpose()
     }
 
     async fn get_all(&self) -> Result<Vec<DownloadItem>> {
-        self.db
+        let rows: Vec<DownloadItem> = self
+            .db
             .execute_with_retry(|conn| {
                 let mut stmt = conn.prepare("SELECT * FROM downloads ORDER BY created_at DESC;")?;
                 let rows = stmt.query_map([], map_download_row)?;
                 rows.collect()
             })
-            .await
+            .await?;
+        rows.into_iter()
+            .map(|item| self.unprotect_item(item))
+            .collect()
     }
 
     async fn upsert(&self, item: &DownloadItem) -> Result<()> {
-        let item = item.clone();
+        let mut item = item.clone();
+        item.cookies_json = self.protect_opt(item.cookies_json)?;
+        item.auth_payload = self.protect_opt(item.auth_payload)?;
+        item.proxy_json = self.protect_opt(item.proxy_json)?;
         self.db
             .execute_with_retry(move |conn| {
                 conn.execute(
@@ -240,7 +281,9 @@ impl DownloadRepository for SqliteDownloadRepository {
         self.db
             .execute_with_retry(move |conn| {
                 conn.execute(
-                    "UPDATE downloads SET downloaded_bytes = ?1, status = ?2, updated_at = ?3 WHERE id = ?4;",
+                    "UPDATE downloads
+                     SET downloaded_bytes = ?1, status = ?2, updated_at = ?3
+                     WHERE id = ?4 AND status NOT IN (7, 8, 9);",
                     params![downloaded_bytes, status.as_i32(), &now, &id],
                 )?;
                 Ok(())

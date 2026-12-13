@@ -247,10 +247,6 @@ impl DownloadEngine {
     }
 
     pub async fn start(self: &Arc<Self>, download_id: &str) -> Result<()> {
-        if self.active_tasks.lock().contains_key(download_id) {
-            return Ok(());
-        }
-
         let mut item = self
             .repo
             .get_by_id(download_id)
@@ -261,6 +257,66 @@ impl DownloadEngine {
             return Ok(());
         }
 
+        let existing_chunks = self.repo.get_chunks(download_id).await?;
+        let coordinator = Arc::new(SegmentCoordinator::new(existing_chunks));
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let start_gate = Arc::new(Notify::new());
+
+        // Atomically reserve the slot before allowing the background task to execute or remove itself,
+        // preventing concurrent double-start and zombie ActiveTask entries on immediate failure.
+        {
+            let mut tasks = self.active_tasks.lock();
+            if tasks.contains_key(download_id) {
+                return Ok(());
+            }
+
+            let engine = Arc::clone(self);
+            let dl_id = download_id.to_string();
+            let coord_bg = Arc::clone(&coordinator);
+            let cancel_bg = Arc::clone(&cancel_flag);
+            let gate_bg = Arc::clone(&start_gate);
+
+            let handle = tokio::spawn(async move {
+                gate_bg.notified().await;
+                let result = engine
+                    .execute_http_task(&dl_id, &coord_bg, &cancel_bg)
+                    .await;
+
+                engine.active_tasks.lock().remove(&dl_id);
+                engine.lead_boost_notify.notify_waiters();
+
+                if let Err(err) = result {
+                    if !matches!(err, CoreError::Canceled) {
+                        if let Ok(Some(mut failed)) = engine.repo.get_by_id(&dl_id).await {
+                            failed.status = DownloadStatus::Failed;
+                            failed.error_message = Some(err.to_string());
+                            failed.retry_count += 1;
+                            failed.updated_at = Utc::now();
+                            let _ = engine.repo.upsert(&failed).await;
+                            let _ = engine
+                                .repo
+                                .append_log(&dl_id, "Error", &err.to_string())
+                                .await;
+                        }
+                    }
+                }
+                engine.broadcast_snapshot();
+            });
+
+            tasks.insert(
+                download_id.to_string(),
+                ActiveTask {
+                    cancel_flag,
+                    coordinator,
+                    filename: item.filename.clone(),
+                    total_bytes: item.total_bytes,
+                    started_at: Instant::now(),
+                    initial_downloaded: item.downloaded_bytes,
+                    handle,
+                },
+            );
+        }
+
         item.status = DownloadStatus::Probing;
         item.error_message = None;
         if item.started_at.is_none() {
@@ -269,56 +325,7 @@ impl DownloadEngine {
         item.updated_at = Utc::now();
         self.repo.upsert(&item).await?;
 
-        let existing_chunks = self.repo.get_chunks(download_id).await?;
-        let coordinator = Arc::new(SegmentCoordinator::new(existing_chunks));
-        let cancel_flag = Arc::new(AtomicBool::new(false));
-        let engine = Arc::clone(self);
-        let dl_id = download_id.to_string();
-        let coord_bg = Arc::clone(&coordinator);
-        let cancel_bg = Arc::clone(&cancel_flag);
-
-        let filename = item.filename.clone();
-        let total_bytes = item.total_bytes;
-        let initial_downloaded = item.downloaded_bytes;
-
-        let handle = tokio::spawn(async move {
-            let result = engine
-                .execute_http_task(&dl_id, &coord_bg, &cancel_bg)
-                .await;
-
-            engine.active_tasks.lock().remove(&dl_id);
-            engine.lead_boost_notify.notify_waiters();
-
-            if let Err(err) = result {
-                if !matches!(err, CoreError::Canceled) {
-                    if let Ok(Some(mut failed)) = engine.repo.get_by_id(&dl_id).await {
-                        failed.status = DownloadStatus::Failed;
-                        failed.error_message = Some(err.to_string());
-                        failed.retry_count += 1;
-                        failed.updated_at = Utc::now();
-                        let _ = engine.repo.upsert(&failed).await;
-                        let _ = engine
-                            .repo
-                            .append_log(&dl_id, "Error", &err.to_string())
-                            .await;
-                    }
-                }
-            }
-            engine.broadcast_snapshot();
-        });
-
-        self.active_tasks.lock().insert(
-            download_id.to_string(),
-            ActiveTask {
-                cancel_flag,
-                coordinator,
-                filename,
-                total_bytes,
-                started_at: Instant::now(),
-                initial_downloaded,
-                handle,
-            },
-        );
+        start_gate.notify_one();
         self.broadcast_snapshot();
         Ok(())
     }
@@ -327,7 +334,14 @@ impl DownloadEngine {
         let task = self.active_tasks.lock().remove(download_id);
         if let Some(t) = task {
             t.cancel_flag.store(true, Ordering::Release);
-            let _ = tokio::time::timeout(Duration::from_secs(3), t.handle).await;
+            let mut handle = t.handle;
+            if tokio::time::timeout(Duration::from_secs(3), &mut handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+                let _ = handle.await;
+            }
             let chunks = t.coordinator.snapshot();
             let downloaded = t.coordinator.downloaded_bytes();
             if !chunks.is_empty() {
@@ -483,20 +497,49 @@ impl DownloadEngine {
             return Err(CoreError::Canceled);
         }
 
-        // Preserve existing partial file path when resuming; otherwise refine filename from probe.
+        // Preserve existing partial file path when resuming; validate remote metadata consistency.
         let is_resuming = !coordinator.snapshot().is_empty()
             && tokio::fs::try_exists(&item.temp_path)
                 .await
                 .unwrap_or(false);
 
-        if !is_resuming {
-            if let Some(suggested) = probe.suggested_filename.filter(|s| !s.is_empty()) {
-                if item.filename == "download.bin" {
-                    item.filename = suggested;
-                    let fp = Path::new(&item.save_directory).join(&item.filename);
-                    item.final_path = fp.to_string_lossy().into_owned();
-                    item.temp_path = format!("{}.jdi.part", fp.display());
+        if is_resuming {
+            if let Some(probed_total) = probe.total_bytes {
+                if item.total_bytes > 0 && probed_total != item.total_bytes {
+                    return Err(CoreError::RemoteResourceChanged(format!(
+                        "remote content length changed on resume: stored {}, server {}",
+                        item.total_bytes, probed_total
+                    )));
                 }
+            }
+            if let (Some(stored_etag), Some(probed_etag)) =
+                (item.etag.as_deref(), probe.etag.as_deref())
+            {
+                if !stored_etag.starts_with("W/")
+                    && !probed_etag.starts_with("W/")
+                    && stored_etag != probed_etag
+                {
+                    return Err(CoreError::RemoteResourceChanged(format!(
+                        "remote ETag changed on resume: stored {stored_etag}, server {probed_etag}"
+                    )));
+                }
+            }
+            if let (Some(stored_lm), Some(probed_lm)) = (
+                item.last_modified.as_deref(),
+                probe.last_modified.as_deref(),
+            ) {
+                if stored_lm != probed_lm {
+                    return Err(CoreError::RemoteResourceChanged(format!(
+                        "remote Last-Modified changed on resume: stored {stored_lm}, server {probed_lm}"
+                    )));
+                }
+            }
+        } else if let Some(suggested) = probe.suggested_filename.filter(|s| !s.is_empty()) {
+            if item.filename == "download.bin" {
+                item.filename = suggested;
+                let fp = Path::new(&item.save_directory).join(&item.filename);
+                item.final_path = fp.to_string_lossy().into_owned();
+                item.temp_path = format!("{}.jdi.part", fp.display());
             }
         }
 
@@ -600,12 +643,33 @@ impl DownloadEngine {
                 item.max_connections.clamp(1, 48) as usize
             };
 
+            let mirror_urls: Vec<String> = item
+                .mirror_urls_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default();
+            let mirror_pool = if !mirror_urls.is_empty() && item.total_bytes > 0 {
+                crate::protocols::mirror_pool::MirrorPool::verify_same_bytes(
+                    &probe.final_url,
+                    &mirror_urls,
+                    item.total_bytes as u64,
+                    &download_headers,
+                    download_cookies.as_deref(),
+                )
+                .await
+                .ok()
+                .map(Arc::new)
+            } else {
+                None
+            };
+
             let dl_res = handler
                 .download_segmented(
                     download_id.to_string(),
                     probe.final_url.clone(),
                     download_headers,
                     download_cookies,
+                    mirror_pool,
                     max_conns,
                     settings.enable_resume_overlap_verification,
                     Arc::clone(&active_coord),

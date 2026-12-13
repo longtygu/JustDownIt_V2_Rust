@@ -679,3 +679,155 @@ async fn test_preview_server_requires_token_and_serves_ranges() {
 
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_resume_rejects_etag_mismatch_and_200_ok_on_partial_range() {
+    let payload: Vec<u8> = (0..(512 * 1024)).map(|i| (i % 251) as u8).collect();
+    let (base_url, _) = spawn_test_server(payload.clone()).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo) = setup_engine(dir.path()).await;
+
+    // Seed a paused download whose stored ETag differs from the server's "\"etag-static\"",
+    // with chunk 0 completed and chunk 1 starting at its exact start_offset (overlap == 0).
+    let item = engine
+        .enqueue(DownloadRequest {
+            url: format!("{base_url}/payload.bin"),
+            filename: Some("etag-mismatch.bin".to_string()),
+            save_directory: dir.path().join("downloads").to_string_lossy().into_owned(),
+            max_connections: Some(1),
+            auto_start: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let dl_dir = dir.path().join("downloads");
+    tokio::fs::create_dir_all(&dl_dir).await.unwrap();
+    tokio::fs::write(&item.temp_path, &payload).await.unwrap();
+
+    let mut paused = repo.get_by_id(&item.id).await.unwrap().unwrap();
+    paused.total_bytes = payload.len() as i64;
+    paused.downloaded_bytes = 262_144;
+    paused.supports_ranges = true;
+    paused.etag = Some("\"etag-old-version\"".to_string());
+    paused.status = DownloadStatus::Paused;
+    repo.upsert(&paused).await.unwrap();
+    repo.save_chunks(
+        &item.id,
+        &[
+            jdi_core::models::DownloadChunk {
+                download_id: item.id.clone(),
+                chunk_index: 0,
+                start_offset: 0,
+                end_offset: 262_143,
+                current_offset: 262_144,
+                state: jdi_core::models::ChunkState::Completed,
+                updated_at: chrono::Utc::now(),
+            },
+            jdi_core::models::DownloadChunk {
+                download_id: item.id.clone(),
+                chunk_index: 1,
+                start_offset: 262_144,
+                end_offset: (payload.len() - 1) as i64,
+                current_offset: 262_144,
+                state: jdi_core::models::ChunkState::Pending,
+                updated_at: chrono::Utc::now(),
+            },
+        ],
+    )
+    .await
+    .unwrap();
+
+    engine.resume(&item.id).await.unwrap();
+    let status = wait_terminal(&repo, &item.id).await;
+    assert_eq!(status, DownloadStatus::Failed);
+    let err = repo
+        .get_by_id(&item.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .error_message
+        .unwrap_or_default()
+        .to_lowercase();
+    assert!(
+        err.contains("changed") || err.contains("etag"),
+        "expected ETag mismatch error, got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn test_remote_zip_rejects_oversized_zip_bomb_entry() {
+    let (base_url, _) = spawn_test_server(vec![0u8; 16]).await;
+    let service = RemoteZipService::new();
+    let bomb_entry = jdi_core::engine::remote_zip::RemoteZipEntry {
+        name: "bomb.bin".to_string(),
+        compression_method: 8,
+        crc32: 0,
+        compressed_size: 1024,
+        uncompressed_size: u64::MAX,
+        local_header_offset: 0,
+        is_directory: false,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let res = service
+        .extract_entry(
+            &format!("{base_url}/archive.zip"),
+            &bomb_entry,
+            &dir.path().join("bomb.bin"),
+            &HashMap::new(),
+        )
+        .await;
+    assert!(
+        res.is_err(),
+        "oversized remote ZIP entry must be rejected safely"
+    );
+}
+
+#[tokio::test]
+async fn test_work_stealing_large_buffer_and_multi_mirror_sha256_match() {
+    let payload: Vec<u8> = (0..(6 * 1024 * 1024))
+        .map(|i| ((i * 29 + 7) % 256) as u8)
+        .collect();
+    let expected_sha = hex::encode(Sha256::digest(&payload));
+    let (url1, _) = spawn_test_server(payload.clone()).await;
+    let (url2, _) = spawn_test_server(payload).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = SqliteDatabase::open(&dir.path().join("justdownit.db")).unwrap();
+    db.migrate().await.unwrap();
+    let repo = Arc::new(SqliteDownloadRepository::new(db));
+    let platform = Arc::new(OsPlatformServices::new(dir.path().to_path_buf()));
+    let settings = PortableSettings {
+        default_download_directory: dir.path().join("downloads").to_string_lossy().into_owned(),
+        default_max_connections: 6,
+        buffer_flush_size_ac_bytes: 4 * 1024 * 1024, // 4 MiB flush buffer triggers Critical #4 race if unclamped
+        chunk_checkpoint_interval_ms: 100,
+        ..Default::default()
+    };
+    let engine = Arc::new(DownloadEngine::new(repo.clone(), platform, settings));
+    engine.initialize().await.unwrap();
+
+    let item = engine
+        .enqueue(DownloadRequest {
+            url: format!("{url1}/payload.bin"),
+            mirror_urls: vec![format!("{url2}/payload.bin")],
+            save_directory: dir.path().join("downloads").to_string_lossy().into_owned(),
+            max_connections: Some(6),
+            auto_start: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let status = wait_terminal(&repo, &item.id).await;
+    assert_eq!(status, DownloadStatus::Completed);
+    let final_item = repo.get_by_id(&item.id).await.unwrap().unwrap();
+    let actual_sha = HashVerifier::compute(
+        std::path::Path::new(&final_item.final_path),
+        HashAlgorithmType::Sha256,
+    )
+    .await
+    .unwrap();
+    assert_eq!(actual_sha, expected_sha);
+}

@@ -2,7 +2,7 @@ use std::fs::File;
 use std::path::Path;
 
 use jdi_core::traits::PlatformFs;
-use jdi_core::{CoreError, Result};
+use jdi_core::Result;
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct OsPlatformFs;
@@ -41,10 +41,12 @@ impl PlatformFs for OsPlatformFs {
         Ok(())
     }
 
-    fn write_all_at(&self, file: &File, mut offset: u64, mut buf: &[u8]) -> Result<()> {
+    fn write_all_at(&self, file: &File, offset: u64, buf: &[u8]) -> Result<()> {
         #[cfg(windows)]
         {
+            use jdi_core::CoreError;
             use std::os::windows::fs::FileExt;
+            let (mut offset, mut buf) = (offset, buf);
             while !buf.is_empty() {
                 let written = file.seek_write(buf, offset)?;
                 if written == 0 {
@@ -61,16 +63,17 @@ impl PlatformFs for OsPlatformFs {
         #[cfg(unix)]
         {
             use std::os::unix::fs::FileExt;
-            let _ = &mut offset;
             file.write_all_at(buf, offset)?;
             Ok(())
         }
     }
 
-    fn read_exact_at(&self, file: &File, mut offset: u64, mut buf: &mut [u8]) -> Result<()> {
+    fn read_exact_at(&self, file: &File, offset: u64, buf: &mut [u8]) -> Result<()> {
         #[cfg(windows)]
         {
+            use jdi_core::CoreError;
             use std::os::windows::fs::FileExt;
+            let (mut offset, mut buf) = (offset, buf);
             while !buf.is_empty() {
                 let read = file.seek_read(buf, offset)?;
                 if read == 0 {
@@ -87,7 +90,6 @@ impl PlatformFs for OsPlatformFs {
         #[cfg(unix)]
         {
             use std::os::unix::fs::FileExt;
-            let _ = &mut offset;
             file.read_exact_at(buf, offset)?;
             Ok(())
         }

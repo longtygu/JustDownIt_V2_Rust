@@ -6,6 +6,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use jdi_core::traits::SecretProtector;
 use jdi_core::{CoreError, Result};
+use parking_lot::Mutex;
 use rand::RngCore;
 
 const DPAPI_V1_PREFIX: &str = "dpapi:v1:";
@@ -15,14 +16,21 @@ const DPAPI_ENTROPY: &[u8] = b"JustDownIt.DPAPI.v1";
 
 pub struct OsSecretProtector {
     data_dir: PathBuf,
+    key_lock: Mutex<()>,
 }
 
 impl OsSecretProtector {
     pub fn new(data_dir: PathBuf) -> Self {
-        Self { data_dir }
+        Self {
+            data_dir,
+            key_lock: Mutex::new(()),
+        }
     }
 
     fn load_or_create_v2_key(&self) -> Result<[u8; 32]> {
+        let _guard = self.key_lock.lock();
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Ok(entry) = keyring::Entry::new("JustDownItV2", "master-key-v2") {
             if let Ok(encoded) = entry.get_password() {
                 if let Ok(bytes) = BASE64.decode(encoded.trim()) {
@@ -40,7 +48,7 @@ impl OsSecretProtector {
             }
         }
 
-        // Fallback for headless Linux / environments without an active Secret Service daemon.
+        // Fallback for headless Linux / environments without an active OS keyring daemon.
         let key_path = self.data_dir.join(".jdi_master.key");
         if key_path.exists() {
             let encoded = std::fs::read_to_string(&key_path)?;
@@ -57,12 +65,7 @@ impl OsSecretProtector {
         std::fs::create_dir_all(&self.data_dir)?;
         let mut key = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut key);
-        std::fs::write(&key_path, BASE64.encode(key))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
-        }
+        write_secret_file_0600(&key_path, BASE64.encode(key).as_bytes())?;
         Ok(key)
     }
 
@@ -97,6 +100,21 @@ impl OsSecretProtector {
             Err(_) => Ok(None),
         }
     }
+}
+
+fn write_secret_file_0600(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    Ok(())
 }
 
 impl SecretProtector for OsSecretProtector {

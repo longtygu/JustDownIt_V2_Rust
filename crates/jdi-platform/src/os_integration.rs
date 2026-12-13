@@ -2,7 +2,7 @@ use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 
 use fs2::FileExt;
-use jdi_core::{CoreError, Result};
+use jdi_core::Result;
 
 pub struct SingleInstanceGuard {
     _lock_file: File,
@@ -57,7 +57,7 @@ pub fn set_autostart(enable: bool, exe_path: &Path) -> Result<()> {
         if status.success() || !enable {
             Ok(())
         } else {
-            Err(CoreError::Platform(format!(
+            Err(jdi_core::CoreError::Platform(format!(
                 "failed to update Windows autostart registry: {status}"
             )))
         }

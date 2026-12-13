@@ -12,7 +12,7 @@ base64.workspace = true
 dirs.workspace = true
 fs2.workspace = true
 jdi-core.workspace = true
-keyring.workspace = true
+parking_lot.workspace = true
 rand.workspace = true
 tokio.workspace = true
 tracing.workspace = true
@@ -23,6 +23,12 @@ windows-sys.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", features = ["apple-native"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -50,9 +50,15 @@ impl PlatformPower for OsPlatformPower {
         }
         #[cfg(target_os = "linux")]
         {
-            let niceness = if enable { 10 } else { 0 };
-            // SAFETY: `setpriority` with `PRIO_PROCESS` and pid `0` adjusts the calling process priority safely.
-            let _ = unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, niceness) };
+            // Avoid irreversible nice +10 lock-in for unprivileged Linux processes (RLIMIT_NICE == 0);
+            // only adjust process nice when running with root privileges so reverting back to 0 succeeds.
+            // SAFETY: `geteuid()` has no preconditions; `setpriority` on pid 0 adjusts current process.
+            unsafe {
+                if libc::geteuid() == 0 {
+                    let niceness = if enable { 10 } else { 0 };
+                    let _ = libc::setpriority(libc::PRIO_PROCESS, 0, niceness);
+                }
+            }
             Ok(())
         }
         #[cfg(target_os = "macos")]
@@ -196,9 +202,7 @@ impl PlatformPower for OsPlatformPower {
             }
             PostCompletionAction::Hibernate => {
                 #[cfg(windows)]
-                let status = std::process::Command::new("rundll32.exe")
-                    .args(["powrprof.dll,SetSuspendState", "1,0,0"])
-                    .status()?;
+                let status = std::process::Command::new("shutdown").arg("/h").status()?;
                 #[cfg(target_os = "linux")]
                 let status = std::process::Command::new("systemctl")
                     .arg("hibernate")

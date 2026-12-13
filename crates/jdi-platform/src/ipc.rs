@@ -50,6 +50,11 @@ mod platform_ipc {
         ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
     };
     use tokio::sync::Mutex;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 
     pub type LocalIpcStream = NamedPipeServer;
     pub type LocalIpcClientStream = NamedPipeClient;
@@ -62,6 +67,56 @@ mod platform_ipc {
         }
     }
 
+    /// Creates a Named Pipe instance restricted to the current-user Owner SID (`OW`)
+    /// and rejecting remote SMB clients.
+    fn create_owner_only_pipe(full_name: &str, first: bool) -> Result<NamedPipeServer> {
+        // SDDL: Protected DACL granting Generic All only to Owner Rights (current user SID).
+        let sddl: Vec<u16> = "D:P(A;;GA;;;OW)\0".encode_utf16().collect();
+        let mut sd_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+
+        // SAFETY: `sddl` is a valid NUL-terminated UTF-16 string; `sd_ptr` receives a LocalAlloc'd SD.
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd_ptr,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 || sd_ptr.is_null() {
+            return Err(CoreError::Security(format!(
+                "failed to build current-user pipe security descriptor: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+
+        let mut sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd_ptr,
+            bInheritHandle: 0,
+        };
+
+        let mut opts = ServerOptions::new();
+        opts.reject_remote_clients(true);
+        if first {
+            opts.first_pipe_instance(true);
+        }
+
+        // SAFETY: `sa` and `sd_ptr` stay alive for the synchronous `CreateNamedPipeW` call
+        // inside `create_with_security_attributes_raw`, and `sd_ptr` is freed immediately after.
+        let res = unsafe {
+            opts.create_with_security_attributes_raw(
+                full_name,
+                (&mut sa as *mut SECURITY_ATTRIBUTES).cast(),
+            )
+        };
+        unsafe {
+            LocalFree(sd_ptr);
+        }
+
+        Ok(res?)
+    }
+
     pub struct LocalIpcListener {
         full_name: String,
         next_server: Mutex<NamedPipeServer>,
@@ -70,10 +125,7 @@ mod platform_ipc {
     impl LocalIpcListener {
         pub fn bind(endpoint: &str) -> Result<Self> {
             let full_name = pipe_path(endpoint);
-            let server = ServerOptions::new()
-                .first_pipe_instance(true)
-                .reject_remote_clients(true)
-                .create(&full_name)?;
+            let server = create_owner_only_pipe(&full_name, true)?;
             Ok(Self {
                 full_name,
                 next_server: Mutex::new(server),
@@ -83,9 +135,7 @@ mod platform_ipc {
         pub async fn accept(&self) -> Result<LocalIpcStream> {
             let mut guard = self.next_server.lock().await;
             guard.connect().await?;
-            let replacement = ServerOptions::new()
-                .reject_remote_clients(true)
-                .create(&self.full_name)?;
+            let replacement = create_owner_only_pipe(&self.full_name, false)?;
             let connected = std::mem::replace(&mut *guard, replacement);
             Ok(connected)
         }
@@ -100,7 +150,6 @@ mod platform_ipc {
                 match ClientOptions::new().open(&full_name) {
                     Ok(client) => return Ok(client),
                     Err(e) if attempt < 9 && e.raw_os_error() == Some(231) => {
-                        // ERROR_PIPE_BUSY
                         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                     }
                     Err(e) => return Err(CoreError::Io(e)),
@@ -115,7 +164,7 @@ mod platform_ipc {
 
 #[cfg(unix)]
 mod platform_ipc {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     use std::path::PathBuf;
 
     use jdi_core::Result;
@@ -124,14 +173,18 @@ mod platform_ipc {
     pub type LocalIpcStream = UnixStream;
     pub type LocalIpcClientStream = UnixStream;
 
-    fn socket_path(endpoint: &str) -> PathBuf {
+    fn socket_dir() -> PathBuf {
         let base = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
             .filter(|p| p.is_dir())
             .unwrap_or_else(std::env::temp_dir);
         // SAFETY: `getuid()` is a standard POSIX syscall with no preconditions.
         let uid = unsafe { libc::getuid() };
-        base.join(format!("{endpoint}-{uid}.sock"))
+        base.join(format!("justdownit-ipc-{uid}"))
+    }
+
+    fn socket_path(endpoint: &str) -> PathBuf {
+        socket_dir().join(format!("{endpoint}.sock"))
     }
 
     pub struct LocalIpcListener {
@@ -141,8 +194,15 @@ mod platform_ipc {
 
     impl LocalIpcListener {
         pub fn bind(endpoint: &str) -> Result<Self> {
-            let path = socket_path(endpoint);
-            if path.exists() {
+            let dir = socket_dir();
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&dir)?;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+
+            let path = dir.join(format!("{endpoint}.sock"));
+            if std::fs::symlink_metadata(&path).is_ok() {
                 let _ = std::fs::remove_file(&path);
             }
             let listener = UnixListener::bind(&path)?;

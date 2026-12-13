@@ -229,3 +229,62 @@ async fn test_wal_checkpoint_and_log_pruning() {
     assert_eq!(repo.get_logs("dl-log", 100).await.unwrap().len(), 10);
     repo.checkpoint_wal().await.unwrap();
 }
+
+#[tokio::test]
+async fn test_repository_protects_credentials_at_rest_and_guards_terminal_status() {
+    struct PrefixProtector;
+    impl jdi_core::traits::SecretProtector for PrefixProtector {
+        fn is_protected(&self, value: &str) -> bool {
+            value.starts_with("enc:v1:")
+        }
+        fn protect(&self, plaintext: &str) -> jdi_core::Result<String> {
+            if plaintext.is_empty() || self.is_protected(plaintext) {
+                return Ok(plaintext.to_string());
+            }
+            Ok(format!("enc:v1:{plaintext}"))
+        }
+        fn unprotect(&self, stored: &str) -> jdi_core::Result<Option<String>> {
+            Ok(Some(
+                stored.strip_prefix("enc:v1:").unwrap_or(stored).to_string(),
+            ))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("secure.db");
+    let db = SqliteDatabase::open(&db_path).unwrap();
+    db.migrate().await.unwrap();
+
+    let repo = SqliteDownloadRepository::with_secrets(db.clone(), Arc::new(PrefixProtector));
+    let mut item = sample_download("dl-sec");
+    item.cookies_json = Some("session=secret".to_string());
+    item.auth_payload = Some("user:pass".to_string());
+    item.proxy_json = Some(r#"{"proxyType":1,"host":"127.0.0.1","port":8080}"#.to_string());
+    item.status = DownloadStatus::Completed;
+    repo.upsert(&item).await.unwrap();
+
+    // Raw DB row must store encrypted ciphertext, not plaintext.
+    let raw_cookie: String = db
+        .execute_with_retry(|conn| {
+            conn.query_row(
+                "SELECT cookies_json FROM downloads WHERE id = 'dl-sec';",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(raw_cookie, "enc:v1:session=secret");
+
+    // Repository load decrypts seamlessly.
+    let loaded = repo.get_by_id("dl-sec").await.unwrap().unwrap();
+    assert_eq!(loaded.cookies_json.as_deref(), Some("session=secret"));
+    assert_eq!(loaded.auth_payload.as_deref(), Some("user:pass"));
+
+    // Late progress update must NEVER overwrite terminal Completed status back to Downloading.
+    repo.update_progress("dl-sec", 123, DownloadStatus::Downloading)
+        .await
+        .unwrap();
+    let after = repo.get_by_id("dl-sec").await.unwrap().unwrap();
+    assert_eq!(after.status, DownloadStatus::Completed);
+}
