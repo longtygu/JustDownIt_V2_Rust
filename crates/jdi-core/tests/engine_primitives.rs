@@ -1,0 +1,209 @@
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+use jdi_core::engine::backpressure::DiskBackpressureController;
+use jdi_core::engine::bandwidth::TokenBucketBandwidthLimiter;
+use jdi_core::engine::block_integrity::{BlockIntegrityVerifier, DEFAULT_BLOCK_SIZE_BYTES};
+use jdi_core::engine::hash_verifier::HashVerifier;
+use jdi_core::engine::segment_coordinator::{SegmentCoordinator, MIN_STEAL_THRESHOLD};
+use jdi_core::engine::zero_merge_writer::ZeroMergeFileWriter;
+use jdi_core::models::{ByteRange, ChunkState, DownloadChunk, HashAlgorithmType};
+use jdi_core::text::{parse_content_disposition_filename, sanitize_filename};
+use jdi_platform::fs::OsPlatformFs;
+
+#[test]
+fn test_filename_sanitizer_blocks_traversal_and_reserved_names() {
+    assert_eq!(sanitize_filename("../../etc/passwd"), "passwd");
+    assert_eq!(sanitize_filename(r"..\..\Windows\System32\cmd.exe"), "cmd.exe");
+    assert_ne!(sanitize_filename("CON.txt").to_uppercase(), "CON.TXT");
+    assert_ne!(sanitize_filename("nul").to_uppercase(), "NUL");
+    assert!(!sanitize_filename("a<b>c:d|e?f*g\0.bin").contains(['<', '>', ':', '|', '?', '*', '\0']));
+    assert_eq!(sanitize_filename("   ...  "), "download.bin");
+
+    let cd = "attachment; filename=\"fallback.zip\"; filename*=UTF-8''T%E1%BB%87p%20t%E1%BA%A3i.zip";
+    assert_eq!(
+        parse_content_disposition_filename(cd).as_deref(),
+        Some("Tệp tải.zip")
+    );
+}
+
+#[test]
+fn test_segment_coordinator_work_stealing_zero_overlap_zero_gaps() {
+    let total: i64 = 10 * 1024 * 1024; // 10 MiB
+    let initial = vec![DownloadChunk {
+        download_id: "dl-1".to_string(),
+        chunk_index: 0,
+        start_offset: 0,
+        end_offset: total - 1,
+        current_offset: 0,
+        state: ChunkState::Pending,
+        updated_at: Utc::now(),
+    }];
+
+    let coord = SegmentCoordinator::new(initial);
+    let lease0 = coord.try_acquire_next(0).expect("initial lease");
+    assert_eq!(lease0.start_offset, 0);
+    assert_eq!(lease0.end_offset(), total - 1);
+
+    // Advance worker 0 slightly, then let workers 1, 2, 3 steal half of the largest active segment.
+    coord.report_progress(lease0.chunk_index, 1024);
+    let lease1 = coord.try_steal_work(1).expect("worker 1 steals");
+    let lease2 = coord.try_steal_work(2).expect("worker 2 steals");
+    let lease3 = coord.try_steal_work(3).expect("worker 3 steals");
+
+    // Every lease must satisfy start <= end and collectively cover [0, total) with zero overlap.
+    let mut leases = vec![lease0, lease1, lease2, lease3];
+    leases.sort_by_key(|l| l.start_offset);
+
+    let mut expected_next = 0i64;
+    for l in &leases {
+        assert_eq!(l.start_offset, expected_next);
+        let end = l.end_offset();
+        assert!(end >= l.start_offset);
+        expected_next = end + 1;
+    }
+    assert_eq!(expected_next, total);
+
+    // Verify work-stealing stops once remaining bytes <= MIN_STEAL_THRESHOLD.
+    let tiny = vec![DownloadChunk {
+        download_id: "dl-2".to_string(),
+        chunk_index: 0,
+        start_offset: 0,
+        end_offset: MIN_STEAL_THRESHOLD - 1,
+        current_offset: 0,
+        state: ChunkState::Pending,
+        updated_at: Utc::now(),
+    }];
+    let small_coord = SegmentCoordinator::new(tiny);
+    let _l = small_coord.try_acquire_next(0).unwrap();
+    assert!(small_coord.try_steal_work(1).is_none());
+}
+
+#[tokio::test]
+async fn test_disk_backpressure_blocks_when_ram_cap_reached() {
+    let bp = DiskBackpressureController::new(16); // 16 MiB cap
+    let p1 = bp.acquire(16 * 1024 * 1024).await.unwrap();
+
+    // Next 1 MiB must block because 16 MiB cap is full.
+    let timed = tokio::time::timeout(
+        Duration::from_millis(80),
+        bp.acquire(1024 * 1024),
+    )
+    .await;
+    assert!(timed.is_err(), "acquire should block while RAM cap is exhausted");
+
+    drop(p1);
+    let p2 = tokio::time::timeout(
+        Duration::from_millis(200),
+        bp.acquire(1024 * 1024),
+    )
+    .await
+    .expect("acquire should succeed once permit released")
+    .unwrap();
+    drop(p2);
+}
+
+#[tokio::test]
+async fn test_zero_merge_writer_out_of_order_writes_and_atomic_finalize() {
+    let dir = tempfile::tempdir().unwrap();
+    let temp_path = dir.path().join("payload.bin.jdi.part");
+    let final_path = dir.path().join("payload.bin");
+
+    let mut expected = vec![0u8; 256 * 1024];
+    for (i, b) in expected.iter_mut().enumerate() {
+        *b = (i % 251) as u8;
+    }
+
+    let fs = Arc::new(OsPlatformFs);
+    let bp = Arc::new(DiskBackpressureController::new(16));
+    let writer = ZeroMergeFileWriter::open(
+        temp_path.clone(),
+        Some(expected.len() as u64),
+        fs,
+        bp,
+        64 * 1024,
+    )
+    .unwrap();
+
+    // Write second half before first half.
+    writer
+        .write_at(128 * 1024, &expected[128 * 1024..])
+        .await
+        .unwrap();
+    writer.write_at(0, &expected[..128 * 1024]).await.unwrap();
+    writer.finalize(&final_path).await.unwrap();
+
+    assert!(!temp_path.exists());
+    let actual = tokio::fs::read(&final_path).await.unwrap();
+    assert_eq!(actual, expected);
+}
+
+#[tokio::test]
+async fn test_block_integrity_verifier_pinpoints_and_merges_corrupt_ranges() {
+    let dir = tempfile::tempdir().unwrap();
+    let file_path = dir.path().join("blocks.bin");
+    let mut data = vec![0x42u8; 4 * DEFAULT_BLOCK_SIZE_BYTES];
+    tokio::fs::write(&file_path, &data).await.unwrap();
+
+    let good_hashes = BlockIntegrityVerifier::compute_block_hashes(&file_path, DEFAULT_BLOCK_SIZE_BYTES)
+        .await
+        .unwrap();
+    assert_eq!(good_hashes.len(), 4);
+
+    // Corrupt bytes in block 1 and block 2.
+    data[DEFAULT_BLOCK_SIZE_BYTES + 10] ^= 0xFF;
+    data[2 * DEFAULT_BLOCK_SIZE_BYTES + 50] ^= 0xFF;
+    tokio::fs::write(&file_path, &data).await.unwrap();
+
+    let corrupt = BlockIntegrityVerifier::find_corrupt_ranges(
+        &file_path,
+        &good_hashes,
+        DEFAULT_BLOCK_SIZE_BYTES,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        corrupt,
+        vec![ByteRange::new(
+            DEFAULT_BLOCK_SIZE_BYTES as i64,
+            (3 * DEFAULT_BLOCK_SIZE_BYTES - 1) as i64
+        )]
+    );
+}
+
+#[tokio::test]
+async fn test_hash_verifier_md5_sha1_sha256_sha512() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hello.txt");
+    tokio::fs::write(&path, b"JustDownIt").await.unwrap();
+
+    let md5 = HashVerifier::compute(&path, HashAlgorithmType::Md5).await.unwrap();
+    let sha1 = HashVerifier::compute(&path, HashAlgorithmType::Sha1).await.unwrap();
+    let sha256 = HashVerifier::compute(&path, HashAlgorithmType::Sha256).await.unwrap();
+    let sha512 = HashVerifier::compute(&path, HashAlgorithmType::Sha512).await.unwrap();
+
+    assert_eq!(md5.len(), 32);
+    assert_eq!(sha1.len(), 40);
+    assert_eq!(sha256.len(), 64);
+    assert_eq!(sha512.len(), 128);
+
+    let res = HashVerifier::verify(&path, HashAlgorithmType::Sha256, &sha256.to_uppercase())
+        .await
+        .unwrap();
+    assert!(res.is_match);
+}
+
+#[tokio::test]
+async fn test_bandwidth_limiter_throttles_burst() {
+    let limiter = TokenBucketBandwidthLimiter::new(512 * 1024); // 512 KiB/s
+    let start = Instant::now();
+    // Consume 256 KiB in 4 x 64 KiB chunks.
+    for _ in 0..4 {
+        limiter.throttle("dl-1", 64 * 1024).await;
+    }
+    let elapsed = start.elapsed();
+    // First burst uses initial bucket, subsequent refills must introduce real pacing.
+    assert!(elapsed >= Duration::from_millis(120), "elapsed was {elapsed:?}");
+}
