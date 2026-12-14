@@ -6,6 +6,7 @@ pub mod automation;
 pub mod eco;
 pub mod engine;
 pub mod error;
+pub mod media;
 pub mod models;
 pub mod protocols;
 pub mod settings_store;
