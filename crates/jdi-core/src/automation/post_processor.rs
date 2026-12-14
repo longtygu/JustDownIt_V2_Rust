@@ -152,10 +152,7 @@ impl PostProcessor {
             if let Some(scanner) = self.resolve_malware_scanner() {
                 virus_scan_executed = true;
                 let args = build_scanner_args(&scanner, &current_path);
-                let code = self
-                    .runner
-                    .run(&scanner.to_string_lossy(), &args)
-                    .await?;
+                let code = self.runner.run(&scanner.to_string_lossy(), &args).await?;
                 virus_scan_clean = Some(code == 0);
                 if code != 0 {
                     return Ok(PostProcessResult {
@@ -186,7 +183,8 @@ impl PostProcessor {
         let mut extracted_directory = None;
         if options.auto_extract_archives && is_supported_archive(&current_path) {
             let dest_dir = default_extract_dir(&current_path);
-            self.extract_archive_safely(&current_path, &dest_dir).await?;
+            self.extract_archive_safely(&current_path, &dest_dir)
+                .await?;
             extracted = true;
             extracted_directory = Some(dest_dir.to_string_lossy().into_owned());
         }
@@ -195,7 +193,8 @@ impl PostProcessor {
         let mut converted = false;
         let mut converted_file_path = None;
         if options.auto_convert_media {
-            if let Some((is_video, target_fmt)) = resolve_auto_convert_target(&current_path, options)
+            if let Some((is_video, target_fmt)) =
+                resolve_auto_convert_target(&current_path, options)
             {
                 if let Some(out) = self
                     .convert_media(
@@ -263,9 +262,11 @@ impl PostProcessor {
                 }
                 PostProcessActionType::MoveToDirectory => {
                     if !rule.target_directory.trim().is_empty() {
-                        current_path =
-                            move_file_into_dir(&current_path, Path::new(rule.target_directory.trim()))
-                                .await?;
+                        current_path = move_file_into_dir(
+                            &current_path,
+                            Path::new(rule.target_directory.trim()),
+                        )
+                        .await?;
                         custom_rules_executed += 1;
                     }
                 }
@@ -276,7 +277,8 @@ impl PostProcessor {
                         } else {
                             PathBuf::from(rule.target_directory.trim())
                         };
-                        self.extract_archive_safely(&current_path, &dest_dir).await?;
+                        self.extract_archive_safely(&current_path, &dest_dir)
+                            .await?;
                         extracted = true;
                         extracted_directory = Some(dest_dir.to_string_lossy().into_owned());
                         custom_rules_executed += 1;
@@ -519,7 +521,9 @@ pub fn split_command_template_argv(template: &str, file_path: &Path) -> Result<V
             }
             (None, c) if c.is_whitespace() => {
                 if !current.is_empty() {
-                    args.push(substitute_placeholders(&current, &file_str, &dir_str, &name_str));
+                    args.push(substitute_placeholders(
+                        &current, &file_str, &dir_str, &name_str,
+                    ));
                     current.clear();
                 }
             }
@@ -534,7 +538,9 @@ pub fn split_command_template_argv(template: &str, file_path: &Path) -> Result<V
         ));
     }
     if !current.is_empty() {
-        args.push(substitute_placeholders(&current, &file_str, &dir_str, &name_str));
+        args.push(substitute_placeholders(
+            &current, &file_str, &dir_str, &name_str,
+        ));
     }
 
     Ok(args)
@@ -549,7 +555,9 @@ fn substitute_placeholders(token: &str, file: &str, dir: &str, name: &str) -> St
 
 fn validate_safe_extract_path(dest_root: &Path, entry_name: &str) -> Result<PathBuf> {
     if entry_name.contains('\0') {
-        return Err(CoreError::Security("archive entry contains NUL byte".into()));
+        return Err(CoreError::Security(
+            "archive entry contains NUL byte".into(),
+        ));
     }
     let normalized = entry_name.replace('\\', "/");
     let rel = Path::new(&normalized);
@@ -735,48 +743,44 @@ fn extract_7z_safely(
     let mut total_written = 0u64;
     let mut count = 0usize;
 
-    sevenz_rust::decompress_file_with_extract_fn(
-        archive_path,
-        dest_dir,
-        |entry, reader, _| {
-            count += 1;
-            if count > MAX_ARCHIVE_ENTRIES {
-                return Err(sevenz_rust::Error::other(
-                    "7z archive exceeds maximum entry count",
-                ));
-            }
-            let target = validate_safe_extract_path(dest_dir, entry.name())
+    sevenz_rust::decompress_file_with_extract_fn(archive_path, dest_dir, |entry, reader, _| {
+        count += 1;
+        if count > MAX_ARCHIVE_ENTRIES {
+            return Err(sevenz_rust::Error::other(
+                "7z archive exceeds maximum entry count",
+            ));
+        }
+        let target = validate_safe_extract_path(dest_dir, entry.name())
+            .map_err(|e| sevenz_rust::Error::other(e.to_string()))?;
+        if entry.is_directory() {
+            std::fs::create_dir_all(&target)
                 .map_err(|e| sevenz_rust::Error::other(e.to_string()))?;
-            if entry.is_directory() {
-                std::fs::create_dir_all(&target)
-                    .map_err(|e| sevenz_rust::Error::other(e.to_string()))?;
-                return Ok(true);
+            return Ok(true);
+        }
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| sevenz_rust::Error::other(e.to_string()))?;
+        }
+        let mut out =
+            File::create(&target).map_err(|e| sevenz_rust::Error::other(e.to_string()))?;
+        let remaining_cap = max_bytes.saturating_sub(total_written).saturating_add(1);
+        let mut limited = reader.take(remaining_cap);
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = limited
+                .read(&mut buf)
+                .map_err(|e| sevenz_rust::Error::other(e.to_string()))?;
+            if n == 0 {
+                break;
             }
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| sevenz_rust::Error::other(e.to_string()))?;
-            }
-            let mut out =
-                File::create(&target).map_err(|e| sevenz_rust::Error::other(e.to_string()))?;
-            let remaining_cap = max_bytes.saturating_sub(total_written).saturating_add(1);
-            let mut limited = reader.take(remaining_cap);
-            let mut buf = [0u8; 64 * 1024];
-            loop {
-                let n = limited
-                    .read(&mut buf)
-                    .map_err(|e| sevenz_rust::Error::other(e.to_string()))?;
-                if n == 0 {
-                    break;
-                }
-                total_written = total_written.saturating_add(n as u64);
-                check_bomb_limits(total_written, archive_size, max_bytes, max_ratio)
-                    .map_err(|e| sevenz_rust::Error::other(e.to_string()))?;
-                std::io::Write::write_all(&mut out, &buf[..n])
-                    .map_err(|e| sevenz_rust::Error::other(e.to_string()))?;
-            }
-            Ok(true)
-        },
-    )
+            total_written = total_written.saturating_add(n as u64);
+            check_bomb_limits(total_written, archive_size, max_bytes, max_ratio)
+                .map_err(|e| sevenz_rust::Error::other(e.to_string()))?;
+            std::io::Write::write_all(&mut out, &buf[..n])
+                .map_err(|e| sevenz_rust::Error::other(e.to_string()))?;
+        }
+        Ok(true)
+    })
     .map_err(|e| CoreError::Security(format!("7z extraction error: {e}")))?;
 
     Ok(())
@@ -801,10 +805,7 @@ fn unique_path(path: &Path) -> PathBuf {
         return path.to_path_buf();
     }
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("file");
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
     let ext = path
         .extension()
         .and_then(|e| e.to_str())

@@ -79,7 +79,10 @@ impl SiteRulesService {
             .filter(|s| !s.is_empty())
         {
             let is_default_dir = req.save_directory.trim().is_empty()
-                || paths_equal_ci(&req.save_directory, &self.settings.default_download_directory);
+                || paths_equal_ci(
+                    &req.save_directory,
+                    &self.settings.default_download_directory,
+                );
             if is_default_dir {
                 req.save_directory = rule_dir.to_string();
             }

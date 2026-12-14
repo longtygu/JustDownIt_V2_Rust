@@ -9,9 +9,7 @@ use jdi_core::models::{PortableSettings, ProxyConfig, ProxyType};
 use jdi_core::protocols::debrid::DebridService;
 use jdi_core::protocols::ftp::{parse_ftp_target, FtpProtocolHandler};
 use jdi_core::protocols::sftp::{parse_sftp_target, SftpProtocolHandler};
-use jdi_core::protocols::tls_impersonation::{
-    build_curl_stdin_config, TlsImpersonationService,
-};
+use jdi_core::protocols::tls_impersonation::{build_curl_stdin_config, TlsImpersonationService};
 use serde_json::json;
 
 #[tokio::test]
@@ -27,7 +25,11 @@ async fn test_debrid_real_debrid_unrestrict_and_verify_account() {
             .and_then(|v| v.to_str().ok())
             .unwrap_or_default();
         if auth != format!("Bearer {}", st.expected_key) {
-            return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "bad_token" }))).into_response();
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "bad_token" })),
+            )
+                .into_response();
         }
         Json(json!({
             "username": "longtygu",
@@ -45,7 +47,11 @@ async fn test_debrid_real_debrid_unrestrict_and_verify_account() {
             .and_then(|v| v.to_str().ok())
             .unwrap_or_default();
         if auth != format!("Bearer {}", st.expected_key) {
-            return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "bad_token" }))).into_response();
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "bad_token" })),
+            )
+                .into_response();
         }
         Json(json!({
             "download": "https://cdn.real-debrid.com/d/ABC/movie.mkv",
@@ -75,7 +81,10 @@ async fn test_debrid_real_debrid_unrestrict_and_verify_account() {
         ..Default::default()
     };
 
-    let svc = DebridService::with_base_url_override(settings, format!("http://127.0.0.1:{}", addr.port()));
+    let svc = DebridService::with_base_url_override(
+        settings,
+        format!("http://127.0.0.1:{}", addr.port()),
+    );
     assert!(svc.is_configured());
 
     let account = svc
@@ -142,8 +151,12 @@ fn test_ftp_and_sftp_url_target_parsing() {
     assert_eq!(ftp.username, "alice");
     assert_eq!(ftp.password, "s3cr3t");
     assert_eq!(ftp.remote_path, "/pub/release.zip");
-    assert!(FtpProtocolHandler::can_handle("ftp://ftp.example.com/a.bin"));
-    assert!(FtpProtocolHandler::can_handle("ftps://ftp.example.com/a.bin"));
+    assert!(FtpProtocolHandler::can_handle(
+        "ftp://ftp.example.com/a.bin"
+    ));
+    assert!(FtpProtocolHandler::can_handle(
+        "ftps://ftp.example.com/a.bin"
+    ));
     assert!(!FtpProtocolHandler::can_handle("https://example.com/a.bin"));
 
     let sftp = parse_sftp_target("sftp://bob:pw@ssh.example.com/var/data/dump.tar.gz").unwrap();
@@ -152,6 +165,8 @@ fn test_ftp_and_sftp_url_target_parsing() {
     assert_eq!(sftp.username, "bob");
     assert_eq!(sftp.password.as_deref(), Some("pw"));
     assert_eq!(sftp.remote_path, "/var/data/dump.tar.gz");
-    assert!(SftpProtocolHandler::can_handle("sftp://ssh.example.com/a.bin"));
+    assert!(SftpProtocolHandler::can_handle(
+        "sftp://ssh.example.com/a.bin"
+    ));
     assert!(!SftpProtocolHandler::can_handle("http://example.com/a.bin"));
 }

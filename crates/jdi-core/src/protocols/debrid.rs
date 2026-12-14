@@ -74,11 +74,7 @@ impl DebridService {
         format!("{base}{path}")
     }
 
-    pub async fn verify_account(
-        &self,
-        provider: &str,
-        api_key: &str,
-    ) -> Result<DebridAccountInfo> {
+    pub async fn verify_account(&self, provider: &str, api_key: &str) -> Result<DebridAccountInfo> {
         let norm = if provider.trim().is_empty() {
             "RealDebrid"
         } else {
@@ -136,10 +132,7 @@ impl DebridService {
                 })
             }
             "ALLDEBRID" | "ALL-DEBRID" => {
-                let url = self.endpoint(
-                    "https://api.alldebrid.com",
-                    "/v4/user?agent=JustDownIt",
-                );
+                let url = self.endpoint("https://api.alldebrid.com", "/v4/user?agent=JustDownIt");
                 let resp = self
                     .client
                     .get(url)
@@ -163,9 +156,10 @@ impl DebridService {
                         .and_then(|u| u.get("username"))
                         .and_then(Value::as_str)
                         .map(ToOwned::to_owned),
-                    account_type: user.and_then(|u| u.get("isPremium")).and_then(Value::as_bool).map(
-                        |p| if p { "premium" } else { "free" }.to_string(),
-                    ),
+                    account_type: user
+                        .and_then(|u| u.get("isPremium"))
+                        .and_then(Value::as_bool)
+                        .map(|p| if p { "premium" } else { "free" }.to_string()),
                     message: if ok {
                         "Connected".to_string()
                     } else {
@@ -174,10 +168,7 @@ impl DebridService {
                 })
             }
             "PREMIUMIZE" => {
-                let url = self.endpoint(
-                    "https://www.premiumize.me",
-                    "/api/account/info",
-                );
+                let url = self.endpoint("https://www.premiumize.me", "/api/account/info");
                 let resp = self
                     .client
                     .get(url)
@@ -371,10 +362,8 @@ impl DebridService {
                 }))
             }
             "TORBOX" => {
-                let url = self.endpoint(
-                    "https://api.torbox.app",
-                    "/v1/api/webdl/createwebdownload",
-                );
+                let url =
+                    self.endpoint("https://api.torbox.app", "/v1/api/webdl/createwebdownload");
                 let resp = self
                     .client
                     .post(url)

@@ -146,11 +146,7 @@ impl YtDlpMediaEngine {
         self.yt_dlp_path.is_file()
     }
 
-    pub async fn probe_formats(
-        &self,
-        url: &str,
-        raw_cookies: Option<&str>,
-    ) -> Result<MediaInfo> {
+    pub async fn probe_formats(&self, url: &str, raw_cookies: Option<&str>) -> Result<MediaInfo> {
         if !self.is_available() {
             return Err(CoreError::NotFound(format!(
                 "yt-dlp not found at {}",

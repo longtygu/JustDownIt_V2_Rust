@@ -214,13 +214,13 @@ impl SftpProtocolHandler {
     ) -> Result<i64> {
         let target = parse_sftp_target(raw_url)?;
         let sftp = Self::connect_session(&target, ssh_key_path, ssh_key_passphrase).await?;
-        let mut remote_file = sftp
-            .open(&target.remote_path)
-            .await
-            .map_err(|e| CoreError::Http {
-                status: None,
-                message: format!("SFTP open failed: {e}"),
-            })?;
+        let mut remote_file =
+            sftp.open(&target.remote_path)
+                .await
+                .map_err(|e| CoreError::Http {
+                    status: None,
+                    message: format!("SFTP open failed: {e}"),
+                })?;
 
         if resume_offset > 0 {
             remote_file.seek(SeekFrom::Start(resume_offset)).await?;

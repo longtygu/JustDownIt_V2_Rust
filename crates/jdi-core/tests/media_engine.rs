@@ -2,7 +2,9 @@ use std::time::Duration;
 
 use jdi_core::media::parser::YtDlpParser;
 use jdi_core::media::updater::{resolve_tool_download_urls, MediaToolUpdaterService, TargetOs};
-use jdi_core::media::yt_dlp::{build_yt_dlp_args, write_ephemeral_cookie_file, YtDlpDownloadRequest};
+use jdi_core::media::yt_dlp::{
+    build_yt_dlp_args, write_ephemeral_cookie_file, YtDlpDownloadRequest,
+};
 
 #[test]
 fn test_yt_dlp_parser_parses_info_json_and_progress_lines() {
@@ -60,7 +62,11 @@ fn test_yt_dlp_args_never_expose_raw_cookies_and_ephemeral_cookie_file_cleans_up
     let args = build_yt_dlp_args(&YtDlpDownloadRequest {
         url: "https://www.youtube.com/watch?v=abc".to_string(),
         format_id: "bestvideo+bestaudio/best".to_string(),
-        output_template: dir.path().join("%(title)s.%(ext)s").to_string_lossy().into_owned(),
+        output_template: dir
+            .path()
+            .join("%(title)s.%(ext)s")
+            .to_string_lossy()
+            .into_owned(),
         ffmpeg_location: Some(dir.path().join("ffmpeg")),
         cookie_file: Some(cookie_file.path().to_path_buf()),
         referer: Some("https://www.youtube.com/".to_string()),
@@ -69,13 +75,19 @@ fn test_yt_dlp_args_never_expose_raw_cookies_and_ephemeral_cookie_file_cleans_up
 
     // Raw cookie secret MUST NOT appear anywhere in CLI arguments!
     for arg in &args {
-        assert!(!arg.contains("topsecret123"), "cookie leaked into argv: {arg}");
+        assert!(
+            !arg.contains("topsecret123"),
+            "cookie leaked into argv: {arg}"
+        );
     }
     assert!(args.iter().any(|a| a == "--cookies"));
 
     let path_copy = cookie_file.path().to_path_buf();
     drop(cookie_file);
-    assert!(!path_copy.exists(), "ephemeral cookie file must be deleted on drop");
+    assert!(
+        !path_copy.exists(),
+        "ephemeral cookie file must be deleted on drop"
+    );
 }
 
 #[test]

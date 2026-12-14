@@ -9,6 +9,7 @@ use parking_lot::{Mutex, RwLock};
 use tokio::sync::{broadcast, Notify};
 use uuid::Uuid;
 
+use crate::automation::site_rules::SiteRulesService;
 use crate::engine::backpressure::DiskBackpressureController;
 use crate::engine::bandwidth::TokenBucketBandwidthLimiter;
 use crate::engine::hash_verifier::HashVerifier;
@@ -19,10 +20,13 @@ use crate::models::{
     DownloadRequest, DownloadStatus, EngineSnapshot, HashAlgorithmType, PortableSettings,
     PowerSource, ProxyConfig,
 };
+use crate::protocols::debrid::DebridService;
+use crate::protocols::ftp::FtpProtocolHandler;
 use crate::protocols::host_cap_tracker::HostCapTracker;
 use crate::protocols::host_resolvers::HostResolverService;
 use crate::protocols::http::HttpProtocolHandler;
 use crate::protocols::multi_ip_dns::MultiIpDnsResolver;
+use crate::protocols::sftp::SftpProtocolHandler;
 use crate::text::sanitize_filename;
 use crate::traits::{DownloadRepository, PlatformServices};
 use crate::{CoreError, Result};
@@ -138,6 +142,8 @@ impl DownloadEngine {
     }
 
     pub async fn enqueue(self: &Arc<Self>, req: DownloadRequest) -> Result<DownloadItem> {
+        let settings = self.settings.read().clone();
+        let req = SiteRulesService::new(settings.clone()).apply_rule(req);
         let raw_url = req.url.trim();
         let parsed = url::Url::parse(raw_url)
             .map_err(|e| CoreError::InvalidArgument(format!("invalid download URL: {e}")))?;
@@ -154,7 +160,6 @@ impl DownloadEngine {
             }
         };
 
-        let settings = self.settings.read().clone();
         let save_dir = if req.save_directory.trim().is_empty() {
             settings.default_download_directory.clone()
         } else {
@@ -448,11 +453,49 @@ impl DownloadEngine {
             .ok_or_else(|| CoreError::NotFound(download_id.to_string()))?;
 
         let settings = self.settings.read().clone();
-        let headers: HashMap<String, String> = item
+
+        // Dispatch FTP / SFTP downloads to their native Rust protocol handlers.
+        if matches!(
+            item.protocol,
+            DownloadProtocol::Ftp | DownloadProtocol::Sftp
+        ) {
+            return self
+                .execute_ftp_or_sftp_task(&mut item, &settings, cancel_flag)
+                .await;
+        }
+
+        let mut headers: HashMap<String, String> = item
             .headers_json
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok())
             .unwrap_or_default();
+
+        // Inject Authorization header for Basic / Bearer auth when not already supplied.
+        if let Some(payload) = item
+            .auth_payload
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let has_auth = headers
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("authorization"));
+            if !has_auth {
+                match item.auth_type {
+                    AuthType::Bearer => {
+                        headers.insert("Authorization".to_string(), format!("Bearer {payload}"));
+                    }
+                    AuthType::Basic => {
+                        use base64::Engine;
+                        let encoded =
+                            base64::engine::general_purpose::STANDARD.encode(payload.as_bytes());
+                        headers.insert("Authorization".to_string(), format!("Basic {encoded}"));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         let proxy: Option<ProxyConfig> = item
             .proxy_json
             .as_deref()
@@ -465,11 +508,18 @@ impl DownloadEngine {
             Duration::from_secs(settings.read_timeout_seconds.max(5) as u64),
         )?);
 
-        let effective_url = if settings.enable_host_resolvers {
+        let mut effective_url = if settings.enable_host_resolvers {
             HostResolverService::resolve_url(handler.client(), &item.url).await
         } else {
             item.url.clone()
         };
+
+        if settings.enable_debrid && !settings.debrid_api_key.trim().is_empty() {
+            let debrid = DebridService::new(settings.clone());
+            if let Ok(Some(unrestricted)) = debrid.unrestrict_link(&effective_url).await {
+                effective_url = unrestricted.direct_url;
+            }
+        }
 
         let probe = handler
             .probe(&effective_url, &headers, item.cookies_json.as_deref())
@@ -737,6 +787,90 @@ impl DownloadEngine {
         self.repo.upsert(&item).await?;
         self.repo
             .append_log(download_id, "Info", "Download completed")
+            .await?;
+        Ok(())
+    }
+
+    async fn execute_ftp_or_sftp_task(
+        &self,
+        item: &mut DownloadItem,
+        settings: &PortableSettings,
+        cancel_flag: &Arc<AtomicBool>,
+    ) -> Result<()> {
+        let probe = match item.protocol {
+            DownloadProtocol::Ftp => FtpProtocolHandler::probe(&item.url).await?,
+            DownloadProtocol::Sftp => {
+                let key_path = (item.auth_type == AuthType::SshKey)
+                    .then(|| item.auth_payload.as_deref().map(PathBuf::from))
+                    .flatten();
+                SftpProtocolHandler::probe(&item.url, key_path.as_deref(), None).await?
+            }
+            _ => unreachable!(),
+        };
+
+        if let Some(total) = probe.total_bytes {
+            item.total_bytes = total;
+        }
+        item.supports_ranges = probe.supports_ranges;
+        item.status = DownloadStatus::Downloading;
+        item.updated_at = Utc::now();
+        self.repo.upsert(item).await?;
+
+        let resume_offset = tokio::fs::metadata(&item.temp_path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
+
+        let writer = Arc::new(ZeroMergeFileWriter::open(
+            PathBuf::from(&item.temp_path),
+            (item.total_bytes > 0).then_some(item.total_bytes as u64),
+            self.platform.fs(),
+            Arc::clone(&self.backpressure),
+            settings.buffer_flush_size_ac_bytes.max(65_536) as usize,
+        )?);
+
+        let written = match item.protocol {
+            DownloadProtocol::Ftp => {
+                FtpProtocolHandler::download(
+                    &item.id,
+                    &item.url,
+                    resume_offset,
+                    Arc::clone(&writer),
+                    Arc::clone(&self.limiter),
+                    Arc::clone(cancel_flag),
+                )
+                .await?
+            }
+            DownloadProtocol::Sftp => {
+                let key_path = (item.auth_type == AuthType::SshKey)
+                    .then(|| item.auth_payload.as_deref().map(PathBuf::from))
+                    .flatten();
+                SftpProtocolHandler::download(
+                    &item.id,
+                    &item.url,
+                    resume_offset,
+                    key_path.as_deref(),
+                    None,
+                    Arc::clone(&writer),
+                    Arc::clone(&self.limiter),
+                    Arc::clone(cancel_flag),
+                )
+                .await?
+            }
+            _ => unreachable!(),
+        };
+
+        writer.finalize(Path::new(&item.final_path)).await?;
+        item.downloaded_bytes = written;
+        if item.total_bytes < 0 {
+            item.total_bytes = written;
+        }
+        item.status = DownloadStatus::Completed;
+        item.completed_at = Some(Utc::now());
+        item.updated_at = Utc::now();
+        self.repo.upsert(item).await?;
+        self.repo
+            .append_log(&item.id, "Info", "FTP/SFTP download completed")
             .await?;
         Ok(())
     }

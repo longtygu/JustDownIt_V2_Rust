@@ -58,7 +58,9 @@ pub fn parse_ftp_target(raw_url: &str) -> Result<FtpTarget> {
         .decode_utf8_lossy()
         .into_owned();
     if remote_path.is_empty() || remote_path == "/" {
-        return Err(CoreError::InvalidArgument("FTP URL missing file path".into()));
+        return Err(CoreError::InvalidArgument(
+            "FTP URL missing file path".into(),
+        ));
     }
 
     Ok(FtpTarget {
@@ -84,10 +86,12 @@ impl FtpProtocolHandler {
         let url_owned = raw_url.to_string();
 
         tokio::task::spawn_blocking(move || {
-            let mut stream = FtpStream::connect((target.host.as_str(), target.port))
-                .map_err(|e| CoreError::Http {
-                    status: None,
-                    message: format!("FTP connect failed: {e}"),
+            let mut stream =
+                FtpStream::connect((target.host.as_str(), target.port)).map_err(|e| {
+                    CoreError::Http {
+                        status: None,
+                        message: format!("FTP connect failed: {e}"),
+                    }
                 })?;
             stream
                 .login(&target.username, &target.password)
@@ -133,10 +137,12 @@ impl FtpProtocolHandler {
         let rt = tokio::runtime::Handle::current();
 
         tokio::task::spawn_blocking(move || {
-            let mut stream = FtpStream::connect((target.host.as_str(), target.port))
-                .map_err(|e| CoreError::Http {
-                    status: None,
-                    message: format!("FTP connect failed: {e}"),
+            let mut stream =
+                FtpStream::connect((target.host.as_str(), target.port)).map_err(|e| {
+                    CoreError::Http {
+                        status: None,
+                        message: format!("FTP connect failed: {e}"),
+                    }
                 })?;
             stream
                 .login(&target.username, &target.password)
@@ -160,12 +166,13 @@ impl FtpProtocolHandler {
                     })?;
             }
 
-            let mut reader = stream
-                .retr_as_stream(&target.remote_path)
-                .map_err(|e| CoreError::Http {
-                    status: None,
-                    message: format!("FTP RETR failed: {e}"),
-                })?;
+            let mut reader =
+                stream
+                    .retr_as_stream(&target.remote_path)
+                    .map_err(|e| CoreError::Http {
+                        status: None,
+                        message: format!("FTP RETR failed: {e}"),
+                    })?;
 
             let mut offset = resume_offset;
             let mut buf = vec![0u8; 256 * 1024];

@@ -159,8 +159,7 @@ impl TlsImpersonationService {
             });
         };
 
-        let config_payload =
-            build_curl_stdin_config(url, dest_temp_path, headers, cookies, proxy)?;
+        let config_payload = build_curl_stdin_config(url, dest_temp_path, headers, cookies, proxy)?;
 
         let mut child = Command::new(&binary)
             .args(["--config", "-"])

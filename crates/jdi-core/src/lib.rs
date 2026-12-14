@@ -11,6 +11,8 @@ pub mod models;
 pub mod protocols;
 pub mod settings_store;
 pub mod text;
+pub mod torrent;
 pub mod traits;
+pub mod updates;
 
 pub use error::{CoreError, Result};

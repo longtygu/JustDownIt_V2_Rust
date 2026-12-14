@@ -123,7 +123,10 @@ async fn test_post_processor_extracts_valid_zip_and_auto_moves() {
     assert!(moved_zip.starts_with(&move_dir));
     assert!(moved_zip.exists());
     let extracted_file = PathBuf::from(res.extracted_directory.unwrap()).join("folder/hello.txt");
-    assert_eq!(std::fs::read_to_string(extracted_file).unwrap(), "safe-content");
+    assert_eq!(
+        std::fs::read_to_string(extracted_file).unwrap(),
+        "safe-content"
+    );
 }
 
 #[tokio::test]
@@ -181,7 +184,12 @@ async fn test_post_processor_halts_on_malware_flag_and_runs_safe_argv_custom_rul
             &sample_item(&sample),
             &PostProcessOptions {
                 scan_with_malware_scanner: true,
-                auto_move_directory: Some(dir.path().join("should-not-exist").to_string_lossy().into_owned()),
+                auto_move_directory: Some(
+                    dir.path()
+                        .join("should-not-exist")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
                 ..Default::default()
             },
         )
@@ -192,11 +200,8 @@ async fn test_post_processor_halts_on_malware_flag_and_runs_safe_argv_custom_rul
     assert!(!dir.path().join("should-not-exist").exists());
 
     // 2. RunCommand splits argv directly without shell interpolation (no cmd/sh injection).
-    let argv = split_command_template_argv(
-        "mytool --input \"{file}\" --dir \"{dir}\"",
-        &sample,
-    )
-    .unwrap();
+    let argv =
+        split_command_template_argv("mytool --input \"{file}\" --dir \"{dir}\"", &sample).unwrap();
     assert_eq!(argv[0], "mytool");
     assert_eq!(argv[1], "--input");
     assert_eq!(argv[2], sample.to_string_lossy());

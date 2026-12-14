@@ -218,13 +218,18 @@ fn get_f64(obj: &Value, key: &str) -> Option<f64> {
 
 fn get_i32(obj: &Value, key: &str) -> Option<i32> {
     let v = obj.get(key)?;
-    v.as_i64()
-        .and_then(|n| i32::try_from(n).ok())
-        .or_else(|| v.as_f64().filter(|f| f.is_finite()).map(|f| f.round() as i32))
+    v.as_i64().and_then(|n| i32::try_from(n).ok()).or_else(|| {
+        v.as_f64()
+            .filter(|f| f.is_finite())
+            .map(|f| f.round() as i32)
+    })
 }
 
 fn get_i64(obj: &Value, key: &str) -> Option<i64> {
     let v = obj.get(key)?;
-    v.as_i64()
-        .or_else(|| v.as_f64().filter(|f| f.is_finite()).map(|f| f.round() as i64))
+    v.as_i64().or_else(|| {
+        v.as_f64()
+            .filter(|f| f.is_finite())
+            .map(|f| f.round() as i64)
+    })
 }

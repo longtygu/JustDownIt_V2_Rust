@@ -86,7 +86,11 @@ async fn test_categorization_precedence_and_per_type_folders() {
 
     // 2. RegexDomain wins over Extension (glob wildcard *.github.com).
     let res2 = svc
-        .resolve("release.zip", "https://objects.github.com/release.zip", &root)
+        .resolve(
+            "release.zip",
+            "https://objects.github.com/release.zip",
+            &root,
+        )
         .await
         .unwrap();
     assert_eq!(res2.category_name, "GitHubReleases");
@@ -109,7 +113,11 @@ async fn test_categorization_precedence_and_per_type_folders() {
 
     // 5. Unknown extension falls back to General.
     let res5 = svc
-        .resolve("data.unknown", "https://cdn.example.org/data.unknown", &root)
+        .resolve(
+            "data.unknown",
+            "https://cdn.example.org/data.unknown",
+            &root,
+        )
         .await
         .unwrap();
     assert_eq!(res5.category_name, "General");
@@ -200,7 +208,10 @@ fn test_site_rules_specificity_and_request_application() {
     assert_eq!(applied.speed_limit_bps, 500_000);
     assert_eq!(applied.save_directory, "/custom/dl");
     assert!(applied.sequential_mode);
-    assert_eq!(applied.headers.get("X-Mirror").map(String::as_str), Some("1"));
+    assert_eq!(
+        applied.headers.get("X-Mirror").map(String::as_str),
+        Some("1")
+    );
 }
 
 #[test]
@@ -295,16 +306,14 @@ async fn test_queue_manager_and_scheduler_dispatch_respects_concurrency_and_post
     dl_repo.upsert(&item).await.unwrap();
 
     manager.dispatch_pending().await.unwrap();
-    let evt = completed_rx.try_recv().expect("expected queue completed event");
+    let evt = completed_rx
+        .try_recv()
+        .expect("expected queue completed event");
     assert_eq!(evt.queue_id, "single");
     assert_eq!(evt.post_action, PostCompletionAction::Shutdown);
 
     // Scheduler starts and stops cleanly without panic.
-    let scheduler = SchedulerService::new(
-        manager,
-        dl_repo,
-        std::time::Duration::from_millis(50),
-    );
+    let scheduler = SchedulerService::new(manager, dl_repo, std::time::Duration::from_millis(50));
     scheduler.start();
     assert!(scheduler.is_running());
     tokio::time::sleep(std::time::Duration::from_millis(80)).await;

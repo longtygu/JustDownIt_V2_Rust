@@ -11,7 +11,9 @@ use crate::Result;
 const BUILT_IN_GROUPS: &[(&str, &[&str])] = &[
     (
         "Video",
-        &[".mp4", ".mkv", ".avi", ".mov", ".webm", ".flv", ".ts", ".m4v"],
+        &[
+            ".mp4", ".mkv", ".avi", ".mov", ".webm", ".flv", ".ts", ".m4v",
+        ],
     ),
     (
         "Audio",
@@ -30,7 +32,16 @@ const BUILT_IN_GROUPS: &[(&str, &[&str])] = &[
     (
         "Programs",
         &[
-            ".exe", ".msi", ".msix", ".appx", ".bat", ".ps1", ".dmg", ".pkg", ".deb", ".rpm",
+            ".exe",
+            ".msi",
+            ".msix",
+            ".appx",
+            ".bat",
+            ".ps1",
+            ".dmg",
+            ".pkg",
+            ".deb",
+            ".rpm",
             ".appimage",
         ],
     ),
@@ -122,8 +133,7 @@ impl CategorizationService {
                 if extensions.contains(&ext.as_str()) {
                     return Ok(CategorizationResult {
                         category_name: (*category).to_string(),
-                        target_directory: self
-                            .resolve_category_dir(category, default_root_dir),
+                        target_directory: self.resolve_category_dir(category, default_root_dir),
                         matched_rule_id: None,
                     });
                 }
@@ -215,9 +225,7 @@ fn is_pattern_match(input: &str, pattern: &str) -> bool {
             .any(|glob| {
                 let re_str = format!(
                     "^{}$",
-                    regex::escape(glob)
-                        .replace(r"\*", ".*")
-                        .replace(r"\?", ".")
+                    regex::escape(glob).replace(r"\*", ".*").replace(r"\?", ".")
                 );
                 RegexBuilder::new(&re_str)
                     .case_insensitive(true)
