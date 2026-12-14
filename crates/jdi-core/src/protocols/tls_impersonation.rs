@@ -4,6 +4,7 @@ use std::process::Stdio;
 
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
+use url::Url;
 
 use crate::models::{PortableSettings, ProxyConfig, ProxyType};
 use crate::{CoreError, Result};
@@ -34,9 +35,9 @@ pub struct TlsImpersonationResult {
 }
 
 fn escape_curl_config_value(val: &str) -> Result<String> {
-    if val.contains(['\r', '\n', '\0']) {
+    if val.chars().any(char::is_control) {
         return Err(CoreError::Security(
-            "header/cookie value contains forbidden control characters".into(),
+            "curl config value contains forbidden control characters".into(),
         ));
     }
     Ok(val.replace('\\', "\\\\").replace('"', "\\\""))
@@ -44,6 +45,8 @@ fn escape_curl_config_value(val: &str) -> Result<String> {
 
 /// Builds a curl `--config -` stdin payload so URLs, Authorization headers, cookies, and proxy
 /// credentials NEVER appear on OS process command lines.
+/// Enforces `http`/`https`-only protocol allowlists and prevents curl from forwarding sensitive
+/// cookies/headers across cross-origin redirects.
 pub fn build_curl_stdin_config(
     url: &str,
     dest_temp_path: &Path,
@@ -51,13 +54,51 @@ pub fn build_curl_stdin_config(
     cookies: Option<&str>,
     proxy: Option<&ProxyConfig>,
 ) -> Result<String> {
+    build_curl_stdin_config_with_options(url, dest_temp_path, headers, cookies, proxy, false)
+}
+
+pub fn build_curl_stdin_config_with_options(
+    url: &str,
+    dest_temp_path: &Path,
+    headers: &HashMap<String, String>,
+    cookies: Option<&str>,
+    proxy: Option<&ProxyConfig>,
+    allow_resume: bool,
+) -> Result<String> {
+    let parsed = Url::parse(url.trim())
+        .map_err(|e| CoreError::InvalidArgument(format!("invalid TLS impersonation URL: {e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(CoreError::Security(format!(
+            "TLS impersonation only permits http/https URLs, got '{}'",
+            parsed.scheme()
+        )));
+    }
+
+    let has_sensitive_creds = cookies.is_some_and(|c| !c.trim().is_empty())
+        || headers.keys().any(|k| {
+            matches!(
+                k.trim().to_ascii_lowercase().as_str(),
+                "authorization" | "cookie" | "referer"
+            )
+        });
+
     let mut out = String::new();
     out.push_str("fail\n");
-    out.push_str("location\n");
+    out.push_str("proto = \"=http,https\"\n");
+    out.push_str("proto-redir = \"=http,https\"\n");
+    if !has_sensitive_creds {
+        out.push_str("location\n");
+        out.push_str("max-redirs = 10\n");
+    }
     out.push_str("silent\n");
     out.push_str("show-error\n");
-    out.push_str("continue-at = \"-\"\n");
-    out.push_str(&format!("url = \"{}\"\n", escape_curl_config_value(url)?));
+    if allow_resume {
+        out.push_str("continue-at = \"-\"\n");
+    }
+    out.push_str(&format!(
+        "url = \"{}\"\n",
+        escape_curl_config_value(parsed.as_str())?
+    ));
     out.push_str(&format!(
         "output = \"{}\"\n",
         escape_curl_config_value(&dest_temp_path.to_string_lossy())?
@@ -93,8 +134,11 @@ pub fn build_curl_stdin_config(
                 "proxy = \"{}\"\n",
                 escape_curl_config_value(&proxy_url)?
             ));
-            if let (Some(u), Some(pw)) = (&p.username, &p.password) {
-                let creds = format!("{u}:{pw}");
+            if let Some(u) = p.username.as_deref().filter(|s| !s.is_empty()) {
+                let creds = match p.password.as_deref() {
+                    Some(pw) => format!("{u}:{pw}"),
+                    None => format!("{u}:"),
+                };
                 out.push_str(&format!(
                     "proxy-user = \"{}\"\n",
                     escape_curl_config_value(&creds)?
@@ -159,18 +203,31 @@ impl TlsImpersonationService {
             });
         };
 
-        let config_payload = build_curl_stdin_config(url, dest_temp_path, headers, cookies, proxy)?;
+        let mut config_payload = build_curl_stdin_config_with_options(
+            url,
+            dest_temp_path,
+            headers,
+            cookies,
+            proxy,
+            false,
+        )?;
 
         let mut child = Command::new(&binary)
             .args(["--config", "-"])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
+            .kill_on_drop(true)
             .spawn()?;
 
         if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(config_payload.as_bytes()).await?;
-            stdin.shutdown().await?;
+            let write_res = stdin.write_all(config_payload.as_bytes()).await;
+            let _ = stdin.shutdown().await;
+            // Zeroize credentials in memory right after streaming to child stdin.
+            // SAFETY-free zeroization via mutable byte slice fill.
+            let mut bytes = std::mem::take(&mut config_payload).into_bytes();
+            bytes.fill(0);
+            write_res?;
         }
 
         let output = child.wait_with_output().await?;
@@ -186,15 +243,10 @@ impl TlsImpersonationService {
                 diagnostic_message: "Downloaded via curl-impersonate fallback.".to_string(),
             })
         } else {
-            let stderr = String::from_utf8_lossy(&output.stderr);
             Ok(TlsImpersonationResult {
                 succeeded: false,
                 bytes_downloaded: bytes,
-                diagnostic_message: format!(
-                    "curl-impersonate failed ({}): {}",
-                    output.status,
-                    stderr.trim()
-                ),
+                diagnostic_message: format!("curl-impersonate failed ({})", output.status),
             })
         }
     }

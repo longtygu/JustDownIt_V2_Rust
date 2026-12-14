@@ -57,7 +57,17 @@ impl EcoPowerService {
             _ => PowerProfile::Ac,
         };
         let fullscreen = power.is_fullscreen_app_active();
-        let initial_policy = compute_policy(&settings, profile, false, 0, fullscreen, 48, -1, 0);
+        let initial_conns = settings.default_max_connections.clamp(1, 48) as usize;
+        let initial_policy = compute_policy(
+            &settings,
+            profile,
+            false,
+            0,
+            fullscreen,
+            initial_conns,
+            0,
+            0,
+        );
 
         let _ = power.set_eco_mode(initial_policy.eco_qos_enabled);
         let _ = power.set_prevent_sleep(initial_policy.prevent_sleep);
@@ -95,7 +105,9 @@ impl EcoPowerService {
             st.active_downloads = count;
             self.recalculate_locked(&mut st)
         };
-        let _ = self.policy_tx.send(updated);
+        if let Some(p) = updated {
+            let _ = self.policy_tx.send(p);
+        }
     }
 
     pub fn set_background_mode(&self, is_background: bool) {
@@ -107,7 +119,9 @@ impl EcoPowerService {
             st.is_background = is_background;
             self.recalculate_locked(&mut st)
         };
-        let _ = self.policy_tx.send(updated);
+        if let Some(p) = updated {
+            let _ = self.policy_tx.send(p);
+        }
     }
 
     pub fn set_performance_mode(&self, mode: DownloadPerformanceMode) {
@@ -123,7 +137,9 @@ impl EcoPowerService {
             st.settings.apply_performance_mode(mode);
             self.recalculate_locked(&mut st)
         };
-        let _ = self.policy_tx.send(updated);
+        if let Some(p) = updated {
+            let _ = self.policy_tx.send(p);
+        }
     }
 
     pub fn refresh_power_status(&self) {
@@ -138,7 +154,9 @@ impl EcoPowerService {
             st.fullscreen_active = fullscreen;
             self.recalculate_locked(&mut st)
         };
-        let _ = self.policy_tx.send(updated);
+        if let Some(p) = updated {
+            let _ = self.policy_tx.send(p);
+        }
     }
 
     pub fn resolve_effective_mode(
@@ -171,7 +189,12 @@ impl EcoPowerService {
         )
     }
 
-    fn recalculate_locked(&self, st: &mut EcoState) -> EcoPolicy {
+    fn recalculate_locked(&self, st: &mut EcoState) -> Option<EcoPolicy> {
+        let file_hint = if st.active_downloads > 0 {
+            LARGE_FILE_THRESHOLD_BYTES
+        } else {
+            0
+        };
         let policy = compute_policy(
             &st.settings,
             st.profile,
@@ -179,13 +202,16 @@ impl EcoPowerService {
             st.active_downloads,
             st.fullscreen_active,
             st.settings.default_max_connections.clamp(1, 48) as usize,
-            LARGE_FILE_THRESHOLD_BYTES,
+            file_hint,
             st.active_downloads,
         );
+        if st.policy == policy {
+            return None;
+        }
         st.policy = policy;
         let _ = self.power.set_eco_mode(policy.eco_qos_enabled);
         let _ = self.power.set_prevent_sleep(policy.prevent_sleep);
-        policy
+        Some(policy)
     }
 }
 

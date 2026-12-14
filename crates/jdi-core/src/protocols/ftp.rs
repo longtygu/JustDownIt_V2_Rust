@@ -1,8 +1,10 @@
-use std::io::Read;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::io::{ErrorKind, Read};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
-use suppaftp::FtpStream;
+use rustls::{ClientConfig, RootCertStore};
+use suppaftp::{RustlsConnector, RustlsFtpStream};
 use url::Url;
 
 use crate::engine::bandwidth::TokenBucketBandwidthLimiter;
@@ -10,6 +12,9 @@ use crate::engine::zero_merge_writer::ZeroMergeFileWriter;
 use crate::models::ProbeResult;
 use crate::text::sanitize_filename;
 use crate::{CoreError, Result};
+
+const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CONSECUTIVE_TIMEOUTS: u32 = 12;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FtpTarget {
@@ -73,6 +78,184 @@ pub fn parse_ftp_target(raw_url: &str) -> Result<FtpTarget> {
     })
 }
 
+fn build_rustls_connector() -> Result<RustlsConnector> {
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let config = ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|e| CoreError::Security(format!("failed to configure FTPS TLS: {e}")))?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    Ok(RustlsConnector::from(Arc::new(config)))
+}
+
+fn connect_ftp_stream(target: &FtpTarget) -> Result<RustlsFtpStream> {
+    if target.use_tls {
+        let connector = build_rustls_connector()?;
+        if target.port == 990 {
+            RustlsFtpStream::connect_secure_implicit(
+                (target.host.as_str(), target.port),
+                connector,
+                &target.host,
+            )
+            .map_err(|e| CoreError::Security(format!("FTPS implicit TLS connect failed: {e}")))
+        } else {
+            let plain =
+                RustlsFtpStream::connect((target.host.as_str(), target.port)).map_err(|e| {
+                    CoreError::Http {
+                        status: None,
+                        message: format!("FTPS TCP connect failed: {e}"),
+                    }
+                })?;
+            plain
+                .into_secure(connector, &target.host)
+                .map_err(|e| CoreError::Security(format!("FTPS AUTH TLS negotiation failed: {e}")))
+        }
+    } else {
+        RustlsFtpStream::connect((target.host.as_str(), target.port)).map_err(|e| CoreError::Http {
+            status: None,
+            message: format!("FTP connect failed: {e}"),
+        })
+    }
+}
+
+fn probe_stream(
+    stream: &mut RustlsFtpStream,
+    target: &FtpTarget,
+    url_owned: String,
+) -> Result<ProbeResult> {
+    let _ = stream.get_ref().set_read_timeout(Some(SOCKET_IO_TIMEOUT));
+    let _ = stream.get_ref().set_write_timeout(Some(SOCKET_IO_TIMEOUT));
+
+    stream
+        .login(&target.username, &target.password)
+        .map_err(|e| CoreError::Http {
+            status: Some(401),
+            message: format!("FTP login failed: {e}"),
+        })?;
+    let _ = stream.transfer_type(suppaftp::types::FileType::Binary);
+    let supports_ranges = stream
+        .feat()
+        .map(|feats| {
+            feats.iter().any(|(k, _)| {
+                k.eq_ignore_ascii_case("REST") || k.to_ascii_uppercase().starts_with("REST")
+            })
+        })
+        .unwrap_or(false);
+    let total_bytes = stream.size(&target.remote_path).ok().map(|s| s as i64);
+    let _ = stream.quit();
+
+    let suggested_filename = target
+        .remote_path
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .map(sanitize_filename);
+
+    Ok(ProbeResult {
+        final_url: url_owned,
+        total_bytes,
+        supports_ranges,
+        etag: None,
+        last_modified: None,
+        mime_type: None,
+        suggested_filename,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn download_stream(
+    stream: &mut RustlsFtpStream,
+    target: &FtpTarget,
+    dl_id: &str,
+    resume_offset: u64,
+    writer: &Arc<ZeroMergeFileWriter>,
+    limiter: &Arc<TokenBucketBandwidthLimiter>,
+    cancel_flag: &Arc<AtomicBool>,
+    progress_counter: Option<&Arc<AtomicI64>>,
+    rt: &tokio::runtime::Handle,
+) -> Result<i64> {
+    let _ = stream.get_ref().set_read_timeout(Some(SOCKET_IO_TIMEOUT));
+    let _ = stream.get_ref().set_write_timeout(Some(SOCKET_IO_TIMEOUT));
+
+    stream
+        .login(&target.username, &target.password)
+        .map_err(|e| CoreError::Http {
+            status: Some(401),
+            message: format!("FTP login failed: {e}"),
+        })?;
+    stream
+        .transfer_type(suppaftp::types::FileType::Binary)
+        .map_err(|e| CoreError::Http {
+            status: None,
+            message: format!("FTP TYPE I failed: {e}"),
+        })?;
+
+    if resume_offset > 0 {
+        let rest_offset = usize::try_from(resume_offset).map_err(|_| {
+            CoreError::InvalidArgument(format!(
+                "FTP resume offset {resume_offset} exceeds platform usize::MAX"
+            ))
+        })?;
+        stream
+            .resume_transfer(rest_offset)
+            .map_err(|e| CoreError::Http {
+                status: None,
+                message: format!("FTP REST failed: {e}"),
+            })?;
+    }
+
+    let mut reader = stream
+        .retr_as_stream(&target.remote_path)
+        .map_err(|e| CoreError::Http {
+            status: None,
+            message: format!("FTP RETR failed: {e}"),
+        })?;
+
+    let mut offset = resume_offset;
+    let mut consecutive_timeouts = 0u32;
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        if cancel_flag.load(Ordering::Acquire) {
+            return Err(CoreError::Canceled);
+        }
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                consecutive_timeouts = 0;
+                n
+            }
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                if cancel_flag.load(Ordering::Acquire) {
+                    return Err(CoreError::Canceled);
+                }
+                consecutive_timeouts += 1;
+                if consecutive_timeouts >= MAX_CONSECUTIVE_TIMEOUTS {
+                    return Err(CoreError::Http {
+                        status: None,
+                        message: "FTP data transfer timed out waiting for server".into(),
+                    });
+                }
+                continue;
+            }
+            Err(e) => return Err(CoreError::Io(e)),
+        };
+        rt.block_on(limiter.throttle(dl_id, n));
+        rt.block_on(writer.write_at(offset, &buf[..n]))?;
+        offset += n as u64;
+        if let Some(counter) = progress_counter {
+            counter.store(offset as i64, Ordering::Release);
+        }
+    }
+
+    let _ = stream.finalize_retr_stream(reader);
+    let _ = stream.quit();
+    rt.block_on(writer.flush_all())?;
+    Ok(offset as i64)
+}
+
 pub struct FtpProtocolHandler;
 
 impl FtpProtocolHandler {
@@ -82,43 +265,25 @@ impl FtpProtocolHandler {
     }
 
     pub async fn probe(raw_url: &str) -> Result<ProbeResult> {
-        let target = parse_ftp_target(raw_url)?;
+        Self::probe_with_credentials(raw_url, None).await
+    }
+
+    pub async fn probe_with_credentials(
+        raw_url: &str,
+        credentials: Option<(String, String)>,
+    ) -> Result<ProbeResult> {
+        let mut target = parse_ftp_target(raw_url)?;
+        if let Some((user, pass)) = credentials {
+            if !user.is_empty() {
+                target.username = user;
+                target.password = pass;
+            }
+        }
         let url_owned = raw_url.to_string();
 
         tokio::task::spawn_blocking(move || {
-            let mut stream =
-                FtpStream::connect((target.host.as_str(), target.port)).map_err(|e| {
-                    CoreError::Http {
-                        status: None,
-                        message: format!("FTP connect failed: {e}"),
-                    }
-                })?;
-            stream
-                .login(&target.username, &target.password)
-                .map_err(|e| CoreError::Http {
-                    status: Some(401),
-                    message: format!("FTP login failed: {e}"),
-                })?;
-            let _ = stream.transfer_type(suppaftp::types::FileType::Binary);
-            let total_bytes = stream.size(&target.remote_path).ok().map(|s| s as i64);
-            let _ = stream.quit();
-
-            let suggested_filename = target
-                .remote_path
-                .rsplit('/')
-                .next()
-                .filter(|s| !s.is_empty())
-                .map(sanitize_filename);
-
-            Ok(ProbeResult {
-                final_url: url_owned,
-                total_bytes,
-                supports_ranges: true,
-                etag: None,
-                last_modified: None,
-                mime_type: None,
-                suggested_filename,
-            })
+            let mut stream = connect_ftp_stream(&target)?;
+            probe_stream(&mut stream, &target, url_owned)
         })
         .await
         .map_err(|e| CoreError::Internal(format!("FTP probe join error: {e}")))?
@@ -132,67 +297,53 @@ impl FtpProtocolHandler {
         limiter: Arc<TokenBucketBandwidthLimiter>,
         cancel_flag: Arc<AtomicBool>,
     ) -> Result<i64> {
-        let target = parse_ftp_target(raw_url)?;
+        Self::download_with_options(
+            download_id,
+            raw_url,
+            resume_offset,
+            None,
+            writer,
+            limiter,
+            cancel_flag,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn download_with_options(
+        download_id: &str,
+        raw_url: &str,
+        resume_offset: u64,
+        credentials: Option<(String, String)>,
+        writer: Arc<ZeroMergeFileWriter>,
+        limiter: Arc<TokenBucketBandwidthLimiter>,
+        cancel_flag: Arc<AtomicBool>,
+        progress_counter: Option<Arc<AtomicI64>>,
+    ) -> Result<i64> {
+        let mut target = parse_ftp_target(raw_url)?;
+        if let Some((user, pass)) = credentials {
+            if !user.is_empty() {
+                target.username = user;
+                target.password = pass;
+            }
+        }
         let dl_id = download_id.to_string();
         let rt = tokio::runtime::Handle::current();
 
         tokio::task::spawn_blocking(move || {
-            let mut stream =
-                FtpStream::connect((target.host.as_str(), target.port)).map_err(|e| {
-                    CoreError::Http {
-                        status: None,
-                        message: format!("FTP connect failed: {e}"),
-                    }
-                })?;
-            stream
-                .login(&target.username, &target.password)
-                .map_err(|e| CoreError::Http {
-                    status: Some(401),
-                    message: format!("FTP login failed: {e}"),
-                })?;
-            stream
-                .transfer_type(suppaftp::types::FileType::Binary)
-                .map_err(|e| CoreError::Http {
-                    status: None,
-                    message: format!("FTP TYPE I failed: {e}"),
-                })?;
-
-            if resume_offset > 0 {
-                stream
-                    .resume_transfer(resume_offset as usize)
-                    .map_err(|e| CoreError::Http {
-                        status: None,
-                        message: format!("FTP REST failed: {e}"),
-                    })?;
-            }
-
-            let mut reader =
-                stream
-                    .retr_as_stream(&target.remote_path)
-                    .map_err(|e| CoreError::Http {
-                        status: None,
-                        message: format!("FTP RETR failed: {e}"),
-                    })?;
-
-            let mut offset = resume_offset;
-            let mut buf = vec![0u8; 256 * 1024];
-            loop {
-                if cancel_flag.load(Ordering::Acquire) {
-                    return Err(CoreError::Canceled);
-                }
-                let n = reader.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                rt.block_on(limiter.throttle(&dl_id, n));
-                rt.block_on(writer.write_at(offset, &buf[..n]))?;
-                offset += n as u64;
-            }
-
-            let _ = stream.finalize_retr_stream(reader);
-            let _ = stream.quit();
-            rt.block_on(writer.flush_all())?;
-            Ok(offset as i64)
+            let mut stream = connect_ftp_stream(&target)?;
+            download_stream(
+                &mut stream,
+                &target,
+                &dl_id,
+                resume_offset,
+                &writer,
+                &limiter,
+                &cancel_flag,
+                progress_counter.as_ref(),
+                &rt,
+            )
         })
         .await
         .map_err(|e| CoreError::Internal(format!("FTP download join error: {e}")))?

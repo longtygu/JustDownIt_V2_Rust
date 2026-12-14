@@ -46,7 +46,7 @@ fn progress_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)^\[download\]\s+(?P<pct>\d+(?:\.\d+)?)%\s+of\s+~?(?P<total>\d+(?:\.\d+)?)(?P<tunit>[KMGTP]?i?B)\s+at\s+(?P<speed>\d+(?:\.\d+)?)(?P<sunit>[KMGTP]?i?B)/s(?:\s+ETA\s+(?P<eta>\d{2}:\d{2}(?::\d{2})?))?",
+            r"(?i)^\[download\]\s+(?P<pct>\d+(?:\.\d+)?)%\s+of\s+~?(?P<total>\d+(?:\.\d+)?)(?P<tunit>[KMGTP]?i?B)(?:\s+in\s+\d{2}:\d{2}(?::\d{2})?)?\s+at\s+(?P<speed>\d+(?:\.\d+)?)(?P<sunit>[KMGTP]?i?B)/s(?:\s+ETA\s+(?P<eta>\d{2}:\d{2}(?::\d{2})?))?",
         )
         .expect("valid yt-dlp progress regex")
     })

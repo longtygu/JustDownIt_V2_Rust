@@ -61,10 +61,18 @@ impl SchedulerService {
             while running.load(Ordering::Acquire) {
                 let _ = qm.dispatch_pending().await;
 
+                if !running.load(Ordering::Acquire) {
+                    break;
+                }
+
                 if last_maintenance.elapsed() >= MAINTENANCE_INTERVAL {
                     let _ = repo.prune_old_logs(200).await;
                     let _ = repo.checkpoint_wal().await;
                     last_maintenance = Instant::now();
+                }
+
+                if !running.load(Ordering::Acquire) {
+                    break;
                 }
 
                 tokio::select! {
@@ -77,10 +85,22 @@ impl SchedulerService {
 
     pub async fn stop(&self) {
         self.running.store(false, Ordering::Release);
-        self.wake_notify.notify_waiters();
+        // `notify_one()` stores a permit if the loop is not yet awaiting `notified()`,
+        // guaranteeing zero missed-wakeup delays on shutdown.
+        self.wake_notify.notify_one();
         let h = self.handle.lock().take();
         if let Some(handle) = h {
             let _ = handle.await;
+        }
+    }
+}
+
+impl Drop for SchedulerService {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::Release);
+        self.wake_notify.notify_one();
+        if let Some(handle) = self.handle.lock().take() {
+            handle.abort();
         }
     }
 }

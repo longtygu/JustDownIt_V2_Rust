@@ -165,6 +165,11 @@ impl PostProcessor {
                         ..Default::default()
                     });
                 }
+            } else {
+                diagnostics.push(
+                    "Malware scan requested, but no Defender/ClamAV scanner binary was found."
+                        .to_string(),
+                );
             }
         }
 
@@ -233,6 +238,9 @@ impl PostProcessor {
                         .trim()
                         .trim_start_matches('.')
                         .to_ascii_lowercase();
+                    if format!(".{fmt}") == ext {
+                        continue;
+                    }
                     let is_video = ALLOWED_VIDEO_TARGETS.contains(&fmt.as_str());
                     let is_audio = ALLOWED_AUDIO_TARGETS.contains(&fmt.as_str());
                     if !is_video && !is_audio {
@@ -285,19 +293,25 @@ impl PostProcessor {
                     }
                 }
                 PostProcessActionType::RunCommand => {
-                    if let Ok(argv) =
-                        split_command_template_argv(&rule.command_template, &current_path)
-                    {
-                        if let Some((program, args)) = argv.split_first() {
-                            let code = self.runner.run(program, args).await?;
-                            if code == 0 {
-                                custom_rules_executed += 1;
-                            } else {
-                                diagnostics.push(format!(
-                                    "Rule '{}': command exited with code {code}.",
-                                    rule.name
-                                ));
+                    match split_command_template_argv(&rule.command_template, &current_path) {
+                        Ok(argv) => {
+                            if let Some((program, args)) = argv.split_first() {
+                                let code = self.runner.run(program, args).await?;
+                                if code == 0 {
+                                    custom_rules_executed += 1;
+                                } else {
+                                    diagnostics.push(format!(
+                                        "Rule '{}': command exited with code {code}.",
+                                        rule.name
+                                    ));
+                                }
                             }
+                        }
+                        Err(e) => {
+                            diagnostics.push(format!(
+                                "Rule '{}': invalid command template ({e}).",
+                                rule.name
+                            ));
                         }
                     }
                 }
@@ -355,16 +369,19 @@ impl PostProcessor {
             return Ok(None);
         }
 
+        // Verify output exists and atomically move into place BEFORE removing original source.
+        if !tokio::fs::try_exists(&temp_out).await.unwrap_or(false) {
+            diagnostics.push(
+                "FFmpeg exited 0 but produced no output file; original file preserved.".to_string(),
+            );
+            return Ok(None);
+        }
+
+        tokio::fs::rename(&temp_out, &final_out).await?;
         if overwrite_original {
             let _ = tokio::fs::remove_file(source).await;
         }
-        if tokio::fs::try_exists(&temp_out).await.unwrap_or(false) {
-            tokio::fs::rename(&temp_out, &final_out).await?;
-            Ok(Some(final_out))
-        } else {
-            // Mock runner in unit tests may not write temp_out.
-            Ok(Some(final_out))
-        }
+        Ok(Some(final_out))
     }
 
     pub async fn extract_archive_safely(&self, archive_path: &Path, dest_dir: &Path) -> Result<()> {
@@ -380,80 +397,128 @@ impl PostProcessor {
         let max_bytes = self.max_extracted_bytes;
         let max_ratio = self.max_compression_ratio;
 
-        if lower.ends_with(".zip") {
+        // Extract into an isolated staging directory first so any mid-archive Zip-Slip or Zip-Bomb
+        // failure leaves zero partial files in `dest_dir`.
+        let stage_parent = dest_dir.parent().unwrap_or_else(|| Path::new("."));
+        let stage_dir =
+            stage_parent.join(format!(".jdi_extract_{}", uuid::Uuid::new_v4().simple()));
+        tokio::fs::create_dir_all(&stage_dir).await?;
+
+        let stage_for_task = stage_dir.clone();
+        let extract_res: Result<()> = if lower.ends_with(".zip") {
             tokio::task::spawn_blocking(move || {
-                extract_zip_safely(&archive_owned, &dest_owned, max_bytes, max_ratio)
+                extract_zip_safely(&archive_owned, &stage_for_task, max_bytes, max_ratio)
             })
             .await
-            .map_err(|e| CoreError::Internal(format!("zip extract join error: {e}")))??;
-            return Ok(());
-        }
-
-        if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") || lower.ends_with(".tar") {
+            .map_err(|e| CoreError::Internal(format!("zip extract join error: {e}")))?
+        } else if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") || lower.ends_with(".tar") {
             let gzipped = lower.ends_with(".gz") || lower.ends_with(".tgz");
             tokio::task::spawn_blocking(move || {
-                extract_tar_safely(&archive_owned, &dest_owned, gzipped, max_bytes, max_ratio)
+                extract_tar_safely(
+                    &archive_owned,
+                    &stage_for_task,
+                    gzipped,
+                    max_bytes,
+                    max_ratio,
+                )
             })
             .await
-            .map_err(|e| CoreError::Internal(format!("tar extract join error: {e}")))??;
-            return Ok(());
-        }
-
-        if lower.ends_with(".7z") {
+            .map_err(|e| CoreError::Internal(format!("tar extract join error: {e}")))?
+        } else if lower.ends_with(".7z") {
             tokio::task::spawn_blocking(move || {
-                extract_7z_safely(&archive_owned, &dest_owned, max_bytes, max_ratio)
+                extract_7z_safely(&archive_owned, &stage_for_task, max_bytes, max_ratio)
             })
             .await
-            .map_err(|e| CoreError::Internal(format!("7z extract join error: {e}")))??;
-            return Ok(());
+            .map_err(|e| CoreError::Internal(format!("7z extract join error: {e}")))?
+        } else if lower.ends_with(".rar") {
+            self.extract_rar_into_staging(archive_path, &stage_dir, max_bytes, max_ratio)
+                .await
+        } else {
+            Err(CoreError::InvalidArgument(format!(
+                "unsupported archive format: {}",
+                archive_path.display()
+            )))
+        };
+
+        if let Err(e) = extract_res {
+            let _ = tokio::fs::remove_dir_all(&stage_dir).await;
+            return Err(e);
         }
 
-        if lower.ends_with(".rar") {
-            if let Some(tool) = find_on_path(&["unrar", "7z", "bsdtar"]) {
-                let name = tool
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or_default()
-                    .to_ascii_lowercase();
-                let args = if name == "7z" {
-                    vec![
-                        "x".to_string(),
-                        "-y".to_string(),
-                        format!("-o{}", dest_dir.display()),
-                        archive_path.to_string_lossy().into_owned(),
-                    ]
-                } else if name == "bsdtar" {
-                    vec![
-                        "-xf".to_string(),
-                        archive_path.to_string_lossy().into_owned(),
-                        "-C".to_string(),
-                        dest_dir.to_string_lossy().into_owned(),
-                    ]
-                } else {
-                    vec![
-                        "x".to_string(),
-                        "-o+".to_string(),
-                        archive_path.to_string_lossy().into_owned(),
-                        dest_dir.to_string_lossy().into_owned(),
-                    ]
-                };
-                let code = self.runner.run(&tool.to_string_lossy(), &args).await?;
-                if code != 0 {
-                    return Err(CoreError::Internal(format!(
-                        "external RAR extractor exited with code {code}"
-                    )));
-                }
-                return Ok(());
-            }
+        let commit_res =
+            tokio::task::spawn_blocking(move || commit_staged_tree(&stage_dir, &dest_owned))
+                .await
+                .map_err(|e| CoreError::Internal(format!("archive commit join error: {e}")))?;
+        commit_res
+    }
+
+    async fn extract_rar_into_staging(
+        &self,
+        archive_path: &Path,
+        stage_dir: &Path,
+        max_bytes: u64,
+        max_ratio: f64,
+    ) -> Result<()> {
+        #[cfg(windows)]
+        let rar_tools = ["unrar.exe", "7z.exe", "bsdtar.exe", "unrar", "7z", "bsdtar"];
+        #[cfg(not(windows))]
+        let rar_tools = ["unrar", "7z", "bsdtar"];
+
+        let Some(tool) = find_on_path(&rar_tools) else {
             return Err(CoreError::Platform(
                 "no external .rar extractor (unrar/7z/bsdtar) installed on PATH".to_string(),
             ));
+        };
+
+        let canon_archive = tokio::fs::canonicalize(archive_path).await?;
+        let archive_size = tokio::fs::metadata(&canon_archive).await?.len().max(1);
+        let name = tool
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+
+        let args = if name == "7z" {
+            vec![
+                "x".to_string(),
+                "-y".to_string(),
+                "-snl".to_string(),
+                format!("-o{}", stage_dir.display()),
+                "--".to_string(),
+                canon_archive.to_string_lossy().into_owned(),
+            ]
+        } else if name == "bsdtar" {
+            vec![
+                "-xf".to_string(),
+                canon_archive.to_string_lossy().into_owned(),
+                "-C".to_string(),
+                stage_dir.to_string_lossy().into_owned(),
+            ]
+        } else {
+            vec![
+                "x".to_string(),
+                "-o+".to_string(),
+                "-ol-".to_string(),
+                "--".to_string(),
+                canon_archive.to_string_lossy().into_owned(),
+                stage_dir.to_string_lossy().into_owned(),
+            ]
+        };
+
+        let code = self.runner.run(&tool.to_string_lossy(), &args).await?;
+        if code != 0 {
+            return Err(CoreError::Internal(format!(
+                "external RAR extractor exited with code {code}"
+            )));
         }
 
-        Err(CoreError::InvalidArgument(format!(
-            "unsupported archive format: {}",
-            archive_path.display()
-        )))
+        // Audit extracted staging tree for symlinks, path escapes, entry count, and Zip-Bomb limits.
+        let stage_owned = stage_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            audit_extracted_tree(&stage_owned, archive_size, max_bytes, max_ratio)
+        })
+        .await
+        .map_err(|e| CoreError::Internal(format!("RAR staging audit join error: {e}")))?
     }
 
     fn resolve_malware_scanner(&self) -> Option<PathBuf> {
@@ -565,7 +630,15 @@ fn validate_safe_extract_path(dest_root: &Path, entry_name: &str) -> Result<Path
 
     for comp in rel.components() {
         match comp {
-            Component::Normal(seg) => safe_rel.push(seg),
+            Component::Normal(seg) => {
+                // Reject NTFS Alternate Data Streams (`file:stream`) and colon prefixes on Windows.
+                if cfg!(windows) && seg.to_string_lossy().contains(':') {
+                    return Err(CoreError::Security(format!(
+                        "blocked NTFS colon/ADS archive entry '{entry_name}'"
+                    )));
+                }
+                safe_rel.push(seg);
+            }
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(CoreError::Security(format!(
@@ -589,6 +662,108 @@ fn validate_safe_extract_path(dest_root: &Path, entry_name: &str) -> Result<Path
         )));
     }
     Ok(target)
+}
+
+fn ensure_safe_parent_dir(dest_root: &Path, target: &Path) -> Result<()> {
+    let canon_root = std::fs::canonicalize(dest_root)?;
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
+        let canon_parent = std::fs::canonicalize(parent)?;
+        if !canon_parent.starts_with(&canon_root) {
+            return Err(CoreError::Security(format!(
+                "Zip-Slip symlink directory escape blocked for '{}'",
+                target.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn audit_extracted_tree(
+    root: &Path,
+    archive_size: u64,
+    max_bytes: u64,
+    max_ratio: f64,
+) -> Result<()> {
+    let canon_root = std::fs::canonicalize(root)?;
+    let mut stack = vec![canon_root.clone()];
+    let mut count = 0usize;
+    let mut total_bytes = 0u64;
+
+    while let Some(dir) = stack.pop() {
+        for entry_res in std::fs::read_dir(&dir)? {
+            let entry = entry_res?;
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path)?;
+            if meta.file_type().is_symlink() {
+                return Err(CoreError::Security(format!(
+                    "blocked symlink '{}' inside extracted archive",
+                    path.display()
+                )));
+            }
+            count += 1;
+            if count > MAX_ARCHIVE_ENTRIES {
+                return Err(CoreError::Security(
+                    "archive exceeds maximum allowed entry count".into(),
+                ));
+            }
+            if meta.is_dir() {
+                let canon = std::fs::canonicalize(&path)?;
+                if !canon.starts_with(&canon_root) {
+                    return Err(CoreError::Security(
+                        "extracted directory escapes root".into(),
+                    ));
+                }
+                stack.push(canon);
+            } else if meta.is_file() {
+                total_bytes = total_bytes.saturating_add(meta.len());
+                check_bomb_limits(total_bytes, archive_size, max_bytes, max_ratio)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn commit_staged_tree(stage_dir: &Path, dest_dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dest_dir)?;
+    let canon_dest = std::fs::canonicalize(dest_dir)?;
+    let mut stack = vec![(stage_dir.to_path_buf(), canon_dest.clone())];
+
+    while let Some((src_dir, dst_dir)) = stack.pop() {
+        for entry_res in std::fs::read_dir(&src_dir)? {
+            let entry = entry_res?;
+            let src_path = entry.path();
+            let dst_path = dst_dir.join(entry.file_name());
+            let meta = std::fs::symlink_metadata(&src_path)?;
+            if meta.file_type().is_symlink() {
+                let _ = std::fs::remove_dir_all(stage_dir);
+                return Err(CoreError::Security(
+                    "refusing to commit symlink from staged archive".into(),
+                ));
+            }
+            if meta.is_dir() {
+                std::fs::create_dir_all(&dst_path)?;
+                let canon_sub = std::fs::canonicalize(&dst_path)?;
+                if !canon_sub.starts_with(&canon_dest) {
+                    let _ = std::fs::remove_dir_all(stage_dir);
+                    return Err(CoreError::Security(
+                        "destination subdirectory escapes extraction root via symlink".into(),
+                    ));
+                }
+                stack.push((src_path, canon_sub));
+            } else {
+                if dst_path.exists() {
+                    let _ = std::fs::remove_file(&dst_path);
+                }
+                if std::fs::rename(&src_path, &dst_path).is_err() {
+                    std::fs::copy(&src_path, &dst_path)?;
+                    let _ = std::fs::remove_file(&src_path);
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(stage_dir);
+    Ok(())
 }
 
 fn check_bomb_limits(
@@ -650,9 +825,7 @@ fn extract_zip_safely(
             std::fs::create_dir_all(&target)?;
             continue;
         }
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+        ensure_safe_parent_dir(dest_dir, &target)?;
 
         let mut out = File::create(&target)?;
         let remaining_cap = max_bytes.saturating_sub(total_written).saturating_add(1);
@@ -713,9 +886,7 @@ fn extract_tar_safely(
         if !etype.is_file() {
             continue;
         }
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+        ensure_safe_parent_dir(dest_dir, &target)?;
 
         let mut out = File::create(&target)?;
         let remaining_cap = max_bytes.saturating_sub(total_written).saturating_add(1);
@@ -757,10 +928,8 @@ fn extract_7z_safely(
                 .map_err(|e| sevenz_rust::Error::other(e.to_string()))?;
             return Ok(true);
         }
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| sevenz_rust::Error::other(e.to_string()))?;
-        }
+        ensure_safe_parent_dir(dest_dir, &target)
+            .map_err(|e| sevenz_rust::Error::other(e.to_string()))?;
         let mut out =
             File::create(&target).map_err(|e| sevenz_rust::Error::other(e.to_string()))?;
         let remaining_cap = max_bytes.saturating_sub(total_written).saturating_add(1);
@@ -788,13 +957,30 @@ fn extract_7z_safely(
 
 async fn move_file_into_dir(src: &Path, dest_dir: &Path) -> Result<PathBuf> {
     tokio::fs::create_dir_all(dest_dir).await?;
+    if let (Some(src_parent), Ok(canon_dst)) =
+        (src.parent(), tokio::fs::canonicalize(dest_dir).await)
+    {
+        if let Ok(canon_src_parent) = tokio::fs::canonicalize(src_parent).await {
+            if canon_src_parent == canon_dst {
+                return Ok(src.to_path_buf());
+            }
+        }
+    }
     let name = src
         .file_name()
         .ok_or_else(|| CoreError::InvalidArgument("source file has no filename".into()))?;
     let dest = unique_path(&dest_dir.join(name));
     if tokio::fs::rename(src, &dest).await.is_err() {
-        // Cross-volume fallback: copy then remove source.
-        tokio::fs::copy(src, &dest).await?;
+        // Cross-volume fallback: atomic temp copy + rename so failures never leave corrupt dest.
+        let tmp = dest_dir.join(format!(".jdi_mv_{}.tmp", uuid::Uuid::new_v4().simple()));
+        if let Err(e) = tokio::fs::copy(src, &tmp).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(CoreError::Io(e));
+        }
+        if let Err(e) = tokio::fs::rename(&tmp, &dest).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(CoreError::Io(e));
+        }
         tokio::fs::remove_file(src).await?;
     }
     Ok(dest)
@@ -818,16 +1004,28 @@ fn unique_path(path: &Path) -> PathBuf {
             return candidate;
         }
     }
-    path.to_path_buf()
+    parent.join(format!(
+        "{stem}_{}{ext}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    ))
 }
 
 fn default_extract_dir(archive_path: &Path) -> PathBuf {
     let parent = archive_path.parent().unwrap_or_else(|| Path::new("."));
-    let stem = archive_path
-        .file_stem()
+    let name = archive_path
+        .file_name()
         .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
         .unwrap_or("Extracted");
+    let lower = name.to_ascii_lowercase();
+    let stem = if lower.ends_with(".tar.gz") && name.len() > 7 {
+        &name[..name.len() - 7]
+    } else {
+        archive_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Extracted")
+    };
     parent.join(stem)
 }
 
@@ -921,6 +1119,7 @@ fn build_scanner_args(scanner: &Path, file_path: &Path) -> Vec<String> {
     } else {
         vec![
             "--no-summary".to_string(),
+            "--".to_string(),
             file_path.to_string_lossy().into_owned(),
         ]
     }

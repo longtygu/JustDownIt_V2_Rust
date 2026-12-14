@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -9,12 +9,14 @@ use parking_lot::{Mutex, RwLock};
 use tokio::sync::{broadcast, Notify};
 use uuid::Uuid;
 
+use crate::automation::post_processor::{PostProcessOptions, PostProcessor};
 use crate::automation::site_rules::SiteRulesService;
 use crate::engine::backpressure::DiskBackpressureController;
 use crate::engine::bandwidth::TokenBucketBandwidthLimiter;
 use crate::engine::hash_verifier::HashVerifier;
 use crate::engine::segment_coordinator::SegmentCoordinator;
 use crate::engine::zero_merge_writer::ZeroMergeFileWriter;
+use crate::media::yt_dlp::YtDlpMediaEngine;
 use crate::models::{
     AuthType, ChunkState, DownloadChunk, DownloadItem, DownloadProgressSnapshot, DownloadProtocol,
     DownloadRequest, DownloadStatus, EngineSnapshot, HashAlgorithmType, PortableSettings,
@@ -25,15 +27,19 @@ use crate::protocols::ftp::FtpProtocolHandler;
 use crate::protocols::host_cap_tracker::HostCapTracker;
 use crate::protocols::host_resolvers::HostResolverService;
 use crate::protocols::http::HttpProtocolHandler;
+use crate::protocols::mirror_pool::{same_origin, MirrorPool};
 use crate::protocols::multi_ip_dns::MultiIpDnsResolver;
 use crate::protocols::sftp::SftpProtocolHandler;
+use crate::protocols::tls_impersonation::TlsImpersonationService;
 use crate::text::sanitize_filename;
+use crate::torrent::engine::TorrentEngine;
 use crate::traits::{DownloadRepository, PlatformServices};
 use crate::{CoreError, Result};
 
 struct ActiveTask {
     cancel_flag: Arc<AtomicBool>,
     coordinator: Arc<SegmentCoordinator>,
+    stream_downloaded: Arc<AtomicI64>,
     filename: String,
     total_bytes: i64,
     started_at: Instant,
@@ -49,6 +55,9 @@ pub struct DownloadEngine {
     host_caps: Arc<HostCapTracker>,
     backpressure: Arc<DiskBackpressureController>,
     limiter: Arc<TokenBucketBandwidthLimiter>,
+    torrent_engine: RwLock<Option<Arc<TorrentEngine>>>,
+    media_engine: RwLock<Option<Arc<YtDlpMediaEngine>>>,
+    post_processor: RwLock<Option<Arc<PostProcessor>>>,
     active_tasks: Mutex<HashMap<String, ActiveTask>>,
     snapshot_tx: broadcast::Sender<EngineSnapshot>,
     lead_boost_notify: Arc<Notify>,
@@ -76,19 +85,47 @@ impl DownloadEngine {
             host_caps: Arc::new(HostCapTracker::new()),
             backpressure,
             limiter,
+            torrent_engine: RwLock::new(None),
+            media_engine: RwLock::new(None),
+            post_processor: RwLock::new(None),
             active_tasks: Mutex::new(HashMap::new()),
             snapshot_tx,
             lead_boost_notify: Arc::new(Notify::new()),
         }
     }
 
+    pub fn set_torrent_engine(&self, engine: Arc<TorrentEngine>) {
+        *self.torrent_engine.write() = Some(engine);
+    }
+
+    pub fn set_media_engine(&self, engine: Arc<YtDlpMediaEngine>) {
+        *self.media_engine.write() = Some(engine);
+    }
+
+    pub fn set_post_processor(&self, pp: Arc<PostProcessor>) {
+        *self.post_processor.write() = Some(pp);
+    }
+
+    pub fn max_concurrent_downloads(&self) -> usize {
+        self.settings.read().max_concurrent_downloads.max(1) as usize
+    }
+
+    pub fn update_settings(&self, new_settings: PortableSettings) {
+        self.limiter
+            .set_global_limit(new_settings.global_speed_limit_bps.max(0) as u64);
+        *self.settings.write() = new_settings;
+    }
+
     pub async fn initialize(&self) -> Result<()> {
-        // Recover any tasks left in Downloading/Probing state after an abrupt crash into Paused.
+        // Recover any tasks left in Downloading/Probing/Verifying state after an abrupt crash into Paused.
         let items = self.repo.get_all().await?;
         for mut item in items {
             if matches!(
                 item.status,
-                DownloadStatus::Downloading | DownloadStatus::Probing | DownloadStatus::Verifying
+                DownloadStatus::Downloading
+                    | DownloadStatus::Probing
+                    | DownloadStatus::Verifying
+                    | DownloadStatus::PostProcessing
             ) {
                 item.status = DownloadStatus::Paused;
                 item.updated_at = Utc::now();
@@ -107,7 +144,10 @@ impl DownloadEngine {
         tasks
             .iter()
             .map(|(id, t)| {
-                let downloaded = t.coordinator.downloaded_bytes();
+                let downloaded = t
+                    .coordinator
+                    .downloaded_bytes()
+                    .max(t.stream_downloaded.load(Ordering::Acquire));
                 let elapsed = t.started_at.elapsed().as_secs_f64().max(0.05);
                 let delta = (downloaded - t.initial_downloaded).max(0) as f64;
                 let speed = delta / elapsed;
@@ -166,7 +206,7 @@ impl DownloadEngine {
             req.save_directory.clone()
         };
 
-        let suggested_name = req
+        let base_name = req
             .filename
             .as_deref()
             .filter(|s| !s.trim().is_empty())
@@ -181,8 +221,9 @@ impl DownloadEngine {
             });
 
         let id = format!("dl_{}", &Uuid::new_v4().simple().to_string()[..12]);
-        let final_path = Path::new(&save_dir).join(&suggested_name);
-        let temp_path = PathBuf::from(format!("{}.jdi.part", final_path.display()));
+        let (final_path, temp_path, suggested_name) = self
+            .allocate_unique_paths(&save_dir, &base_name, None)
+            .await;
         let now = Utc::now();
 
         let headers_json = if req.headers.is_empty() {
@@ -251,6 +292,61 @@ impl DownloadEngine {
         Ok(item)
     }
 
+    async fn allocate_unique_paths(
+        &self,
+        save_dir: &str,
+        filename: &str,
+        exclude_id: Option<&str>,
+    ) -> (PathBuf, PathBuf, String) {
+        let existing_paths: std::collections::HashSet<String> = self
+            .repo
+            .get_all()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|d| exclude_id != Some(d.id.as_str()))
+            .filter(|d| {
+                !matches!(
+                    d.status,
+                    DownloadStatus::Canceled | DownloadStatus::Completed
+                )
+            })
+            .map(|d| d.final_path.to_ascii_lowercase())
+            .collect();
+
+        let dir = Path::new(save_dir);
+        let candidate = dir.join(filename);
+        let candidate_part = PathBuf::from(format!("{}.jdi.part", candidate.display()));
+        let key = candidate.to_string_lossy().to_ascii_lowercase();
+
+        if !candidate.exists() && !candidate_part.exists() && !existing_paths.contains(&key) {
+            return (candidate, candidate_part, filename.to_string());
+        }
+
+        let p = Path::new(filename);
+        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("download");
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| format!(".{e}"))
+            .unwrap_or_default();
+
+        for i in 1..10_000 {
+            let alt_name = format!("{stem} ({i}){ext}");
+            let alt_final = dir.join(&alt_name);
+            let alt_part = PathBuf::from(format!("{}.jdi.part", alt_final.display()));
+            let alt_key = alt_final.to_string_lossy().to_ascii_lowercase();
+            if !alt_final.exists() && !alt_part.exists() && !existing_paths.contains(&alt_key) {
+                return (alt_final, alt_part, alt_name);
+            }
+        }
+
+        let fallback_name = format!("{stem}_{}{ext}", &Uuid::new_v4().simple().to_string()[..8]);
+        let alt_final = dir.join(&fallback_name);
+        let alt_part = PathBuf::from(format!("{}.jdi.part", alt_final.display()));
+        (alt_final, alt_part, fallback_name)
+    }
+
     pub async fn start(self: &Arc<Self>, download_id: &str) -> Result<()> {
         let mut item = self
             .repo
@@ -262,13 +358,27 @@ impl DownloadEngine {
             return Ok(());
         }
 
+        // Quick check to avoid redundant DB writes if already active.
+        if self.active_tasks.lock().contains_key(download_id) {
+            return Ok(());
+        }
+
+        // Persist `Probing` status BEFORE registering/spawning ActiveTask so concurrent pause/cancel
+        // can never be overwritten back to `Probing` after removing the task.
+        item.status = DownloadStatus::Probing;
+        item.error_message = None;
+        if item.started_at.is_none() {
+            item.started_at = Some(Utc::now());
+        }
+        item.updated_at = Utc::now();
+        self.repo.upsert(&item).await?;
+
         let existing_chunks = self.repo.get_chunks(download_id).await?;
         let coordinator = Arc::new(SegmentCoordinator::new(existing_chunks));
+        let stream_downloaded = Arc::new(AtomicI64::new(item.downloaded_bytes.max(0)));
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let start_gate = Arc::new(Notify::new());
 
-        // Atomically reserve the slot before allowing the background task to execute or remove itself,
-        // preventing concurrent double-start and zombie ActiveTask entries on immediate failure.
         {
             let mut tasks = self.active_tasks.lock();
             if tasks.contains_key(download_id) {
@@ -278,30 +388,37 @@ impl DownloadEngine {
             let engine = Arc::clone(self);
             let dl_id = download_id.to_string();
             let coord_bg = Arc::clone(&coordinator);
+            let stream_bg = Arc::clone(&stream_downloaded);
             let cancel_bg = Arc::clone(&cancel_flag);
             let gate_bg = Arc::clone(&start_gate);
 
             let handle = tokio::spawn(async move {
                 gate_bg.notified().await;
                 let result = engine
-                    .execute_http_task(&dl_id, &coord_bg, &cancel_bg)
+                    .execute_task(&dl_id, &coord_bg, &stream_bg, &cancel_bg)
                     .await;
 
                 engine.active_tasks.lock().remove(&dl_id);
+                engine.limiter.remove_download_limit(&dl_id);
                 engine.lead_boost_notify.notify_waiters();
 
                 if let Err(err) = result {
                     if !matches!(err, CoreError::Canceled) {
                         if let Ok(Some(mut failed)) = engine.repo.get_by_id(&dl_id).await {
-                            failed.status = DownloadStatus::Failed;
-                            failed.error_message = Some(err.to_string());
-                            failed.retry_count += 1;
-                            failed.updated_at = Utc::now();
-                            let _ = engine.repo.upsert(&failed).await;
-                            let _ = engine
-                                .repo
-                                .append_log(&dl_id, "Error", &err.to_string())
-                                .await;
+                            if !matches!(
+                                failed.status,
+                                DownloadStatus::Canceled | DownloadStatus::Paused
+                            ) {
+                                failed.status = DownloadStatus::Failed;
+                                failed.error_message = Some(err.to_string());
+                                failed.retry_count += 1;
+                                failed.updated_at = Utc::now();
+                                let _ = engine.repo.upsert(&failed).await;
+                                let _ = engine
+                                    .repo
+                                    .append_log(&dl_id, "Error", &err.to_string())
+                                    .await;
+                            }
                         }
                     }
                 }
@@ -313,6 +430,7 @@ impl DownloadEngine {
                 ActiveTask {
                     cancel_flag,
                     coordinator,
+                    stream_downloaded,
                     filename: item.filename.clone(),
                     total_bytes: item.total_bytes,
                     started_at: Instant::now(),
@@ -321,14 +439,6 @@ impl DownloadEngine {
                 },
             );
         }
-
-        item.status = DownloadStatus::Probing;
-        item.error_message = None;
-        if item.started_at.is_none() {
-            item.started_at = Some(Utc::now());
-        }
-        item.updated_at = Utc::now();
-        self.repo.upsert(&item).await?;
 
         start_gate.notify_one();
         self.broadcast_snapshot();
@@ -347,8 +457,12 @@ impl DownloadEngine {
                 handle.abort();
                 let _ = handle.await;
             }
+            self.limiter.remove_download_limit(download_id);
             let chunks = t.coordinator.snapshot();
-            let downloaded = t.coordinator.downloaded_bytes();
+            let downloaded = t
+                .coordinator
+                .downloaded_bytes()
+                .max(t.stream_downloaded.load(Ordering::Acquire));
             if !chunks.is_empty() {
                 self.repo.save_chunks(download_id, &chunks).await?;
             }
@@ -369,6 +483,14 @@ impl DownloadEngine {
         Ok(())
     }
 
+    pub async fn pause_all(&self) -> Result<()> {
+        let ids: Vec<String> = self.active_tasks.lock().keys().cloned().collect();
+        for id in ids {
+            let _ = self.pause(&id).await;
+        }
+        Ok(())
+    }
+
     pub async fn resume(self: &Arc<Self>, download_id: &str) -> Result<()> {
         self.start(download_id).await
     }
@@ -377,7 +499,15 @@ impl DownloadEngine {
         let task = self.active_tasks.lock().remove(download_id);
         if let Some(t) = task {
             t.cancel_flag.store(true, Ordering::Release);
-            let _ = tokio::time::timeout(Duration::from_secs(3), t.handle).await;
+            let mut handle = t.handle;
+            if tokio::time::timeout(Duration::from_secs(3), &mut handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+                let _ = handle.await;
+            }
+            self.limiter.remove_download_limit(download_id);
         }
 
         if let Some(mut item) = self.repo.get_by_id(download_id).await? {
@@ -440,10 +570,11 @@ impl DownloadEngine {
         let _ = self.snapshot_tx.send(snap);
     }
 
-    async fn execute_http_task(
+    async fn execute_task(
         self: &Arc<Self>,
         download_id: &str,
         coordinator: &Arc<SegmentCoordinator>,
+        stream_downloaded: &Arc<AtomicI64>,
         cancel_flag: &Arc<AtomicBool>,
     ) -> Result<()> {
         let mut item = self
@@ -454,14 +585,23 @@ impl DownloadEngine {
 
         let settings = self.settings.read().clone();
 
-        // Dispatch FTP / SFTP downloads to their native Rust protocol handlers.
-        if matches!(
-            item.protocol,
-            DownloadProtocol::Ftp | DownloadProtocol::Sftp
-        ) {
-            return self
-                .execute_ftp_or_sftp_task(&mut item, &settings, cancel_flag)
-                .await;
+        match item.protocol {
+            DownloadProtocol::Ftp | DownloadProtocol::Sftp => {
+                return self
+                    .execute_ftp_or_sftp_task(&mut item, &settings, stream_downloaded, cancel_flag)
+                    .await;
+            }
+            DownloadProtocol::Torrent => {
+                return self
+                    .execute_torrent_task(&mut item, stream_downloaded, cancel_flag)
+                    .await;
+            }
+            DownloadProtocol::Media => {
+                return self
+                    .execute_media_task(&mut item, stream_downloaded, cancel_flag)
+                    .await;
+            }
+            DownloadProtocol::Http => {}
         }
 
         let mut headers: HashMap<String, String> = item
@@ -508,6 +648,7 @@ impl DownloadEngine {
             Duration::from_secs(settings.read_timeout_seconds.max(5) as u64),
         )?);
 
+        let original_url_parsed = url::Url::parse(&item.url).ok();
         let mut effective_url = if settings.enable_host_resolvers {
             HostResolverService::resolve_url(handler.client(), &item.url).await
         } else {
@@ -521,24 +662,66 @@ impl DownloadEngine {
             }
         }
 
-        let probe = handler
-            .probe(&effective_url, &headers, item.cookies_json.as_deref())
-            .await?;
+        // Strip sensitive credentials if HostResolver or Debrid rewrote the URL to a different origin.
+        let mut probe_headers = headers;
+        let mut probe_cookies = item.cookies_json.clone();
+        if let (Some(orig_u), Ok(eff_u)) = (&original_url_parsed, url::Url::parse(&effective_url)) {
+            if !same_origin(orig_u, &eff_u) {
+                strip_sensitive_headers(&mut probe_headers);
+                probe_cookies = None;
+            }
+        }
+
+        let probe_res = handler
+            .probe(&effective_url, &probe_headers, probe_cookies.as_deref())
+            .await;
+
+        let probe = match probe_res {
+            Ok(p) => p,
+            Err(CoreError::Http {
+                status: Some(403 | 503),
+                ..
+            }) if settings.enable_tls_impersonation_fallback => {
+                let tls_svc = TlsImpersonationService::new(settings.clone());
+                if tls_svc.is_available() {
+                    if let Some(parent) = Path::new(&item.temp_path).parent() {
+                        tokio::fs::create_dir_all(parent).await?;
+                    }
+                    let res = tls_svc
+                        .download(
+                            &effective_url,
+                            Path::new(&item.temp_path),
+                            &probe_headers,
+                            probe_cookies.as_deref(),
+                            proxy.as_ref(),
+                        )
+                        .await?;
+                    if res.succeeded {
+                        item.downloaded_bytes = res.bytes_downloaded as i64;
+                        item.total_bytes = res.bytes_downloaded as i64;
+                        self.verify_expected_hash(&mut item).await?;
+                        tokio::fs::rename(&item.temp_path, &item.final_path).await?;
+                        return self.finalize_completed_item(&mut item, &settings).await;
+                    }
+                }
+                return Err(CoreError::Http {
+                    status: Some(403),
+                    message: "HTTP 403/503 and TLS impersonation fallback unavailable or failed"
+                        .into(),
+                });
+            }
+            Err(e) => return Err(e),
+        };
 
         // Strip sensitive headers & cookies if probe followed a cross-origin redirect.
-        let mut download_headers = headers;
-        let mut download_cookies = item.cookies_json.clone();
+        let mut download_headers = probe_headers;
+        let mut download_cookies = probe_cookies;
         if let (Ok(orig_u), Ok(final_u)) = (
             url::Url::parse(&effective_url),
             url::Url::parse(&probe.final_url),
         ) {
-            if !crate::protocols::mirror_pool::same_origin(&orig_u, &final_u) {
-                download_headers.retain(|k, _| {
-                    !matches!(
-                        k.to_ascii_lowercase().as_str(),
-                        "authorization" | "cookie" | "referer"
-                    )
-                });
+            if !same_origin(&orig_u, &final_u) {
+                strip_sensitive_headers(&mut download_headers);
                 download_cookies = None;
             }
         }
@@ -586,16 +769,17 @@ impl DownloadEngine {
             }
         } else if let Some(suggested) = probe.suggested_filename.filter(|s| !s.is_empty()) {
             if item.filename == "download.bin" {
-                item.filename = suggested;
-                let fp = Path::new(&item.save_directory).join(&item.filename);
+                let (fp, tp, unique_name) = self
+                    .allocate_unique_paths(&item.save_directory, &suggested, Some(&item.id))
+                    .await;
+                item.filename = unique_name;
                 item.final_path = fp.to_string_lossy().into_owned();
-                item.temp_path = format!("{}.jdi.part", fp.display());
+                item.temp_path = tp.to_string_lossy().into_owned();
             }
         }
 
         if let Some(total) = probe.total_bytes {
             item.total_bytes = total;
-            // Free disk space check before preallocating.
             let min_reserve = (settings.minimum_free_disk_space_mb.max(0) as u64) * 1024 * 1024;
             if let Ok(avail) = self
                 .platform
@@ -699,12 +883,13 @@ impl DownloadEngine {
                 .and_then(|s| serde_json::from_str(s).ok())
                 .unwrap_or_default();
             let mirror_pool = if !mirror_urls.is_empty() && item.total_bytes > 0 {
-                crate::protocols::mirror_pool::MirrorPool::verify_same_bytes(
+                MirrorPool::verify_same_bytes_with_proxy(
                     &probe.final_url,
                     &mirror_urls,
                     item.total_bytes as u64,
                     &download_headers,
                     download_cookies.as_deref(),
+                    proxy.as_ref(),
                 )
                 .await
                 .ok()
@@ -749,64 +934,78 @@ impl DownloadEngine {
                     cancel_flag,
                 )
                 .await?;
+            stream_downloaded.store(written, Ordering::Release);
             item.downloaded_bytes = written;
             if item.total_bytes < 0 {
                 item.total_bytes = written;
             }
         }
 
+        // Flush and verify expected hash BEFORE moving `.jdi.part` to `final_path`
+        // so corrupt downloads never appear at the destination path.
+        writer.flush_all().await?;
+        self.verify_expected_hash(&mut item).await?;
+
         writer.finalize(Path::new(&item.final_path)).await?;
-
-        // Optional expected hash verification.
-        if let (Some(algo_str), Some(expected)) = (
-            item.expected_hash_algo.as_deref(),
-            item.expected_hash_value.as_deref(),
-        ) {
-            let algo = match algo_str.to_ascii_lowercase().as_str() {
-                "md5" => Some(HashAlgorithmType::Md5),
-                "sha1" => Some(HashAlgorithmType::Sha1),
-                "sha256" => Some(HashAlgorithmType::Sha256),
-                "sha512" => Some(HashAlgorithmType::Sha512),
-                _ => None,
-            };
-            if let Some(a) = algo {
-                let ver = HashVerifier::verify(Path::new(&item.final_path), a, expected).await?;
-                item.actual_hash_value = Some(ver.actual_hash);
-                item.hash_verified = Some(ver.is_match);
-                if !ver.is_match {
-                    return Err(CoreError::RemoteResourceChanged(
-                        "final hash verification failed".to_string(),
-                    ));
-                }
-            }
-        }
-
-        item.status = DownloadStatus::Completed;
-        item.completed_at = Some(Utc::now());
-        item.updated_at = Utc::now();
-        self.repo.upsert(&item).await?;
-        self.repo
-            .append_log(download_id, "Info", "Download completed")
-            .await?;
-        Ok(())
+        self.finalize_completed_item(&mut item, &settings).await
     }
 
     async fn execute_ftp_or_sftp_task(
         &self,
         item: &mut DownloadItem,
         settings: &PortableSettings,
+        stream_downloaded: &Arc<AtomicI64>,
         cancel_flag: &Arc<AtomicBool>,
     ) -> Result<()> {
+        let ftp_creds = (item.auth_type == AuthType::FtpCredentials)
+            .then(|| {
+                item.auth_payload
+                    .as_deref()
+                    .and_then(|p| p.split_once(':'))
+                    .map(|(u, pw)| (u.to_string(), pw.to_string()))
+            })
+            .flatten();
+
+        let (ssh_key_path, ssh_passphrase) = if item.auth_type == AuthType::SshKey {
+            match item.auth_payload.as_deref() {
+                Some(raw) => {
+                    if let Some((p, pass)) = raw.split_once('\n') {
+                        (Some(PathBuf::from(p.trim())), Some(pass.to_string()))
+                    } else {
+                        (Some(PathBuf::from(raw.trim())), None)
+                    }
+                }
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+
         let probe = match item.protocol {
-            DownloadProtocol::Ftp => FtpProtocolHandler::probe(&item.url).await?,
+            DownloadProtocol::Ftp => {
+                FtpProtocolHandler::probe_with_credentials(&item.url, ftp_creds.clone()).await?
+            }
             DownloadProtocol::Sftp => {
-                let key_path = (item.auth_type == AuthType::SshKey)
-                    .then(|| item.auth_payload.as_deref().map(PathBuf::from))
-                    .flatten();
-                SftpProtocolHandler::probe(&item.url, key_path.as_deref(), None).await?
+                SftpProtocolHandler::probe(
+                    &item.url,
+                    ssh_key_path.as_deref(),
+                    ssh_passphrase.as_deref(),
+                )
+                .await?
             }
             _ => unreachable!(),
         };
+
+        if let Some(suggested) = probe.suggested_filename.filter(|s| !s.is_empty()) {
+            if item.filename == "download.bin" && item.downloaded_bytes == 0 {
+                let (fp, tp, unique_name) = self
+                    .allocate_unique_paths(&item.save_directory, &suggested, Some(&item.id))
+                    .await;
+                item.filename = unique_name;
+                item.final_path = fp.to_string_lossy().into_owned();
+                item.temp_path = tp.to_string_lossy().into_owned();
+            }
+        }
 
         if let Some(total) = probe.total_bytes {
             item.total_bytes = total;
@@ -816,14 +1015,31 @@ impl DownloadEngine {
         item.updated_at = Utc::now();
         self.repo.upsert(item).await?;
 
-        let resume_offset = tokio::fs::metadata(&item.temp_path)
-            .await
-            .map(|m| m.len())
-            .unwrap_or(0);
+        if item.speed_limit_bps > 0 {
+            self.limiter
+                .set_download_limit(&item.id, item.speed_limit_bps as u64);
+        }
 
+        // Use persisted `item.downloaded_bytes` (never sparse-preallocated `metadata().len()`)
+        // so paused FTP/SFTP transfers resume from the exact last written byte!
+        let part_exists = tokio::fs::try_exists(&item.temp_path)
+            .await
+            .unwrap_or(false);
+        let resume_offset = if part_exists && item.supports_ranges && item.downloaded_bytes > 0 {
+            let file_len = tokio::fs::metadata(&item.temp_path)
+                .await
+                .map(|m| m.len())
+                .unwrap_or(0);
+            (item.downloaded_bytes as u64).min(file_len)
+        } else {
+            0
+        };
+        stream_downloaded.store(resume_offset as i64, Ordering::Release);
+
+        // Do NOT sparse-preallocate sequential FTP/SFTP `.jdi.part` files.
         let writer = Arc::new(ZeroMergeFileWriter::open(
             PathBuf::from(&item.temp_path),
-            (item.total_bytes > 0).then_some(item.total_bytes as u64),
+            None,
             self.platform.fs(),
             Arc::clone(&self.backpressure),
             settings.buffer_flush_size_ac_bytes.max(65_536) as usize,
@@ -831,47 +1047,258 @@ impl DownloadEngine {
 
         let written = match item.protocol {
             DownloadProtocol::Ftp => {
-                FtpProtocolHandler::download(
+                FtpProtocolHandler::download_with_options(
                     &item.id,
                     &item.url,
                     resume_offset,
+                    ftp_creds,
                     Arc::clone(&writer),
                     Arc::clone(&self.limiter),
                     Arc::clone(cancel_flag),
+                    Some(Arc::clone(stream_downloaded)),
                 )
                 .await?
             }
             DownloadProtocol::Sftp => {
-                let key_path = (item.auth_type == AuthType::SshKey)
-                    .then(|| item.auth_payload.as_deref().map(PathBuf::from))
-                    .flatten();
-                SftpProtocolHandler::download(
+                SftpProtocolHandler::download_with_progress(
                     &item.id,
                     &item.url,
                     resume_offset,
-                    key_path.as_deref(),
-                    None,
+                    ssh_key_path.as_deref(),
+                    ssh_passphrase.as_deref(),
                     Arc::clone(&writer),
                     Arc::clone(&self.limiter),
                     Arc::clone(cancel_flag),
+                    Some(Arc::clone(stream_downloaded)),
                 )
                 .await?
             }
             _ => unreachable!(),
         };
 
+        writer.flush_all().await?;
+        self.verify_expected_hash(item).await?;
         writer.finalize(Path::new(&item.final_path)).await?;
+
         item.downloaded_bytes = written;
         if item.total_bytes < 0 {
             item.total_bytes = written;
         }
+        self.finalize_completed_item(item, settings).await
+    }
+
+    async fn execute_torrent_task(
+        &self,
+        item: &mut DownloadItem,
+        stream_downloaded: &Arc<AtomicI64>,
+        cancel_flag: &Arc<AtomicBool>,
+    ) -> Result<()> {
+        let torrent_engine = self.torrent_engine.read().clone().ok_or_else(|| {
+            CoreError::Platform("TorrentEngine is not attached to DownloadEngine".into())
+        })?;
+
+        let selected: Option<Vec<usize>> = item
+            .torrent_selected_files_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok());
+
+        let handle = torrent_engine
+            .start_download(
+                &item.url,
+                Some(PathBuf::from(&item.save_directory)),
+                selected,
+                item.share_ratio_limit,
+            )
+            .await?;
+
+        item.torrent_info_hash = Some(handle.info_hash().as_string());
+        item.status = DownloadStatus::Downloading;
+        item.updated_at = Utc::now();
+        self.repo.upsert(item).await?;
+
+        loop {
+            if cancel_flag.load(Ordering::Acquire) {
+                let _ = torrent_engine.pause(&handle).await;
+                return Err(CoreError::Canceled);
+            }
+            let st = handle.stats();
+            stream_downloaded.store(st.progress_bytes as i64, Ordering::Release);
+            if st.total_bytes > 0 {
+                item.total_bytes = st.total_bytes as i64;
+                if let Some(t) = self.active_tasks.lock().get_mut(&item.id) {
+                    t.total_bytes = item.total_bytes;
+                }
+            }
+            if st.finished {
+                item.downloaded_bytes = st.progress_bytes as i64;
+                item.status = DownloadStatus::Completed;
+                item.completed_at = Some(Utc::now());
+                item.updated_at = Utc::now();
+                self.repo.upsert(item).await?;
+                self.repo
+                    .append_log(&item.id, "Info", "Torrent download completed")
+                    .await?;
+                return Ok(());
+            }
+            if matches!(st.state, librqbit::TorrentStatsState::Error) {
+                return Err(CoreError::Internal(
+                    st.error.unwrap_or_else(|| "torrent download error".into()),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
+    async fn execute_media_task(
+        &self,
+        item: &mut DownloadItem,
+        stream_downloaded: &Arc<AtomicI64>,
+        cancel_flag: &Arc<AtomicBool>,
+    ) -> Result<()> {
+        let media_engine = self.media_engine.read().clone().ok_or_else(|| {
+            CoreError::Platform("YtDlpMediaEngine is not attached to DownloadEngine".into())
+        })?;
+
+        item.status = DownloadStatus::Downloading;
+        item.updated_at = Utc::now();
+        self.repo.upsert(item).await?;
+
+        let headers: HashMap<String, String> = item
+            .headers_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
+        let referer = headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("referer"))
+            .map(|(_, v)| v.as_str());
+        let user_agent = headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+            .map(|(_, v)| v.as_str());
+
+        let format_id = item
+            .media_format_id
+            .as_deref()
+            .unwrap_or("bestvideo+bestaudio/best");
+        let output_template = item.final_path.clone();
+        let dl_counter = Arc::clone(stream_downloaded);
+
+        media_engine
+            .download_media(
+                &item.url,
+                format_id,
+                &output_template,
+                item.cookies_json.as_deref(),
+                referer,
+                user_agent,
+                move |upd| {
+                    if upd.total_bytes > 0 {
+                        let done = ((upd.percent / 100.0) * (upd.total_bytes as f64)) as i64;
+                        dl_counter.store(done, Ordering::Release);
+                    }
+                },
+            )
+            .await?;
+
+        if cancel_flag.load(Ordering::Acquire) {
+            return Err(CoreError::Canceled);
+        }
+
+        let final_len = tokio::fs::metadata(&item.final_path)
+            .await
+            .map(|m| m.len() as i64)
+            .unwrap_or(stream_downloaded.load(Ordering::Acquire));
+        item.downloaded_bytes = final_len;
+        if item.total_bytes < 0 {
+            item.total_bytes = final_len;
+        }
+        let settings = self.settings.read().clone();
+        self.finalize_completed_item(item, &settings).await
+    }
+
+    async fn verify_expected_hash(&self, item: &mut DownloadItem) -> Result<()> {
+        let (Some(algo_str), Some(expected)) = (
+            item.expected_hash_algo.as_deref(),
+            item.expected_hash_value.as_deref(),
+        ) else {
+            return Ok(());
+        };
+        let file_path = PathBuf::from(&item.temp_path);
+        let algo = match algo_str.to_ascii_lowercase().as_str() {
+            "md5" => Some(HashAlgorithmType::Md5),
+            "sha1" => Some(HashAlgorithmType::Sha1),
+            "sha256" => Some(HashAlgorithmType::Sha256),
+            "sha512" => Some(HashAlgorithmType::Sha512),
+            _ => None,
+        };
+        if let Some(a) = algo {
+            let ver = HashVerifier::verify(&file_path, a, expected).await?;
+            item.actual_hash_value = Some(ver.actual_hash);
+            item.hash_verified = Some(ver.is_match);
+            if !ver.is_match {
+                let _ = tokio::fs::remove_file(&file_path).await;
+                return Err(CoreError::RemoteResourceChanged(
+                    "final hash verification failed".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    async fn finalize_completed_item(
+        &self,
+        item: &mut DownloadItem,
+        settings: &PortableSettings,
+    ) -> Result<()> {
+        let maybe_pp = self.post_processor.read().clone();
+        if let Some(pp) = maybe_pp {
+            let needs_pp = settings.auto_extract_archives
+                || settings.scan_with_windows_defender
+                || settings.auto_convert_media
+                || !settings.custom_post_process_rules.is_empty();
+            if needs_pp {
+                item.status = DownloadStatus::PostProcessing;
+                item.updated_at = Utc::now();
+                let _ = self.repo.upsert(item).await;
+                let opts = PostProcessOptions {
+                    auto_extract_archives: settings.auto_extract_archives,
+                    scan_with_malware_scanner: settings.scan_with_windows_defender,
+                    auto_move_directory: None,
+                    completion_action: crate::models::PostCompletionAction::None,
+                    auto_convert_media: settings.auto_convert_media,
+                    auto_convert_video_format: Some(settings.auto_convert_video_format.clone()),
+                    auto_convert_audio_format: Some(settings.auto_convert_audio_format.clone()),
+                    auto_convert_overwrite_original: settings.auto_convert_overwrite_original,
+                    custom_rules: settings.custom_post_process_rules.clone(),
+                };
+                if let Ok(res) = pp.execute(item, &opts).await {
+                    if let Some(moved) = res.final_path_after_move {
+                        item.final_path = moved;
+                    }
+                    if let Some(diag) = res.diagnostic_message {
+                        let _ = self.repo.append_log(&item.id, "Info", &diag).await;
+                    }
+                }
+            }
+        }
+
         item.status = DownloadStatus::Completed;
         item.completed_at = Some(Utc::now());
         item.updated_at = Utc::now();
         self.repo.upsert(item).await?;
         self.repo
-            .append_log(&item.id, "Info", "FTP/SFTP download completed")
+            .append_log(&item.id, "Info", "Download completed")
             .await?;
         Ok(())
     }
+}
+
+fn strip_sensitive_headers(headers: &mut HashMap<String, String>) {
+    headers.retain(|k, _| {
+        !matches!(
+            k.to_ascii_lowercase().as_str(),
+            "authorization" | "cookie" | "referer"
+        )
+    });
 }

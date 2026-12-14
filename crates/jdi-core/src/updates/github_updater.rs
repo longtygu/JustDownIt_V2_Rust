@@ -1,9 +1,13 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use futures_util::StreamExt;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::io::AsyncWriteExt;
+use url::Url;
 
 use crate::engine::hash_verifier::HashVerifier;
 use crate::media::updater::TargetOs;
@@ -14,6 +18,15 @@ use crate::{CoreError, Result};
 pub const DEFAULT_OWNER: &str = "longtygu";
 pub const DEFAULT_REPO: &str = "JustDownIt_V2_Rust";
 pub const DEFAULT_REPO_URL: &str = "https://github.com/longtygu/JustDownIt_V2_Rust";
+const DEFAULT_API_BASE: &str = "https://api.github.com";
+
+const TRUSTED_GITHUB_HOSTS: &[&str] = &[
+    "github.com",
+    "api.github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "codeload.github.com",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -51,7 +64,12 @@ pub fn parse_sha256_sums(raw: &str) -> HashMap<String, String> {
             continue;
         };
         let clean_hash = hash.trim().to_ascii_lowercase();
-        let clean_name = rest.trim().trim_start_matches('*').trim();
+        let clean_name = rest
+            .trim()
+            .trim_start_matches('*')
+            .trim()
+            .trim_start_matches("./")
+            .trim_start_matches(".\\");
         if clean_hash.len() == 64
             && clean_hash.chars().all(|c| c.is_ascii_hexdigit())
             && !clean_name.is_empty()
@@ -68,8 +86,8 @@ pub fn select_release_asset(
     prefer_installer: bool,
 ) -> Option<&ReleaseAsset> {
     let patterns: &[&str] = match (target, prefer_installer) {
-        (TargetOs::WindowsX64, true) => &["win-x64-setup.exe", "win-x64-portable.zip", ".exe"],
-        (TargetOs::WindowsX64, false) => &["win-x64-portable.zip", "win-x64-setup.exe", ".zip"],
+        (TargetOs::WindowsX64, true) => &["win-x64-setup.exe", "win-x64-portable.zip"],
+        (TargetOs::WindowsX64, false) => &["win-x64-portable.zip", "win-x64-setup.exe"],
         (TargetOs::LinuxX64, true) => &["linux-x64.deb", "linux-x64.appimage", "linux-x64.tar.gz"],
         (TargetOs::LinuxX64, false) => &["linux-x64.appimage", "linux-x64.tar.gz", "linux-x64.deb"],
         (TargetOs::MacOsArm64, _) => &["macos-arm64.dmg", "macos-arm64.tar.gz"],
@@ -91,34 +109,93 @@ pub struct GitHubAppUpdater {
     current_version: String,
     install_dir: PathBuf,
     api_base: String,
+    allow_custom_origin: bool,
     client: reqwest::Client,
 }
 
 impl GitHubAppUpdater {
     pub fn new(current_version: &str, install_dir: PathBuf) -> Self {
-        Self::with_api_base(
+        Self::build(
             current_version,
             install_dir,
-            "https://api.github.com".to_string(),
+            DEFAULT_API_BASE.to_string(),
+            false,
         )
     }
 
     pub fn with_api_base(current_version: &str, install_dir: PathBuf, api_base: String) -> Self {
+        let custom = !api_base
+            .trim_end_matches('/')
+            .eq_ignore_ascii_case(DEFAULT_API_BASE);
+        Self::build(current_version, install_dir, api_base, custom)
+    }
+
+    fn build(
+        current_version: &str,
+        install_dir: PathBuf,
+        api_base: String,
+        allow_custom_origin: bool,
+    ) -> Self {
+        let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 10 {
+                return attempt.error("too many redirects");
+            }
+            if !allow_custom_origin && attempt.url().scheme() != "https" {
+                return attempt.error("refused downgrade to non-HTTPS redirect");
+            }
+            attempt.follow()
+        });
         let client = reqwest::Client::builder()
             .user_agent(format!("JustDownIt-V2-Updater/{current_version}"))
-            .timeout(std::time::Duration::from_secs(30))
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(30))
+            .redirect(redirect_policy)
             .build()
             .expect("reqwest client");
         Self {
             current_version: normalize_version(current_version),
             install_dir,
             api_base: api_base.trim_end_matches('/').to_string(),
+            allow_custom_origin,
             client,
         }
     }
 
     pub fn current_version(&self) -> &str {
         &self.current_version
+    }
+
+    /// Validates that a download/checksum URL uses HTTPS and points to a trusted GitHub release host
+    /// (unless explicitly configured with a test `api_base`, in which case it must match that origin).
+    pub fn validate_release_url(&self, raw_url: &str) -> Result<Url> {
+        let parsed = Url::parse(raw_url.trim())
+            .map_err(|e| CoreError::InvalidArgument(format!("invalid update URL: {e}")))?;
+        if self.allow_custom_origin {
+            let base = Url::parse(&self.api_base)
+                .map_err(|e| CoreError::InvalidArgument(format!("invalid test api_base: {e}")))?;
+            if parsed.scheme() == base.scheme()
+                && parsed.host_str() == base.host_str()
+                && parsed.port_or_known_default() == base.port_or_known_default()
+            {
+                return Ok(parsed);
+            }
+            return Err(CoreError::Security(format!(
+                "update URL '{raw_url}' does not match configured test origin"
+            )));
+        }
+
+        if parsed.scheme() != "https" {
+            return Err(CoreError::Security(format!(
+                "refusing non-HTTPS update URL: {raw_url}"
+            )));
+        }
+        let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+        if !TRUSTED_GITHUB_HOSTS.contains(&host.as_str()) {
+            return Err(CoreError::Security(format!(
+                "refusing untrusted update host '{host}'"
+            )));
+        }
+        Ok(parsed)
     }
 
     pub async fn check_for_update(&self) -> Result<AppUpdateInfo> {
@@ -189,7 +266,8 @@ impl GitHubAppUpdater {
             .unwrap_or_default();
 
         let prefer_installer = !is_dir_writable(&self.install_dir);
-        let selected = select_release_asset(&assets, TargetOs::current(), prefer_installer);
+        let selected = select_release_asset(&assets, TargetOs::current(), prefer_installer)
+            .filter(|a| self.validate_release_url(&a.download_url).is_ok());
 
         let mut expected_sha256 = None;
         if let Some(asset) = selected {
@@ -197,19 +275,25 @@ impl GitHubAppUpdater {
                 .iter()
                 .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
             {
-                if let Ok(sums_resp) = self.client.get(&sums_asset.download_url).send().await {
-                    if let Ok(text) = sums_resp.text().await {
-                        let table = parse_sha256_sums(&text);
-                        expected_sha256 = table.get(&asset.name).cloned();
+                if self.validate_release_url(&sums_asset.download_url).is_ok() {
+                    if let Ok(sums_resp) = self.client.get(&sums_asset.download_url).send().await {
+                        if sums_resp.status().is_success() {
+                            if let Ok(text) = sums_resp.text().await {
+                                let table = parse_sha256_sums(&text);
+                                expected_sha256 = table.get(&asset.name).cloned();
+                            }
+                        }
                     }
                 }
             }
         }
 
+        let installable = is_newer && selected.is_some() && expected_sha256.is_some();
+
         Ok(AppUpdateInfo {
             current_version: self.current_version.clone(),
             latest_version: latest.clone(),
-            is_update_available: is_newer && selected.is_some(),
+            is_update_available: installable,
             release_title: val
                 .get("name")
                 .and_then(Value::as_str)
@@ -229,16 +313,18 @@ impl GitHubAppUpdater {
             asset_name: selected.map(|a| a.name.clone()),
             asset_size_bytes: selected.map(|a| a.size_bytes).unwrap_or(0),
             expected_sha256,
-            status_message: if is_newer {
+            status_message: if installable {
                 format!("Update v{latest} available.")
+            } else if is_newer {
+                format!("Release v{latest} found, awaiting verified SHA256SUMS.txt artifact.")
             } else {
                 "You are running the latest version.".to_string()
             },
         })
     }
 
-    /// Downloads the release artifact and strictly verifies SHA-256 before returning the file path.
-    /// Removes the downloaded file immediately if verification fails or SHA-256 is missing.
+    /// Streams the release artifact to disk over HTTPS and strictly verifies SHA-256 before
+    /// returning the file path. Removes the temp file immediately on any error or mismatch.
     pub async fn download_and_verify(
         &self,
         info: &AppUpdateInfo,
@@ -248,6 +334,7 @@ impl GitHubAppUpdater {
             .download_url
             .as_deref()
             .ok_or_else(|| CoreError::InvalidArgument("update missing download URL".into()))?;
+        let validated_url = self.validate_release_url(download_url)?;
         let expected_sha = info.expected_sha256.as_deref().ok_or_else(|| {
             CoreError::Security("refusing to install update without SHA256SUMS.txt digest".into())
         })?;
@@ -255,11 +342,14 @@ impl GitHubAppUpdater {
 
         tokio::fs::create_dir_all(dest_dir).await?;
         let dest = dest_dir.join(&filename);
-        let temp = dest_dir.join(format!("{filename}.download"));
+        let temp = dest_dir.join(format!(
+            "{filename}.{}.download",
+            uuid::Uuid::new_v4().simple()
+        ));
 
         let resp = self
             .client
-            .get(download_url)
+            .get(validated_url)
             .send()
             .await
             .map_err(|e| CoreError::Http {
@@ -272,13 +362,36 @@ impl GitHubAppUpdater {
                 message: format!("update download failed: HTTP {}", resp.status()),
             });
         }
-        let bytes = resp.bytes().await.map_err(|e| CoreError::Http {
-            status: None,
-            message: e.to_string(),
-        })?;
-        tokio::fs::write(&temp, &bytes).await?;
 
-        let check = HashVerifier::verify(&temp, HashAlgorithmType::Sha256, expected_sha).await?;
+        // Stream directly to disk instead of buffering entire binary in RAM.
+        let write_result: Result<()> = async {
+            let mut file = tokio::fs::File::create(&temp).await?;
+            let mut stream = resp.bytes_stream();
+            while let Some(chunk) = stream.next().await {
+                let data = chunk.map_err(|e| CoreError::Http {
+                    status: None,
+                    message: e.to_string(),
+                })?;
+                file.write_all(&data).await?;
+            }
+            file.flush().await?;
+            Ok(())
+        }
+        .await;
+
+        if let Err(e) = write_result {
+            let _ = tokio::fs::remove_file(&temp).await;
+            return Err(e);
+        }
+
+        let check = match HashVerifier::verify(&temp, HashAlgorithmType::Sha256, expected_sha).await
+        {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&temp).await;
+                return Err(e);
+            }
+        };
         if !check.is_match {
             let _ = tokio::fs::remove_file(&temp).await;
             return Err(CoreError::Security(format!(
@@ -288,9 +401,12 @@ impl GitHubAppUpdater {
         }
 
         if tokio::fs::try_exists(&dest).await? {
-            tokio::fs::remove_file(&dest).await?;
+            let _ = tokio::fs::remove_file(&dest).await;
         }
-        tokio::fs::rename(&temp, &dest).await?;
+        if let Err(e) = tokio::fs::rename(&temp, &dest).await {
+            let _ = tokio::fs::remove_file(&temp).await;
+            return Err(CoreError::Io(e));
+        }
         Ok(dest)
     }
 }

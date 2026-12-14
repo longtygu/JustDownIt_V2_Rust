@@ -1,3 +1,5 @@
+use std::net::IpAddr;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
@@ -24,6 +26,70 @@ pub struct DebridAccountInfo {
     pub username: Option<String>,
     pub account_type: Option<String>,
     pub message: String,
+}
+
+/// Validates that a URL uses http(s) and does not point to loopback, private, link-local,
+/// or unspecified internal addresses (preventing SSRF on both Debrid input and output URLs).
+pub fn is_safe_public_http_url(raw: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let clean_host = host.trim_matches(['[', ']']);
+    if clean_host.eq_ignore_ascii_case("localhost")
+        || clean_host.to_ascii_lowercase().ends_with(".localhost")
+    {
+        return false;
+    }
+    if let Ok(ip) = clean_host.parse::<IpAddr>() {
+        return !is_non_public_ip(ip);
+    }
+    true
+}
+
+fn is_non_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_non_public_ip(IpAddr::V4(mapped));
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00 // unique local fc00::/7
+                || (v6.segments()[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
+        }
+    }
+}
+
+fn sanitize_reqwest_error(e: reqwest::Error) -> CoreError {
+    let status = e.status().map(|s| s.as_u16());
+    let stripped_url = e.url().cloned();
+    let mut msg = e.without_url().to_string();
+    if let Some(mut stripped) = stripped_url {
+        stripped.set_query(None);
+        stripped.set_fragment(None);
+        let _ = stripped.set_password(None);
+        msg = format!("{msg} ({stripped})");
+    }
+    CoreError::Http {
+        status,
+        message: msg,
+    }
 }
 
 pub struct DebridService {
@@ -100,10 +166,7 @@ impl DebridService {
                     .bearer_auth(key)
                     .send()
                     .await
-                    .map_err(|e| CoreError::Http {
-                        status: e.status().map(|s| s.as_u16()),
-                        message: e.to_string(),
-                    })?;
+                    .map_err(sanitize_reqwest_error)?;
                 if !resp.status().is_success() {
                     return Ok(DebridAccountInfo {
                         is_valid: false,
@@ -113,10 +176,7 @@ impl DebridService {
                         message: format!("HTTP {}", resp.status()),
                     });
                 }
-                let val: Value = resp.json().await.map_err(|e| CoreError::Http {
-                    status: None,
-                    message: e.to_string(),
-                })?;
+                let val: Value = resp.json().await.map_err(sanitize_reqwest_error)?;
                 Ok(DebridAccountInfo {
                     is_valid: true,
                     provider_name: "RealDebrid".to_string(),
@@ -139,14 +199,17 @@ impl DebridService {
                     .bearer_auth(key)
                     .send()
                     .await
-                    .map_err(|e| CoreError::Http {
-                        status: e.status().map(|s| s.as_u16()),
-                        message: e.to_string(),
-                    })?;
-                let val: Value = resp.json().await.map_err(|e| CoreError::Http {
-                    status: None,
-                    message: e.to_string(),
-                })?;
+                    .map_err(sanitize_reqwest_error)?;
+                if !resp.status().is_success() {
+                    return Ok(DebridAccountInfo {
+                        is_valid: false,
+                        provider_name: "AllDebrid".to_string(),
+                        username: None,
+                        account_type: None,
+                        message: format!("HTTP {}", resp.status()),
+                    });
+                }
+                let val: Value = resp.json().await.map_err(sanitize_reqwest_error)?;
                 let ok = val.get("status").and_then(Value::as_str) == Some("success");
                 let user = val.get("data").and_then(|d| d.get("user"));
                 Ok(DebridAccountInfo {
@@ -175,14 +238,17 @@ impl DebridService {
                     .query(&[("apikey", key)])
                     .send()
                     .await
-                    .map_err(|e| CoreError::Http {
-                        status: e.status().map(|s| s.as_u16()),
-                        message: e.to_string(),
-                    })?;
-                let val: Value = resp.json().await.map_err(|e| CoreError::Http {
-                    status: None,
-                    message: e.to_string(),
-                })?;
+                    .map_err(sanitize_reqwest_error)?;
+                if !resp.status().is_success() {
+                    return Ok(DebridAccountInfo {
+                        is_valid: false,
+                        provider_name: "Premiumize".to_string(),
+                        username: None,
+                        account_type: None,
+                        message: format!("HTTP {}", resp.status()),
+                    });
+                }
+                let val: Value = resp.json().await.map_err(sanitize_reqwest_error)?;
                 let ok = val.get("status").and_then(Value::as_str) == Some("success");
                 Ok(DebridAccountInfo {
                     is_valid: ok,
@@ -207,14 +273,17 @@ impl DebridService {
                     .bearer_auth(key)
                     .send()
                     .await
-                    .map_err(|e| CoreError::Http {
-                        status: e.status().map(|s| s.as_u16()),
-                        message: e.to_string(),
-                    })?;
-                let val: Value = resp.json().await.map_err(|e| CoreError::Http {
-                    status: None,
-                    message: e.to_string(),
-                })?;
+                    .map_err(sanitize_reqwest_error)?;
+                if !resp.status().is_success() {
+                    return Ok(DebridAccountInfo {
+                        is_valid: false,
+                        provider_name: "TorBox".to_string(),
+                        username: None,
+                        account_type: None,
+                        message: format!("HTTP {}", resp.status()),
+                    });
+                }
+                let val: Value = resp.json().await.map_err(sanitize_reqwest_error)?;
                 let ok = val.get("success").and_then(Value::as_bool) == Some(true);
                 let data = val.get("data");
                 Ok(DebridAccountInfo {
@@ -246,22 +315,16 @@ impl DebridService {
     }
 
     pub async fn unrestrict_link(&self, raw_url: &str) -> Result<Option<DebridUnrestrictResult>> {
-        if !self.is_configured() || raw_url.trim().is_empty() {
+        if !self.is_configured() || !is_safe_public_http_url(raw_url) {
             return Ok(None);
         }
-        let Ok(parsed) = Url::parse(raw_url.trim()) else {
-            return Ok(None);
-        };
-        if let Some(h) = parsed.host_str() {
-            if h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "::1" {
-                return Ok(None);
-            }
-        }
+        let parsed = Url::parse(raw_url.trim())
+            .map_err(|e| CoreError::InvalidArgument(format!("invalid URL: {e}")))?;
 
         let key = self.settings.debrid_api_key.trim();
         let provider = self.active_provider_name();
 
-        match provider.to_ascii_uppercase().as_str() {
+        let result = match provider.to_ascii_uppercase().as_str() {
             "REALDEBRID" | "REAL-DEBRID" => {
                 let url = self.endpoint("https://api.real-debrid.com", "/rest/1.0/unrestrict/link");
                 let resp = self
@@ -271,21 +334,15 @@ impl DebridService {
                     .form(&[("link", parsed.as_str())])
                     .send()
                     .await
-                    .map_err(|e| CoreError::Http {
-                        status: e.status().map(|s| s.as_u16()),
-                        message: e.to_string(),
-                    })?;
+                    .map_err(sanitize_reqwest_error)?;
                 if !resp.status().is_success() {
                     return Ok(None);
                 }
-                let val: Value = resp.json().await.map_err(|e| CoreError::Http {
-                    status: None,
-                    message: e.to_string(),
-                })?;
+                let val: Value = resp.json().await.map_err(sanitize_reqwest_error)?;
                 let Some(direct) = val.get("download").and_then(Value::as_str) else {
                     return Ok(None);
                 };
-                Ok(Some(DebridUnrestrictResult {
+                Some(DebridUnrestrictResult {
                     direct_url: direct.to_string(),
                     filename: val
                         .get("filename")
@@ -293,7 +350,7 @@ impl DebridService {
                         .map(ToOwned::to_owned),
                     file_size_bytes: val.get("filesize").and_then(Value::as_i64),
                     provider_name: "RealDebrid".to_string(),
-                }))
+                })
             }
             "ALLDEBRID" | "ALL-DEBRID" => {
                 let url = self.endpoint("https://api.alldebrid.com", "/v4/link/unlock");
@@ -304,22 +361,16 @@ impl DebridService {
                     .query(&[("agent", "JustDownIt"), ("link", parsed.as_str())])
                     .send()
                     .await
-                    .map_err(|e| CoreError::Http {
-                        status: e.status().map(|s| s.as_u16()),
-                        message: e.to_string(),
-                    })?;
+                    .map_err(sanitize_reqwest_error)?;
                 if !resp.status().is_success() {
                     return Ok(None);
                 }
-                let val: Value = resp.json().await.map_err(|e| CoreError::Http {
-                    status: None,
-                    message: e.to_string(),
-                })?;
+                let val: Value = resp.json().await.map_err(sanitize_reqwest_error)?;
                 let data = val.get("data");
                 let Some(direct) = data.and_then(|d| d.get("link")).and_then(Value::as_str) else {
                     return Ok(None);
                 };
-                Ok(Some(DebridUnrestrictResult {
+                Some(DebridUnrestrictResult {
                     direct_url: direct.to_string(),
                     filename: data
                         .and_then(|d| d.get("filename"))
@@ -327,7 +378,7 @@ impl DebridService {
                         .map(ToOwned::to_owned),
                     file_size_bytes: data.and_then(|d| d.get("filesize")).and_then(Value::as_i64),
                     provider_name: "AllDebrid".to_string(),
-                }))
+                })
             }
             "PREMIUMIZE" => {
                 let url = self.endpoint("https://www.premiumize.me", "/api/transfer/directdl");
@@ -337,21 +388,15 @@ impl DebridService {
                     .form(&[("apikey", key), ("src", parsed.as_str())])
                     .send()
                     .await
-                    .map_err(|e| CoreError::Http {
-                        status: e.status().map(|s| s.as_u16()),
-                        message: e.to_string(),
-                    })?;
+                    .map_err(sanitize_reqwest_error)?;
                 if !resp.status().is_success() {
                     return Ok(None);
                 }
-                let val: Value = resp.json().await.map_err(|e| CoreError::Http {
-                    status: None,
-                    message: e.to_string(),
-                })?;
+                let val: Value = resp.json().await.map_err(sanitize_reqwest_error)?;
                 let Some(direct) = val.get("location").and_then(Value::as_str) else {
                     return Ok(None);
                 };
-                Ok(Some(DebridUnrestrictResult {
+                Some(DebridUnrestrictResult {
                     direct_url: direct.to_string(),
                     filename: val
                         .get("filename")
@@ -359,7 +404,7 @@ impl DebridService {
                         .map(ToOwned::to_owned),
                     file_size_bytes: val.get("filesize").and_then(Value::as_i64),
                     provider_name: "Premiumize".to_string(),
-                }))
+                })
             }
             "TORBOX" => {
                 let url =
@@ -371,17 +416,11 @@ impl DebridService {
                     .form(&[("link", parsed.as_str())])
                     .send()
                     .await
-                    .map_err(|e| CoreError::Http {
-                        status: e.status().map(|s| s.as_u16()),
-                        message: e.to_string(),
-                    })?;
+                    .map_err(sanitize_reqwest_error)?;
                 if !resp.status().is_success() {
                     return Ok(None);
                 }
-                let val: Value = resp.json().await.map_err(|e| CoreError::Http {
-                    status: None,
-                    message: e.to_string(),
-                })?;
+                let val: Value = resp.json().await.map_err(sanitize_reqwest_error)?;
                 let Some(direct) = val
                     .get("data")
                     .and_then(|d| d.get("download_url"))
@@ -389,14 +428,23 @@ impl DebridService {
                 else {
                     return Ok(None);
                 };
-                Ok(Some(DebridUnrestrictResult {
+                Some(DebridUnrestrictResult {
                     direct_url: direct.to_string(),
                     filename: None,
                     file_size_bytes: None,
                     provider_name: "TorBox".to_string(),
-                }))
+                })
             }
-            _ => Ok(None),
+            _ => None,
+        };
+
+        // Guard against malicious/compromised providers redirecting to internal/non-HTTP URLs.
+        match result {
+            Some(res) if is_safe_public_http_url(&res.direct_url) => Ok(Some(res)),
+            Some(_) => Err(CoreError::Security(
+                "Debrid provider returned non-public or non-HTTP direct URL".into(),
+            )),
+            None => Ok(None),
         }
     }
 }

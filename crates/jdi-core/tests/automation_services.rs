@@ -229,13 +229,19 @@ fn test_schedule_window_overnight_and_weekday_mask() {
         created_at: Utc::now(),
     };
 
-    // Day mask bit 1 set -> weekday index 1 allowed, index 2 disallowed.
+    // Day mask bit 1 (Monday) set -> Mon 23:30 and Tue 03:15 (continuation past midnight) allowed;
+    // Mon 03:15 (Sun not enabled), Mon 12:00, and Tue 23:30 disallowed.
     assert!(is_within_schedule_window(
         &q,
         NaiveTime::from_hms_opt(23, 30, 0).unwrap(),
         1
     ));
     assert!(is_within_schedule_window(
+        &q,
+        NaiveTime::from_hms_opt(3, 15, 0).unwrap(),
+        2
+    ));
+    assert!(!is_within_schedule_window(
         &q,
         NaiveTime::from_hms_opt(3, 15, 0).unwrap(),
         1

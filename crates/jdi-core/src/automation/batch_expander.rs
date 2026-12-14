@@ -12,6 +12,19 @@ fn wildcard_regex() -> &'static Regex {
     })
 }
 
+/// Normalizes a URL for deduplication by lowercasing only scheme and host while preserving
+/// case-sensitive path, query, and fragment segments.
+fn dedup_url_key(raw: &str) -> String {
+    if let Ok(mut u) = Url::parse(raw) {
+        if let Some(h) = u.host_str().map(str::to_ascii_lowercase) {
+            let _ = u.set_host(Some(&h));
+        }
+        u.to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
 pub struct BatchUrlExpander;
 
 impl BatchUrlExpander {
@@ -51,7 +64,7 @@ impl BatchUrlExpander {
                 break;
             }
             for expanded in Self::expand_pattern(trimmed, remaining) {
-                if Url::parse(&expanded).is_ok() && seen.insert(expanded.to_ascii_lowercase()) {
+                if Url::parse(&expanded).is_ok() && seen.insert(dedup_url_key(&expanded)) {
                     results.push(expanded);
                     if results.len() >= max_results {
                         return results;
@@ -79,8 +92,9 @@ fn expand_recursive(current: &str, results: &mut Vec<String>, max_results: usize
     let full = caps.get(0).unwrap();
     let prefix = &current[..full.start()];
     let suffix = &current[full.end()..];
+    let limit = max_results.saturating_sub(results.len());
 
-    for token in enumerate_tokens(&caps) {
+    for token in enumerate_tokens(&caps, limit) {
         if results.len() >= max_results {
             break;
         }
@@ -89,7 +103,11 @@ fn expand_recursive(current: &str, results: &mut Vec<String>, max_results: usize
     }
 }
 
-fn enumerate_tokens(caps: &regex::Captures<'_>) -> Vec<String> {
+fn enumerate_tokens(caps: &regex::Captures<'_>, max_tokens: usize) -> Vec<String> {
+    if max_tokens == 0 {
+        return Vec::new();
+    }
+
     if let (Some(s_m), Some(e_m)) = (caps.name("start"), caps.name("end")) {
         let s_str = s_m.as_str();
         let e_str = e_m.as_str();
@@ -107,26 +125,32 @@ fn enumerate_tokens(caps: &regex::Captures<'_>) -> Vec<String> {
             0
         };
 
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(max_tokens.min(1024));
         if start <= end {
             let mut i = start;
-            while i <= end {
+            while i <= end && out.len() < max_tokens {
                 if width > 0 {
                     out.push(format!("{i:0width$}"));
                 } else {
                     out.push(i.to_string());
                 }
-                i += step;
+                match i.checked_add(step) {
+                    Some(next) => i = next,
+                    None => break,
+                }
             }
         } else {
             let mut i = start;
-            while i >= end {
+            while i >= end && out.len() < max_tokens {
                 if width > 0 {
                     out.push(format!("{i:0width$}"));
                 } else {
                     out.push(i.to_string());
                 }
-                i -= step;
+                match i.checked_sub(step) {
+                    Some(next) => i = next,
+                    None => break,
+                }
             }
         }
         return out;
@@ -137,11 +161,11 @@ fn enumerate_tokens(caps: &regex::Captures<'_>) -> Vec<String> {
         let end = ce.as_str().as_bytes()[0];
         let mut out = Vec::new();
         if start <= end {
-            for b in start..=end {
+            for b in (start..=end).take(max_tokens) {
                 out.push((b as char).to_string());
             }
         } else {
-            for b in (end..=start).rev() {
+            for b in (end..=start).rev().take(max_tokens) {
                 out.push((b as char).to_string());
             }
         }

@@ -1,10 +1,12 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use parking_lot::Mutex;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use url::Url;
 
+use crate::models::{ProxyConfig, ProxyType};
 use crate::{CoreError, Result};
 
 const SAMPLE_LEN: u64 = 512;
@@ -62,16 +64,59 @@ impl MirrorPool {
         headers: &HashMap<String, String>,
         cookies: Option<&str>,
     ) -> Result<Self> {
+        Self::verify_same_bytes_with_proxy(
+            primary_url,
+            candidate_mirrors,
+            total_bytes,
+            headers,
+            cookies,
+            None,
+        )
+        .await
+    }
+
+    pub async fn verify_same_bytes_with_proxy(
+        primary_url: &str,
+        candidate_mirrors: &[String],
+        total_bytes: u64,
+        headers: &HashMap<String, String>,
+        cookies: Option<&str>,
+        proxy: Option<&ProxyConfig>,
+    ) -> Result<Self> {
         let primary_origin = Url::parse(primary_url)
             .map_err(|e| CoreError::InvalidArgument(format!("invalid primary url: {e}")))?;
 
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| CoreError::Http {
-                status: None,
-                message: e.to_string(),
-            })?;
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(20))
+            .no_gzip()
+            .no_deflate()
+            .no_brotli();
+
+        if let Some(p) = proxy {
+            if p.proxy_type != ProxyType::None && !p.host.trim().is_empty() && p.port > 0 {
+                let scheme = match p.proxy_type {
+                    ProxyType::Http => "http",
+                    ProxyType::Https => "https",
+                    ProxyType::Socks5 => "socks5h",
+                    ProxyType::None => "http",
+                };
+                let proxy_url = format!("{scheme}://{}:{}", p.host.trim(), p.port);
+                let mut req_proxy = reqwest::Proxy::all(&proxy_url).map_err(|e| {
+                    CoreError::InvalidArgument(format!("invalid mirror proxy config: {e}"))
+                })?;
+                if let (Some(u), Some(pw)) = (&p.username, &p.password) {
+                    req_proxy = req_proxy.basic_auth(u, pw);
+                }
+                builder = builder.proxy(req_proxy);
+            }
+        }
+
+        let client = builder.build().map_err(|e| CoreError::Http {
+            status: None,
+            message: e.to_string(),
+        })?;
 
         let mut verified = vec![primary_url.to_string()];
 

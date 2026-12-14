@@ -95,19 +95,20 @@ impl CategorizationService {
             }
         }
 
-        // 2. RegexDomain
+        // 2. RegexDomain (match strictly against parsed hostname to prevent path-based domain spoofing)
         let parsed = Url::parse(source_url).ok();
         let host = parsed
             .as_ref()
             .and_then(|u| u.host_str())
             .unwrap_or_default();
-        for rule in rules
-            .iter()
-            .filter(|r| r.rule_type == CategoryRuleType::RegexDomain)
-        {
-            if is_pattern_match(host, &rule.pattern) || is_pattern_match(source_url, &rule.pattern)
+        if !host.is_empty() {
+            for rule in rules
+                .iter()
+                .filter(|r| r.rule_type == CategoryRuleType::RegexDomain)
             {
-                return Ok(build_result(rule, default_root_dir));
+                if is_pattern_match(host, &rule.pattern) {
+                    return Ok(build_result(rule, default_root_dir));
+                }
             }
         }
 

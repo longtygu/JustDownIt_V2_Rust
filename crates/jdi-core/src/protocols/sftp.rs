@@ -1,6 +1,6 @@
 use std::io::SeekFrom;
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -72,6 +72,12 @@ pub fn parse_sftp_target(raw_url: &str) -> Result<SftpTarget> {
     })
 }
 
+/// Resolves OpenSSH's standard `~/.ssh/known_hosts` across Windows, Linux, and macOS.
+/// (`russh-keys` defaults to `~/ssh/known_hosts` without a dot on Windows, so we check `~/.ssh/known_hosts` first.)
+pub fn default_openssh_known_hosts_path() -> Option<PathBuf> {
+    dirs::home_dir().map(|h| h.join(".ssh").join("known_hosts"))
+}
+
 struct KnownHostsClientHandler {
     host: String,
     port: u16,
@@ -85,13 +91,21 @@ impl client::Handler for KnownHostsClientHandler {
         &mut self,
         server_public_key: &PublicKey,
     ) -> std::result::Result<bool, Self::Error> {
+        if let Some(openssh_path) = default_openssh_known_hosts_path() {
+            if openssh_path.is_file() {
+                if let Ok(true) = russh::keys::check_known_hosts_path(
+                    &self.host,
+                    self.port,
+                    server_public_key,
+                    &openssh_path,
+                ) {
+                    return Ok(true);
+                }
+            }
+        }
         match russh::keys::check_known_hosts(&self.host, self.port, server_public_key) {
             Ok(true) => Ok(true),
-            Ok(false) => {
-                // Reject unknown host keys by default to prevent MITM; users register host keys in ~/.ssh/known_hosts.
-                Ok(false)
-            }
-            Err(_) => Ok(false),
+            Ok(false) | Err(_) => Ok(false),
         }
     }
 }
@@ -107,7 +121,7 @@ impl SftpProtocolHandler {
         target: &SftpTarget,
         ssh_key_path: Option<&Path>,
         ssh_key_passphrase: Option<&str>,
-    ) -> Result<SftpSession> {
+    ) -> Result<(client::Handle<KnownHostsClientHandler>, SftpSession)> {
         let config = Arc::new(client::Config::default());
         let handler = KnownHostsClientHandler {
             host: target.host.clone(),
@@ -141,6 +155,9 @@ impl SftpProtocolHandler {
         };
 
         if !authenticated {
+            let _ = handle
+                .disconnect(russh::Disconnect::ByApplication, "", "en")
+                .await;
             return Err(CoreError::Security(
                 "SFTP authentication rejected by server".into(),
             ));
@@ -161,12 +178,14 @@ impl SftpProtocolHandler {
                 message: format!("SFTP subsystem request failed: {e}"),
             })?;
 
-        SftpSession::new(channel.into_stream())
+        let sftp = SftpSession::new(channel.into_stream())
             .await
             .map_err(|e| CoreError::Http {
                 status: None,
                 message: format!("SFTP handshake failed: {e}"),
-            })
+            })?;
+
+        Ok((handle, sftp))
     }
 
     pub async fn probe(
@@ -175,7 +194,8 @@ impl SftpProtocolHandler {
         ssh_key_passphrase: Option<&str>,
     ) -> Result<ProbeResult> {
         let target = parse_sftp_target(raw_url)?;
-        let sftp = Self::connect_session(&target, ssh_key_path, ssh_key_passphrase).await?;
+        let (handle, sftp) =
+            Self::connect_session(&target, ssh_key_path, ssh_key_passphrase).await?;
         let meta = sftp
             .metadata(&target.remote_path)
             .await
@@ -183,6 +203,18 @@ impl SftpProtocolHandler {
                 status: None,
                 message: format!("SFTP stat failed: {e}"),
             })?;
+        let _ = sftp.close().await;
+        let _ = handle
+            .disconnect(russh::Disconnect::ByApplication, "", "en")
+            .await;
+
+        if !meta.is_regular() {
+            return Err(CoreError::InvalidArgument(format!(
+                "SFTP target '{}' is not a regular file",
+                target.remote_path
+            )));
+        }
+
         let suggested_filename = target
             .remote_path
             .rsplit('/')
@@ -212,8 +244,35 @@ impl SftpProtocolHandler {
         limiter: Arc<TokenBucketBandwidthLimiter>,
         cancel_flag: Arc<AtomicBool>,
     ) -> Result<i64> {
+        Self::download_with_progress(
+            download_id,
+            raw_url,
+            resume_offset,
+            ssh_key_path,
+            ssh_key_passphrase,
+            writer,
+            limiter,
+            cancel_flag,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn download_with_progress(
+        download_id: &str,
+        raw_url: &str,
+        resume_offset: u64,
+        ssh_key_path: Option<&Path>,
+        ssh_key_passphrase: Option<&str>,
+        writer: Arc<ZeroMergeFileWriter>,
+        limiter: Arc<TokenBucketBandwidthLimiter>,
+        cancel_flag: Arc<AtomicBool>,
+        progress_counter: Option<Arc<AtomicI64>>,
+    ) -> Result<i64> {
         let target = parse_sftp_target(raw_url)?;
-        let sftp = Self::connect_session(&target, ssh_key_path, ssh_key_passphrase).await?;
+        let (handle, sftp) =
+            Self::connect_session(&target, ssh_key_path, ssh_key_passphrase).await?;
         let mut remote_file =
             sftp.open(&target.remote_path)
                 .await
@@ -230,6 +289,10 @@ impl SftpProtocolHandler {
         let mut buf = vec![0u8; 256 * 1024];
         loop {
             if cancel_flag.load(Ordering::Acquire) {
+                let _ = sftp.close().await;
+                let _ = handle
+                    .disconnect(russh::Disconnect::ByApplication, "", "en")
+                    .await;
                 return Err(CoreError::Canceled);
             }
             let n = remote_file.read(&mut buf).await?;
@@ -239,8 +302,15 @@ impl SftpProtocolHandler {
             limiter.throttle(download_id, n).await;
             writer.write_at(offset, &buf[..n]).await?;
             offset += n as u64;
+            if let Some(counter) = &progress_counter {
+                counter.store(offset as i64, Ordering::Release);
+            }
         }
         writer.flush_all().await?;
+        let _ = sftp.close().await;
+        let _ = handle
+            .disconnect(russh::Disconnect::ByApplication, "", "en")
+            .await;
         Ok(offset as i64)
     }
 }

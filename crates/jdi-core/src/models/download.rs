@@ -103,6 +103,7 @@ pub struct DownloadRequest {
     pub expected_hash_value: Option<String>,
     pub mirror_urls: Vec<String>,
     pub sequential_mode: bool,
+    pub use_tls_impersonation: bool,
     pub auto_start: bool,
 }
 

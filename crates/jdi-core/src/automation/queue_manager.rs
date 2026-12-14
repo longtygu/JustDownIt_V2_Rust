@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use chrono::{Datelike, Local, NaiveTime};
 use parking_lot::Mutex;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, Mutex as AsyncMutex};
 
 use crate::engine::download_engine::DownloadEngine;
 use crate::models::{DownloadQueue, DownloadStatus, PostCompletionAction};
@@ -26,11 +26,6 @@ pub fn is_within_schedule_window(
         return true;
     }
 
-    let bit = 1i32 << (weekday_sun0 % 7);
-    if (queue.days_mask & bit) == 0 {
-        return false;
-    }
-
     let start = queue
         .start_time
         .as_deref()
@@ -40,18 +35,26 @@ pub fn is_within_schedule_window(
         .as_deref()
         .and_then(|s| NaiveTime::parse_from_str(s.trim(), "%H:%M").ok());
 
+    let day_enabled = |day_sun0: u32| -> bool {
+        let bit = 1i32 << (day_sun0 % 7);
+        (queue.days_mask & bit) != 0
+    };
+
     match (start, stop) {
         (Some(s), Some(e)) => {
             if s <= e {
-                now_time >= s && now_time < e
+                day_enabled(weekday_sun0) && now_time >= s && now_time < e
             } else {
-                // Overnight window wrapping past midnight (e.g. 22:00 -> 06:00).
-                now_time >= s || now_time < e
+                // Overnight window wrapping past midnight (e.g. 22:00 -> 06:00):
+                // [start..24:00) belongs to today's weekday; [00:00..stop) belongs to yesterday's.
+                let prev_day = (weekday_sun0 + 6) % 7;
+                (day_enabled(weekday_sun0) && now_time >= s)
+                    || (day_enabled(prev_day) && now_time < e)
             }
         }
-        (Some(s), None) => now_time >= s,
-        (None, Some(e)) => now_time < e,
-        (None, None) => true,
+        (Some(s), None) => day_enabled(weekday_sun0) && now_time >= s,
+        (None, Some(e)) => day_enabled(weekday_sun0) && now_time < e,
+        (None, None) => day_enabled(weekday_sun0),
     }
 }
 
@@ -61,6 +64,7 @@ pub struct QueueManager {
     engine: Arc<DownloadEngine>,
     completed_tx: broadcast::Sender<QueueCompletedEvent>,
     notified_completed: Mutex<HashSet<String>>,
+    dispatch_lock: AsyncMutex<()>,
 }
 
 impl QueueManager {
@@ -76,6 +80,7 @@ impl QueueManager {
             engine,
             completed_tx,
             notified_completed: Mutex::new(HashSet::new()),
+            dispatch_lock: AsyncMutex::new(()),
         }
     }
 
@@ -96,11 +101,26 @@ impl QueueManager {
     }
 
     pub async fn dispatch_pending(&self) -> Result<()> {
+        let _guard = self.dispatch_lock.lock().await;
+
         let queues = self.queue_repo.get_all().await?;
         let downloads = self.download_repo.get_all().await?;
         let now_local = Local::now();
         let now_time = now_local.time();
         let weekday_sun0 = now_local.weekday().num_days_from_sunday();
+        let global_cap = self.engine.max_concurrent_downloads().max(1);
+        let mut total_active = downloads
+            .iter()
+            .filter(|d| {
+                matches!(
+                    d.status,
+                    DownloadStatus::Probing
+                        | DownloadStatus::Downloading
+                        | DownloadStatus::Verifying
+                        | DownloadStatus::PostProcessing
+                )
+            })
+            .count();
 
         for queue in queues {
             let in_window = is_within_schedule_window(&queue, now_time, weekday_sun0);
@@ -130,29 +150,40 @@ impl QueueManager {
             if !in_window {
                 // Pause active scheduled downloads outside their configured time window.
                 if queue.schedule_enabled {
-                    for d in queue_items
-                        .iter()
-                        .filter(|d| d.status == DownloadStatus::Downloading)
-                    {
+                    for d in queue_items.iter().filter(|d| {
+                        matches!(
+                            d.status,
+                            DownloadStatus::Probing
+                                | DownloadStatus::Downloading
+                                | DownloadStatus::Seeding
+                        )
+                    }) {
                         let _ = self.engine.pause(&d.id).await;
                     }
                 }
                 continue;
             }
 
-            let max_conc = queue.max_concurrent.max(1) as usize;
-            let slots = max_conc.saturating_sub(active_count);
+            let queue_cap = queue.max_concurrent.max(1) as usize;
+            let queue_slots = queue_cap.saturating_sub(active_count);
+            let global_slots = global_cap.saturating_sub(total_active);
+            let slots = queue_slots.min(global_slots);
             for d in queued_items.iter().take(slots) {
-                let _ = self.engine.start(&d.id).await;
+                if self.engine.start(&d.id).await.is_ok() {
+                    total_active += 1;
+                }
             }
 
             let has_completed = queue_items
                 .iter()
                 .any(|d| d.status == DownloadStatus::Completed);
-            let all_finished = !queue_items.is_empty()
-                && active_count == 0
-                && queued_items.is_empty()
-                && has_completed;
+            let has_unfinished = queue_items.iter().any(|d| {
+                !matches!(
+                    d.status,
+                    DownloadStatus::Completed | DownloadStatus::Canceled
+                )
+            });
+            let all_finished = !queue_items.is_empty() && has_completed && !has_unfinished;
 
             if all_finished && queue.post_action != PostCompletionAction::None {
                 let mut notified = self.notified_completed.lock();

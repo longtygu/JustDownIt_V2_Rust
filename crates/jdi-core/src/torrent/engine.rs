@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -7,12 +7,16 @@ use std::time::Duration;
 use librqbit::limits::LimitsConfig;
 use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, ManagedTorrent, Session, SessionOptions,
-    SessionPersistenceConfig,
+    SessionPersistenceConfig, TorrentStatsState,
 };
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use tokio::task::JoinHandle;
 use url::Url;
 
 use crate::{CoreError, Result};
+
+const DEFAULT_INSPECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TorrentFileFilter {
@@ -42,6 +46,16 @@ pub struct TorrentMetadata {
     pub files: Vec<TorrentFileInfo>,
 }
 
+fn is_valid_btih(hash: &str) -> bool {
+    match hash.len() {
+        40 => hash.bytes().all(|b| b.is_ascii_hexdigit()),
+        32 => hash
+            .bytes()
+            .all(|b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'2'..=b'7')),
+        _ => false,
+    }
+}
+
 pub fn parse_magnet_info_hash(magnet: &str) -> Result<String> {
     let url = Url::parse(magnet.trim())
         .map_err(|e| CoreError::InvalidArgument(format!("invalid magnet URI: {e}")))?;
@@ -57,9 +71,9 @@ pub fn parse_magnet_info_hash(magnet: &str) -> Result<String> {
                 .strip_prefix("urn:btih:")
                 .or_else(|| val.strip_prefix("URN:BTIH:"))
             {
-                let clean = hash.trim().to_ascii_lowercase();
-                if clean.len() == 40 || clean.len() == 32 {
-                    return Ok(clean);
+                let clean = hash.trim();
+                if is_valid_btih(clean) {
+                    return Ok(clean.to_ascii_lowercase());
                 }
             }
         }
@@ -139,8 +153,14 @@ pub fn should_stop_for_share_ratio(
     ratio >= limit
 }
 
+struct RatioObserverEntry {
+    limit: f64,
+    handle: JoinHandle<()>,
+}
+
 pub struct TorrentEngine {
     session: Arc<Session>,
+    observers: Mutex<HashMap<String, RatioObserverEntry>>,
 }
 
 impl TorrentEngine {
@@ -169,22 +189,42 @@ impl TorrentEngine {
             .await
             .map_err(|e| CoreError::Internal(format!("failed to start librqbit session: {e}")))?;
 
-        Ok(Self { session })
+        Ok(Self {
+            session,
+            observers: Mutex::new(HashMap::new()),
+        })
     }
 
     pub async fn inspect(&self, source: &str) -> Result<TorrentMetadata> {
+        self.inspect_with_timeout(source, DEFAULT_INSPECT_TIMEOUT)
+            .await
+    }
+
+    pub async fn inspect_with_timeout(
+        &self,
+        source: &str,
+        timeout: Duration,
+    ) -> Result<TorrentMetadata> {
         let add = resolve_add_torrent(source).await?;
-        let resp = self
-            .session
-            .add_torrent(
+        let resp = tokio::time::timeout(
+            timeout,
+            self.session.add_torrent(
                 add,
                 Some(AddTorrentOptions {
                     list_only: true,
                     ..Default::default()
                 }),
-            )
-            .await
-            .map_err(|e| CoreError::Internal(format!("torrent inspect failed: {e}")))?;
+            ),
+        )
+        .await
+        .map_err(|_| CoreError::Http {
+            status: None,
+            message: format!(
+                "torrent metadata inspect timed out after {}s",
+                timeout.as_secs()
+            ),
+        })?
+        .map_err(|e| CoreError::Internal(format!("torrent inspect failed: {e}")))?;
 
         let list = match resp {
             AddTorrentResponse::ListOnly(l) => l,
@@ -253,32 +293,45 @@ impl TorrentEngine {
             }
         };
 
-        // App-level share-ratio observer: stops seeding cleanly once uploaded/downloaded >= limit.
         if let Some(limit) = share_ratio_limit.filter(|&r| r > 0.0 && r.is_finite()) {
-            let session = Arc::clone(&self.session);
-            let h_bg = Arc::clone(&handle);
-            tokio::spawn(async move {
-                loop {
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                    let st = h_bg.stats();
-                    if st.finished
-                        && should_stop_for_share_ratio(
-                            st.progress_bytes,
-                            st.uploaded_bytes,
-                            Some(limit),
-                        )
-                    {
-                        let _ = session.pause(&h_bg).await;
-                        break;
-                    }
-                    if matches!(st.state, librqbit::TorrentStatsState::Paused) {
-                        break;
-                    }
-                }
-            });
+            self.spawn_ratio_observer(&handle, limit);
         }
 
         Ok(handle)
+    }
+
+    fn spawn_ratio_observer(&self, handle: &Arc<ManagedTorrent>, limit: f64) {
+        let key = handle.info_hash().as_string();
+        let session = Arc::clone(&self.session);
+        let h_bg = Arc::clone(handle);
+
+        let jh = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let st = h_bg.stats();
+                if st.finished
+                    && should_stop_for_share_ratio(
+                        st.progress_bytes,
+                        st.uploaded_bytes,
+                        Some(limit),
+                    )
+                {
+                    let _ = session.pause(&h_bg).await;
+                    break;
+                }
+                if matches!(
+                    st.state,
+                    TorrentStatsState::Paused | TorrentStatsState::Error
+                ) {
+                    break;
+                }
+            }
+        });
+
+        let mut map = self.observers.lock();
+        if let Some(prev) = map.insert(key, RatioObserverEntry { limit, handle: jh }) {
+            prev.handle.abort();
+        }
     }
 
     pub async fn update_selected_files(
@@ -293,6 +346,10 @@ impl TorrentEngine {
     }
 
     pub async fn pause(&self, handle: &Arc<ManagedTorrent>) -> Result<()> {
+        let key = handle.info_hash().as_string();
+        if let Some(entry) = self.observers.lock().get(&key) {
+            entry.handle.abort();
+        }
         self.session
             .pause(handle)
             .await
@@ -303,7 +360,34 @@ impl TorrentEngine {
         self.session
             .unpause(handle)
             .await
-            .map_err(|e| CoreError::Internal(format!("failed to resume torrent: {e}")))
+            .map_err(|e| CoreError::Internal(format!("failed to resume torrent: {e}")))?;
+        let key = handle.info_hash().as_string();
+        let maybe_limit = self.observers.lock().get(&key).map(|e| e.limit);
+        if let Some(limit) = maybe_limit {
+            self.spawn_ratio_observer(handle, limit);
+        }
+        Ok(())
+    }
+
+    pub async fn shutdown(&self) {
+        let handles: Vec<JoinHandle<()>> = self
+            .observers
+            .lock()
+            .drain()
+            .map(|(_, e)| e.handle)
+            .collect();
+        for h in handles {
+            h.abort();
+        }
+        self.session.stop().await;
+    }
+}
+
+impl Drop for TorrentEngine {
+    fn drop(&mut self) {
+        for (_, entry) in self.observers.lock().drain() {
+            entry.handle.abort();
+        }
     }
 }
 

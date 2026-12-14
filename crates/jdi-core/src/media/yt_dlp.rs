@@ -1,8 +1,8 @@
-use std::io::Write;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
 use url::Url;
 use uuid::Uuid;
@@ -10,8 +10,9 @@ use uuid::Uuid;
 use crate::media::parser::{MediaInfo, MediaProgressUpdate, YtDlpParser};
 use crate::{CoreError, Result};
 
-/// Ephemeral Netscape cookie file with `0600` Unix permissions that securely zeroizes and removes
-/// itself on drop so session cookies never leak into OS process CLI arguments or persist on disk.
+/// Ephemeral Netscape cookie file with `0600` Unix permissions and exclusive `create_new` creation
+/// that securely zeroizes its full length in-place and removes itself on drop so session cookies
+/// never leak into OS process CLI arguments or persist on disk.
 pub struct EphemeralCookieFile {
     path: PathBuf,
 }
@@ -25,8 +26,23 @@ impl EphemeralCookieFile {
 impl Drop for EphemeralCookieFile {
     fn drop(&mut self) {
         if let Ok(meta) = std::fs::metadata(&self.path) {
-            let zeros = vec![0u8; meta.len().min(64 * 1024) as usize];
-            let _ = std::fs::write(&self.path, &zeros);
+            let total = meta.len();
+            if total > 0 {
+                if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(&self.path) {
+                    if f.seek(SeekFrom::Start(0)).is_ok() {
+                        let zeros = [0u8; 64 * 1024];
+                        let mut remaining = total;
+                        while remaining > 0 {
+                            let chunk = remaining.min(zeros.len() as u64) as usize;
+                            if f.write_all(&zeros[..chunk]).is_err() {
+                                break;
+                            }
+                            remaining -= chunk as u64;
+                        }
+                        let _ = f.sync_all();
+                    }
+                }
+            }
         }
         let _ = std::fs::remove_file(&self.path);
     }
@@ -49,6 +65,12 @@ pub fn write_ephemeral_cookie_file(
     let secure = page_url.to_ascii_lowercase().starts_with("https://");
 
     std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+
     let path = dir.join(format!(".jdi_cookies_{}.txt", Uuid::new_v4().simple()));
 
     let mut content = String::from("# Netscape HTTP Cookie File\n");
@@ -67,15 +89,24 @@ pub fn write_ephemeral_cookie_file(
     }
 
     let mut opts = std::fs::OpenOptions::new();
-    opts.create(true).write(true).truncate(true);
+    opts.create_new(true).write(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
     let mut f = opts.open(&path)?;
-    f.write_all(content.as_bytes())?;
-    f.sync_all()?;
+    let write_res = f.write_all(content.as_bytes()).and_then(|_| f.sync_all());
+
+    // Zeroize plaintext cookie buffer in heap memory immediately after disk write.
+    let mut raw_bytes = content.into_bytes();
+    raw_bytes.fill(0);
+
+    if let Err(e) = write_res {
+        drop(f);
+        let _ = std::fs::remove_file(&path);
+        return Err(CoreError::Io(e));
+    }
 
     Ok(EphemeralCookieFile { path })
 }
@@ -160,7 +191,9 @@ impl YtDlpMediaEngine {
         };
 
         let mut cmd = Command::new(&self.yt_dlp_path);
-        cmd.args(["--dump-single-json", "--no-warnings", "--no-playlist"]);
+        cmd.args(["--dump-single-json", "--no-warnings", "--no-playlist"])
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
         if let Some(cf) = &_cookie_guard {
             cmd.arg("--cookies").arg(cf.path());
         }
@@ -221,7 +254,27 @@ impl YtDlpMediaEngine {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            .kill_on_drop(true)
             .spawn()?;
+
+        // Drain stderr concurrently so yt-dlp/ffmpeg never deadlocks on a full OS pipe buffer.
+        let stderr_handle = child.stderr.take().map(|mut stderr| {
+            tokio::spawn(async move {
+                let mut tail = Vec::new();
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = stderr.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    tail.extend_from_slice(&buf[..n]);
+                    if tail.len() > 8192 {
+                        let excess = tail.len() - 4096;
+                        tail.drain(..excess);
+                    }
+                }
+                String::from_utf8_lossy(&tail).into_owned()
+            })
+        });
 
         if let Some(stdout) = child.stdout.take() {
             let mut lines = BufReader::new(stdout).lines();
@@ -233,10 +286,16 @@ impl YtDlpMediaEngine {
         }
 
         let status = child.wait().await?;
+        let stderr_tail = match stderr_handle {
+            Some(h) => h.await.unwrap_or_default(),
+            None => String::new(),
+        };
         drop(cookie_guard);
+
         if !status.success() {
             return Err(CoreError::Internal(format!(
-                "yt-dlp download failed with exit status {status}"
+                "yt-dlp download failed ({status}): {}",
+                stderr_tail.trim()
             )));
         }
         Ok(())

@@ -64,6 +64,10 @@ impl TokenBucketBandwidthLimiter {
         }
     }
 
+    pub fn remove_download_limit(&self, download_id: &str) {
+        self.per_download.lock().remove(download_id);
+    }
+
     pub async fn throttle(&self, download_id: &str, bytes: usize) {
         if bytes == 0 {
             return;

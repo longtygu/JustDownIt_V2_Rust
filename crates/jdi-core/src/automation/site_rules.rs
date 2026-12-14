@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::path::Path;
 
 use url::Url;
 
@@ -96,6 +95,10 @@ impl SiteRulesService {
             req.sequential_mode = true;
         }
 
+        if rule.use_tls_impersonation {
+            req.use_tls_impersonation = true;
+        }
+
         req
     }
 }
@@ -121,8 +124,15 @@ fn compute_match_score(host: &str, pattern: &str) -> i32 {
 }
 
 fn paths_equal_ci(a: &str, b: &str) -> bool {
-    let pa = Path::new(a.trim());
-    let pb = Path::new(b.trim());
-    pa.to_string_lossy()
-        .eq_ignore_ascii_case(&pb.to_string_lossy())
+    let norm = |s: &str| s.trim().trim_end_matches(['/', '\\']).replace('\\', "/");
+    let na = norm(a);
+    let nb = norm(b);
+    #[cfg(windows)]
+    {
+        na.eq_ignore_ascii_case(&nb)
+    }
+    #[cfg(not(windows))]
+    {
+        na == nb
+    }
 }
