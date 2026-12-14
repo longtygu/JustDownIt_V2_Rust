@@ -1,3 +1,9 @@
 #![forbid(unsafe_code)]
 
-//! Embedded LAN Web UI, WebSocket, Aria2 JSON-RPC, MCP Server, and Browser Loopback Bridge (Phase 3).
+pub mod aria2_rpc;
+pub mod auth;
+pub mod ipc_contracts;
+pub mod ipc_server;
+pub mod mcp_server;
+pub mod remote_server;
+pub mod web_ui;

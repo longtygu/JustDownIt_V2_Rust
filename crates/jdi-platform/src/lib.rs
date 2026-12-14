@@ -1,6 +1,7 @@
 //! Cross-platform OS abstraction layer (Windows, Linux, macOS).
 //! All `unsafe` OS FFI calls in JustDownIt V2 are strictly isolated in this crate.
 
+pub mod browser_installer;
 pub mod fs;
 pub mod ipc;
 pub mod os_integration;
