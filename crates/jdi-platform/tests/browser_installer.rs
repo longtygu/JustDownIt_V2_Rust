@@ -10,11 +10,12 @@ use serde_json::{json, Value};
 #[test]
 fn test_manifest_builders_emit_exact_chromium_and_firefox_contracts() {
     let host = Path::new("/opt/justdownit/jdi-native-host");
+    let custom_id = "abcdefghijklmnopabcdefghijklmnop";
     let chromium = build_chromium_manifest_json(
         host,
         &[
             DEFAULT_DETERMINISTIC_EXTENSION_ID.to_string(),
-            "customid1234567890abcdef".to_string(),
+            custom_id.to_string(),
             DEFAULT_DETERMINISTIC_EXTENSION_ID.to_string(), // duplicate should be deduped
         ],
     )
@@ -28,7 +29,12 @@ fn test_manifest_builders_emit_exact_chromium_and_firefox_contracts() {
         origins[0],
         format!("chrome-extension://{DEFAULT_DETERMINISTIC_EXTENSION_ID}/")
     );
-    assert_eq!(origins[1], "chrome-extension://customid1234567890abcdef/");
+    assert_eq!(origins[1], format!("chrome-extension://{custom_id}/"));
+
+    // Invalid / wildcard Chromium extension IDs MUST be rejected.
+    assert!(build_chromium_manifest_json(host, &["*".to_string()]).is_err());
+    assert!(build_chromium_manifest_json(host, &["foo/bar".to_string()]).is_err());
+    assert!(build_firefox_manifest_json(host, "*").is_err());
 
     let firefox = build_firefox_manifest_json(host, DEFAULT_FIREFOX_ADDON_ID).unwrap();
     let fv: Value = serde_json::from_str(&firefox).unwrap();
@@ -39,11 +45,14 @@ fn test_manifest_builders_emit_exact_chromium_and_firefox_contracts() {
 
 #[test]
 fn test_preferences_scanner_and_extension_directory_sync() {
+    let valid_discovered_id = "bcdefghijklmnopabcdefghijklmnopa";
+    let spoof_id = "cdefghijklmnopabcdefghijklmnopab";
     let prefs = json!({
         "extensions": {
             "settings": {
                 "otherid": { "manifest": { "name": "Other Tool" } },
-                "discovered123456": {
+                spoof_id: { "manifest": { "name": "JustDownIt Helper Spoof" } },
+                valid_discovered_id: {
                     "path": "C:\\Users\\Me\\AppData\\Local\\JustDownIt\\extension",
                     "manifest": { "name": "JustDownIt Browser Integration" }
                 }
@@ -52,7 +61,7 @@ fn test_preferences_scanner_and_extension_directory_sync() {
     });
     assert_eq!(
         find_extension_id_in_preferences_json(&prefs).as_deref(),
-        Some("discovered123456")
+        Some(valid_discovered_id)
     );
 
     let dir = tempfile::tempdir().unwrap();
@@ -65,7 +74,7 @@ fn test_preferences_scanner_and_extension_directory_sync() {
     .unwrap();
     assert_eq!(
         discover_extension_id_in_user_data(dir.path()).as_deref(),
-        Some("discovered123456")
+        Some(valid_discovered_id)
     );
 
     // Extension directory sync copies manifest.json & assets into writable data dir.

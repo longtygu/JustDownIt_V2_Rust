@@ -1,13 +1,13 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path as AxumPath, Query, State};
-use axum::http::StatusCode;
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware;
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -23,7 +23,7 @@ use parking_lot::RwLock;
 use rand::RngCore;
 use serde::Deserialize;
 use serde_json::json;
-use tokio::sync::{watch, Mutex as AsyncMutex};
+use tokio::sync::{watch, Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use url::Url;
 
@@ -34,6 +34,8 @@ use crate::web_ui::INDEX_HTML;
 
 pub const DEFAULT_REMOTE_WEB_PORT: u16 = 17890;
 const MAX_HTTP_BODY_BYTES: usize = 1_048_576;
+const MAX_CONCURRENT_WS_CLIENTS: usize = 64;
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub fn generate_api_key() -> String {
     let mut bytes = [0u8; 32];
@@ -48,9 +50,36 @@ pub fn is_allowed_remote_scheme(scheme: &str) -> bool {
     )
 }
 
+/// Blocks cloud metadata (`169.254.0.0/16`, `fe80::/10`, `fd00:ec2::254`) and unspecified (`0.0.0.0`, `::`)
+/// addresses on remote APIs.
+pub fn is_blocked_metadata_url(url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return true;
+    };
+    let clean = host.trim_matches(['[', ']']);
+    if let Ok(ip) = clean.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified() || v4.is_multicast(),
+            IpAddr::V6(v6) => {
+                if let Some(mapped) = v6.to_ipv4_mapped() {
+                    return mapped.is_link_local()
+                        || mapped.is_unspecified()
+                        || mapped.is_multicast();
+                }
+                v6.is_unspecified()
+                    || v6.is_multicast()
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+                    || clean.eq_ignore_ascii_case("fd00:ec2::254")
+            }
+        };
+    }
+    false
+}
+
 /// Enforces that any user-supplied `saveDirectory` from LAN REST / Aria2 / MCP remains strictly
-/// inside `allowed_root` (`PortableSettings.default_download_directory`), blocking `..` traversal
-/// and symlink escapes.
+/// inside `allowed_root` (`PortableSettings.default_download_directory`), rejecting UNC/device/
+/// drive-relative paths BEFORE touching the filesystem (no SMB probe!) and defeating `..` and
+/// dangling/existing symlink escapes.
 pub fn try_resolve_allowed_save_directory(
     allowed_root: &str,
     requested_directory: Option<&str>,
@@ -68,17 +97,56 @@ pub fn try_resolve_allowed_save_directory(
         return Ok(strip_win_verbatim(&canon_root));
     };
 
+    // Reject NUL/control chars and UNC / device / drive-relative / root-without-drive paths
+    // BEFORE touching the filesystem so Windows never triggers outbound SMB/NTLM connections.
+    if req_raw.chars().any(char::is_control)
+        || req_raw.starts_with(r"\\")
+        || req_raw.starts_with("//")
+    {
+        return Err("SaveDirectory contains disallowed UNC, device, or control characters.".into());
+    }
+
     let req_path = Path::new(req_raw);
+    let mut has_prefix = false;
+    let mut has_root = false;
+    for comp in req_path.components() {
+        match comp {
+            Component::Prefix(p) => {
+                has_prefix = true;
+                match p.kind() {
+                    Prefix::Disk(_) | Prefix::VerbatimDisk(_) => {}
+                    _ => {
+                        return Err(
+                            "SaveDirectory must stay within the configured DefaultDownloadDirectory."
+                                .into(),
+                        );
+                    }
+                }
+            }
+            Component::RootDir => {
+                has_root = true;
+            }
+            _ => {}
+        }
+    }
+
+    // Reject Windows drive-relative (`C:foo`) and root-relative (`\foo`) paths.
+    if cfg!(windows) && (has_prefix != has_root) {
+        return Err(
+            "SaveDirectory must stay within the configured DefaultDownloadDirectory.".into(),
+        );
+    }
+
     let candidate = if req_path.is_absolute() {
         normalize_lexical(req_path)
     } else {
         normalize_lexical(&canon_root.join(req_path))
     };
 
-    // Walk up to the deepest existing ancestor to canonicalize and prevent symlink escapes.
+    // Check `symlink_metadata` (not `exists()`) so dangling symlinks cannot slip past canonicalize!
     let mut probe = candidate.as_path();
     let mut suffix_parts = Vec::new();
-    while !probe.exists() {
+    while std::fs::symlink_metadata(probe).is_err() {
         if let Some(name) = probe.file_name() {
             suffix_parts.push(name.to_os_string());
         }
@@ -92,6 +160,14 @@ pub fn try_resolve_allowed_save_directory(
             }
         }
     }
+
+    let meta = std::fs::symlink_metadata(probe).map_err(|_| {
+        "SaveDirectory must stay within the configured DefaultDownloadDirectory.".to_string()
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err("SaveDirectory cannot traverse through symbolic links.".into());
+    }
+
     let mut resolved = std::fs::canonicalize(probe).map_err(|_| {
         "SaveDirectory must stay within the configured DefaultDownloadDirectory.".to_string()
     })?;
@@ -150,6 +226,28 @@ fn strip_win_verbatim(p: &Path) -> String {
     s.into_owned()
 }
 
+fn map_core_error(err: CoreError) -> Response {
+    match err {
+        CoreError::NotFound(msg) => {
+            (StatusCode::NOT_FOUND, Json(json!({ "error": msg }))).into_response()
+        }
+        CoreError::InvalidArgument(msg) => {
+            (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response()
+        }
+        CoreError::Security(msg) => {
+            (StatusCode::FORBIDDEN, Json(json!({ "error": msg }))).into_response()
+        }
+        other => {
+            tracing::warn!(error = %other, "Remote Web API internal error");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "Internal server error." })),
+            )
+                .into_response()
+        }
+    }
+}
+
 struct WebAppState {
     engine: Arc<DownloadEngine>,
     repo: Arc<dyn DownloadRepository>,
@@ -158,6 +256,8 @@ struct WebAppState {
     settings: Arc<RwLock<PortableSettings>>,
     aria2: Arc<Aria2JsonRpcHandler>,
     mcp: Arc<McpServerHandler>,
+    ws_semaphore: Arc<Semaphore>,
+    shutdown_rx: watch::Receiver<bool>,
 }
 
 struct RunningServer {
@@ -226,23 +326,30 @@ impl RemoteWebHostService {
         }
 
         let mut guard = self.lifecycle.lock().await;
-        if let Some(prev) = guard.take() {
+        if let Some(mut prev) = guard.take() {
             let _ = prev.shutdown_tx.send(true);
-            let _ = tokio::time::timeout(Duration::from_secs(3), prev.task).await;
+            if tokio::time::timeout(Duration::from_secs(3), &mut prev.task)
+                .await
+                .is_err()
+            {
+                prev.task.abort();
+                let _ = prev.task.await;
+            }
         }
 
         let ip: IpAddr = if bind_address.trim().is_empty() || bind_address.trim() == "0.0.0.0" {
             IpAddr::V4(Ipv4Addr::UNSPECIFIED)
         } else {
-            bind_address
-                .trim()
-                .parse::<IpAddr>()
-                .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
+            bind_address.trim().parse::<IpAddr>().map_err(|_| {
+                CoreError::InvalidArgument(format!("invalid bind address '{bind_address}'"))
+            })?
         };
 
         let listener = tokio::net::TcpListener::bind(SocketAddr::new(ip, port)).await?;
         let local_addr = listener.local_addr()?;
         let listening_url = format!("http://{local_addr}");
+
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
         let auth = Arc::new(ApiKeyAuth::new(api_key.trim()));
         let aria2 = Arc::new(Aria2JsonRpcHandler::new(
@@ -268,10 +375,12 @@ impl RemoteWebHostService {
             settings: Arc::clone(&self.settings),
             aria2,
             mcp,
+            ws_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_WS_CLIENTS)),
+            shutdown_rx: shutdown_tx.subscribe(),
         });
 
         let app = Router::new()
-            .route("/", get(|| async { Html(INDEX_HTML) }))
+            .route("/", get(serve_index_html))
             .route("/api/downloads", get(list_downloads).post(add_download))
             .route("/api/downloads/:id/pause", post(pause_download))
             .route("/api/downloads/:id/resume", post(resume_download))
@@ -287,7 +396,6 @@ impl RemoteWebHostService {
             .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
             .with_state(state);
 
-        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let task = tokio::spawn(async move {
             let _ = axum::serve(
                 listener,
@@ -311,23 +419,43 @@ impl RemoteWebHostService {
 
     pub async fn stop(&self) {
         let mut guard = self.lifecycle.lock().await;
-        if let Some(prev) = guard.take() {
+        if let Some(mut prev) = guard.take() {
             let _ = prev.shutdown_tx.send(true);
-            let _ = tokio::time::timeout(Duration::from_secs(3), prev.task).await;
+            if tokio::time::timeout(Duration::from_secs(3), &mut prev.task)
+                .await
+                .is_err()
+            {
+                prev.task.abort();
+                let _ = prev.task.await;
+            }
         }
     }
+}
+
+async fn serve_index_html() -> Response {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self' ws: wss:; frame-ancestors 'none'",
+        ),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    (headers, Html(INDEX_HTML)).into_response()
 }
 
 async fn list_downloads(State(st): State<Arc<WebAppState>>) -> Response {
     let items = match st.repo.get_all().await {
         Ok(i) => i,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": e.to_string() })),
-            )
-                .into_response();
-        }
+        Err(e) => return map_core_error(e),
     };
     let snapshots = st.engine.active_snapshots();
     let active: HashMap<&str, &DownloadProgressSnapshot> = snapshots
@@ -384,6 +512,13 @@ async fn add_download(
         )
             .into_response();
     }
+    if is_blocked_metadata_url(&uri) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Link-local/metadata and unspecified target addresses are blocked." })),
+        )
+            .into_response();
+    }
 
     let settings = st.settings.read().clone();
     let raw_name = body
@@ -408,13 +543,7 @@ async fn add_download(
         .await
     {
         Ok(c) => c,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": e.to_string() })),
-            )
-                .into_response();
-        }
+        Err(e) => return map_core_error(e),
     };
 
     let mut target_dir = cat.target_directory;
@@ -459,11 +588,7 @@ async fn add_download(
             Json(json!({ "id": created.id, "filename": created.filename })),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+        Err(e) => map_core_error(e),
     }
 }
 
@@ -477,11 +602,7 @@ async fn pause_download(
             Json(json!({ "id": id, "status": "Paused" })),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+        Err(e) => map_core_error(e),
     }
 }
 
@@ -495,11 +616,7 @@ async fn resume_download(
             Json(json!({ "id": id, "status": "Resumed" })),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+        Err(e) => map_core_error(e),
     }
 }
 
@@ -518,11 +635,7 @@ async fn delete_download(
     let _ = st.engine.cancel(&id, q.delete_files).await;
     match st.repo.delete(&id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+        Err(e) => map_core_error(e),
     }
 }
 
@@ -547,14 +660,25 @@ async fn get_stats(State(st): State<Arc<WebAppState>>) -> Response {
 }
 
 async fn ws_downloads(ws: WebSocketUpgrade, State(st): State<Arc<WebAppState>>) -> Response {
-    ws.on_upgrade(move |socket| handle_ws_client(socket, st))
+    let Ok(permit) = Arc::clone(&st.ws_semaphore).try_acquire_owned() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "Too many concurrent WebSocket connections." })),
+        )
+            .into_response();
+    };
+    ws.on_upgrade(move |socket| handle_ws_client(socket, st, permit))
 }
 
-async fn handle_ws_client(mut socket: WebSocket, st: Arc<WebAppState>) {
+async fn handle_ws_client(
+    mut socket: WebSocket,
+    st: Arc<WebAppState>,
+    _permit: OwnedSemaphorePermit,
+) {
     let mut rx = st.engine.subscribe_snapshots();
+    let mut shutdown_rx = st.shutdown_rx.clone();
     let mut last_sent = Instant::now() - Duration::from_secs(1);
 
-    // Push an initial snapshot immediately on connect.
     let initial = st.engine.active_snapshots();
     if let Ok(payload) = serde_json::to_string(&json!({
         "type": "snapshot",
@@ -562,18 +686,27 @@ async fn handle_ws_client(mut socket: WebSocket, st: Arc<WebAppState>) {
         "aggregateSpeedBytesPerSecond": initial.iter().map(|i| i.speed_bytes_per_second).sum::<f64>(),
         "items": initial
     })) {
-        if socket.send(Message::Text(payload)).await.is_err() {
+        if tokio::time::timeout(WS_SEND_TIMEOUT, socket.send(Message::Text(payload)))
+            .await
+            .is_err()
+        {
             return;
         }
     }
 
     loop {
         tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    let _ = socket.close().await;
+                    break;
+                }
+            }
             incoming = socket.recv() => {
                 match incoming {
                     Some(Ok(Message::Close(_))) | None => break,
                     Some(Ok(Message::Ping(p))) => {
-                        if socket.send(Message::Pong(p)).await.is_err() {
+                        if tokio::time::timeout(WS_SEND_TIMEOUT, socket.send(Message::Pong(p))).await.is_err() {
                             break;
                         }
                     }
@@ -588,9 +721,15 @@ async fn handle_ws_client(mut socket: WebSocket, st: Arc<WebAppState>) {
                             continue;
                         }
                         last_sent = Instant::now();
-                        if let Ok(payload) = serde_json::to_string(&snap) {
-                            if socket.send(Message::Text(payload)).await.is_err() {
-                                break;
+                        if let Ok(payload) = serde_json::to_string(&json!({
+                            "type": "snapshot",
+                            "activeDownloadCount": snap.active_download_count,
+                            "aggregateSpeedBytesPerSecond": snap.aggregate_speed_bytes_per_second,
+                            "items": snap.items
+                        })) {
+                            match tokio::time::timeout(WS_SEND_TIMEOUT, socket.send(Message::Text(payload))).await {
+                                Ok(Ok(())) => {}
+                                _ => break,
                             }
                         }
                     }

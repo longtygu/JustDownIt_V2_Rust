@@ -25,6 +25,18 @@ struct FailureWindow {
     count: u32,
 }
 
+/// Normalizes dual-stack IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) into IPv4 so both forms
+/// share a single rate-limiting bucket.
+fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        IpAddr::V4(_) => ip,
+    }
+}
+
 /// Constant-time API key authenticator with per-IP 20 failures/minute sliding rate limiter.
 /// Compares fixed-length SHA-256 digests via `subtle::ConstantTimeEq` so neither key bytes
 /// nor key length leak through timing side-channels.
@@ -62,7 +74,8 @@ impl ApiKeyAuth {
         bool::from(digest.ct_eq(&self.expected_aria2_token_digest))
     }
 
-    pub fn is_rate_limited(&self, ip: IpAddr) -> bool {
+    pub fn is_rate_limited(&self, raw_ip: IpAddr) -> bool {
+        let ip = normalize_ip(raw_ip);
         let mut map = self.failed_attempts.lock();
         let Some(win) = map.get(&ip) else {
             return false;
@@ -74,20 +87,23 @@ impl ApiKeyAuth {
         win.count >= MAX_FAILURES_PER_MINUTE
     }
 
-    pub fn record_failure(&self, ip: IpAddr) {
+    pub fn record_failure(&self, raw_ip: IpAddr) {
+        let ip = normalize_ip(raw_ip);
         let mut map = self.failed_attempts.lock();
         let now = Instant::now();
 
         if map.len() >= MAX_TRACKED_IPS && !map.contains_key(&ip) {
-            // Evict expired windows first; only drop the oldest entry if still full.
+            // Evict expired entries first; if still full, evict an entry that is NOT currently locked out.
             map.retain(|_, w| now.duration_since(w.window_start) < WINDOW_DURATION);
             if map.len() >= MAX_TRACKED_IPS {
-                if let Some((oldest_ip, _)) = map
+                let candidate = map
                     .iter()
+                    .filter(|(_, w)| w.count < MAX_FAILURES_PER_MINUTE)
                     .min_by_key(|(_, w)| w.window_start)
-                    .map(|(k, w)| (*k, w.window_start))
-                {
-                    map.remove(&oldest_ip);
+                    .or_else(|| map.iter().min_by_key(|(_, w)| w.window_start))
+                    .map(|(k, _)| *k);
+                if let Some(evict_ip) = candidate {
+                    map.remove(&evict_ip);
                 }
             }
         }
@@ -105,10 +121,6 @@ impl ApiKeyAuth {
                 window_start: now,
                 count: 1,
             });
-    }
-
-    pub fn clear_failures(&self, ip: IpAddr) {
-        self.failed_attempts.lock().remove(&ip);
     }
 }
 
@@ -173,7 +185,6 @@ pub async fn api_key_auth_middleware(
             .into_response();
     }
 
-    auth.clear_failures(client_ip);
     req.extensions_mut().insert(ApiKeyAuthenticated);
     next.run(req).await
 }

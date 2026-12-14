@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::io::{self, ErrorKind, Read, Write};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
@@ -10,13 +10,13 @@ pub const DEFAULT_PIPE_NAME: &str = "JustDownItPipe";
 pub const MAX_FRAME_BYTES: usize = 1_048_576;
 
 /// Reads a single Chrome/Firefox Native Messaging 4-byte little-endian length-prefixed UTF-8 frame.
-/// Returns `Ok(None)` on clean EOF at a frame boundary.
+/// Retries `EINTR` cleanly and returns `Ok(None)` on clean EOF at a frame boundary.
 pub fn read_frame<R: Read>(reader: &mut R) -> io::Result<Option<String>> {
     let mut header = [0u8; 4];
     let mut read_total = 0usize;
     while read_total < 4 {
-        match reader.read(&mut header[read_total..])? {
-            0 => {
+        match reader.read(&mut header[read_total..]) {
+            Ok(0) => {
                 if read_total == 0 {
                     return Ok(None);
                 }
@@ -25,7 +25,9 @@ pub fn read_frame<R: Read>(reader: &mut R) -> io::Result<Option<String>> {
                     "incomplete native message frame header",
                 ));
             }
-            n => read_total += n,
+            Ok(n) => read_total += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
         }
     }
 
@@ -37,8 +39,27 @@ pub fn read_frame<R: Read>(reader: &mut R) -> io::Result<Option<String>> {
         ));
     }
 
-    let mut buf = vec![0u8; len];
-    reader.read_exact(&mut buf)?;
+    let mut buf = Vec::with_capacity(len.min(64 * 1024));
+    let mut remaining = len;
+    let mut scratch = [0u8; 64 * 1024];
+    while remaining > 0 {
+        let to_read = remaining.min(scratch.len());
+        match reader.read(&mut scratch[..to_read]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "truncated native message frame payload",
+                ));
+            }
+            Ok(n) => {
+                buf.extend_from_slice(&scratch[..n]);
+                remaining -= n;
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+
     String::from_utf8(buf).map(Some).map_err(|e| {
         io::Error::new(
             ErrorKind::InvalidData,
@@ -176,7 +197,7 @@ fn try_connect_ipc(endpoint: &str, timeout: Duration) -> Option<std::fs::File> {
 
 #[cfg(unix)]
 fn try_connect_ipc(endpoint: &str, timeout: Duration) -> Option<std::os::unix::net::UnixStream> {
-    let sock_path = unix_socket_path(endpoint);
+    let sock_path = unix_socket_path(endpoint)?;
     let deadline = Instant::now() + timeout;
     loop {
         match std::os::unix::net::UnixStream::connect(&sock_path) {
@@ -185,7 +206,12 @@ fn try_connect_ipc(endpoint: &str, timeout: Duration) -> Option<std::os::unix::n
                 let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
                 return Some(s);
             }
-            Err(_) if Instant::now() < deadline => {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) && Instant::now() < deadline =>
+            {
                 std::thread::sleep(Duration::from_millis(25));
             }
             Err(_) => return None,
@@ -194,34 +220,46 @@ fn try_connect_ipc(endpoint: &str, timeout: Duration) -> Option<std::os::unix::n
 }
 
 #[cfg(unix)]
-fn unix_socket_path(endpoint: &str) -> std::path::PathBuf {
+fn cached_uid() -> Option<u32> {
     use std::os::unix::fs::MetadataExt;
+    use std::sync::OnceLock;
+    static UID: OnceLock<Option<u32>> = OnceLock::new();
+    *UID.get_or_init(|| {
+        if let Ok(meta) = std::fs::metadata("/proc/self") {
+            return Some(meta.uid());
+        }
+        if let Ok(out) = Command::new("id")
+            .arg("-u")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            if out.status.success() {
+                if let Ok(parsed) = String::from_utf8_lossy(&out.stdout).trim().parse::<u32>() {
+                    return Some(parsed);
+                }
+            }
+        }
+        std::env::var("UID")
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+    })
+}
+
+#[cfg(unix)]
+fn unix_socket_path(endpoint: &str) -> Option<std::path::PathBuf> {
     use std::path::PathBuf;
+    let uid = cached_uid()?;
     let base = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .filter(|p| p.is_dir())
         .unwrap_or_else(std::env::temp_dir);
 
-    // Resolve current process UID cleanly without `unsafe` (matches `libc::getuid()` in jdi-platform).
-    let uid = std::fs::metadata("/proc/self")
-        .map(|m| m.uid())
-        .ok()
-        .or_else(|| {
-            std::env::var("UID")
-                .ok()
-                .and_then(|s| s.parse::<u32>().ok())
-        })
-        .or_else(|| {
-            let probe = base.join(format!(".jdi_uid_probe_{}", std::process::id()));
-            let _ = std::fs::File::create(&probe);
-            let res = std::fs::metadata(&probe).map(|m| m.uid()).ok();
-            let _ = std::fs::remove_file(&probe);
-            res
-        })
-        .unwrap_or(0);
-
-    base.join(format!("justdownit-ipc-{uid}"))
-        .join(format!("{endpoint}.sock"))
+    // Must match `jdi-platform/src/ipc.rs` (`jdi-{uid}/{endpoint}.sock`).
+    Some(
+        base.join(format!("jdi-{uid}"))
+            .join(format!("{endpoint}.sock")),
+    )
 }
 
 fn try_launch_desktop_minimized() -> bool {
@@ -235,14 +273,19 @@ fn try_launch_desktop_minimized() -> bool {
     #[cfg(windows)]
     let candidates = ["JustDownIt.exe", "jdi-desktop.exe"];
     #[cfg(not(windows))]
-    let candidates = ["JustDownIt", "jdi-desktop"];
+    let candidates = ["JustDownIt V2", "JustDownIt", "justdownit", "jdi-desktop"];
 
     for name in candidates {
         let desktop_exe = dir.join(name);
         if desktop_exe.is_file() {
+            // Detach stdio completely so the GUI process NEVER inherits the browser's
+            // Native Messaging stdout/stdin pipes (which would corrupt framing and block EOF).
             return Command::new(&desktop_exe)
                 .arg("--minimized")
                 .current_dir(dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
                 .spawn()
                 .is_ok();
         }

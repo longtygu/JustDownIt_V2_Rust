@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use jdi_platform::browser_installer::DEFAULT_DETERMINISTIC_EXTENSION_ID;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -89,19 +90,97 @@ pub struct BrowserMediaDownloadRequestedEvent {
     pub format_preset: Option<String>,
 }
 
-/// Validates HTTP `Origin` headers for the `127.0.0.1:17891` loopback browser extension bridge.
-/// Blocks all web origins (`http://`, `https://`, `null`, etc.) while allowing browser extension
-/// origins (`chrome-extension://`, `moz-extension://`, `edge-extension://`, `extension://`) and
-/// requests without an `Origin` header (local CLI/tests).
+/// Strictly validates HTTP `Origin` headers for the `127.0.0.1:17891` loopback browser extension
+/// bridge. Rejects missing/blank origins, web origins (`http://`, `https://`, `null`), malformed
+/// paths/queries, and unregistered Chromium/Edge extension IDs.
 pub fn is_allowed_extension_origin(origin: Option<&str>) -> bool {
+    is_allowed_extension_origin_with_ids(origin, &[DEFAULT_DETERMINISTIC_EXTENSION_ID])
+}
+
+pub fn is_allowed_extension_origin_with_ids(origin: Option<&str>, allowed_ids: &[&str]) -> bool {
     let Some(raw) = origin.map(str::trim).filter(|s| !s.is_empty()) else {
-        return true;
+        return false;
+    };
+    if raw.chars().any(char::is_control) {
+        return false;
+    }
+    let Ok(parsed) = Url::parse(raw) else {
+        return false;
+    };
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !(parsed.path().is_empty() || parsed.path() == "/")
+    {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+
+    match parsed.scheme().to_ascii_lowercase().as_str() {
+        "chrome-extension" | "edge-extension" => {
+            host.len() == 32
+                && host.bytes().all(|b| matches!(b, b'a'..=b'p' | b'A'..=b'P'))
+                && allowed_ids.iter().any(|id| id.eq_ignore_ascii_case(host))
+        }
+        "moz-extension" | "extension" => {
+            // Firefox assigns per-install UUIDs to moz-extension://<uuid>.
+            host.len() == 36 && host.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+        }
+        _ => false,
+    }
+}
+
+/// Validates that the HTTP `Host` header targets loopback only (mitigating DNS rebinding).
+pub fn is_loopback_host_header(host: Option<&str>) -> bool {
+    let Some(raw) = host.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
     };
     let lower = raw.to_ascii_lowercase();
-    lower.starts_with("chrome-extension://")
-        || lower.starts_with("moz-extension://")
-        || lower.starts_with("edge-extension://")
-        || lower.starts_with("extension://")
+    let host_only = if let Some(rest) = lower.strip_prefix("[::1]") {
+        if rest.is_empty() || rest.starts_with(':') {
+            "[::1]"
+        } else {
+            return false;
+        }
+    } else if let Some((h, port)) = lower.rsplit_once(':') {
+        if port.parse::<u16>().is_err() {
+            return false;
+        }
+        h
+    } else {
+        lower.as_str()
+    };
+    matches!(host_only, "127.0.0.1" | "localhost" | "[::1]")
+}
+
+/// Filters dangerous hop-by-hop and framing headers from untrusted user/extension header maps.
+pub fn sanitize_user_headers(headers: HashMap<String, String>) -> HashMap<String, String> {
+    headers
+        .into_iter()
+        .filter(|(k, v)| {
+            let kt = k.trim();
+            if kt.is_empty() || kt.chars().any(char::is_control) || v.chars().any(char::is_control)
+            {
+                return false;
+            }
+            !matches!(
+                kt.to_ascii_lowercase().as_str(),
+                "host"
+                    | "content-length"
+                    | "transfer-encoding"
+                    | "connection"
+                    | "keep-alive"
+                    | "proxy-connection"
+                    | "te"
+                    | "trailer"
+                    | "upgrade"
+            )
+        })
+        .collect()
 }
 
 pub struct ExtensionFilterRules;

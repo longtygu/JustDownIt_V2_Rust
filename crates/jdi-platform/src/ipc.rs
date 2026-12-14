@@ -21,8 +21,15 @@ pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<S
         )));
     }
 
-    let mut payload = vec![0u8; len];
-    reader.read_exact(&mut payload).await?;
+    let mut payload = Vec::with_capacity(len.min(64 * 1024));
+    let mut remaining = len;
+    let mut chunk = [0u8; 64 * 1024];
+    while remaining > 0 {
+        let to_read = remaining.min(chunk.len());
+        reader.read_exact(&mut chunk[..to_read]).await?;
+        payload.extend_from_slice(&chunk[..to_read]);
+        remaining -= to_read;
+    }
     let text = String::from_utf8(payload)
         .map_err(|e| CoreError::InvalidArgument(format!("invalid UTF-8 IPC frame: {e}")))?;
     Ok(Some(text))
@@ -164,23 +171,28 @@ mod platform_ipc {
 
 #[cfg(unix)]
 mod platform_ipc {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
     use std::path::PathBuf;
 
-    use jdi_core::Result;
+    use jdi_core::{CoreError, Result};
     use tokio::net::{UnixListener, UnixStream};
 
     pub type LocalIpcStream = UnixStream;
     pub type LocalIpcClientStream = UnixStream;
+
+    fn current_uid() -> u32 {
+        // SAFETY: `getuid()` is a standard POSIX syscall with no preconditions.
+        unsafe { libc::getuid() }
+    }
 
     fn socket_dir() -> PathBuf {
         let base = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
             .filter(|p| p.is_dir())
             .unwrap_or_else(std::env::temp_dir);
-        // SAFETY: `getuid()` is a standard POSIX syscall with no preconditions.
-        let uid = unsafe { libc::getuid() };
-        base.join(format!("justdownit-ipc-{uid}"))
+        let uid = current_uid();
+        // Short directory name keeps `sun_path` well under macOS's 104-byte limit.
+        base.join(format!("jdi-{uid}"))
     }
 
     fn socket_path(endpoint: &str) -> PathBuf {
@@ -195,18 +207,35 @@ mod platform_ipc {
     impl LocalIpcListener {
         pub fn bind(endpoint: &str) -> Result<Self> {
             let dir = socket_dir();
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&dir)?;
-            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            let uid = current_uid();
+            if let Ok(meta) = std::fs::symlink_metadata(&dir) {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(CoreError::Security(format!(
+                        "refusing non-directory or symlink IPC dir '{}'",
+                        dir.display()
+                    )));
+                }
+                if meta.uid() != uid {
+                    return Err(CoreError::Security(format!(
+                        "refusing IPC dir '{}' owned by uid {} (expected {uid})",
+                        dir.display(),
+                        meta.uid()
+                    )));
+                }
+            } else {
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(&dir)?;
+            }
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
 
             let path = dir.join(format!("{endpoint}.sock"));
             if std::fs::symlink_metadata(&path).is_ok() {
                 let _ = std::fs::remove_file(&path);
             }
             let listener = UnixListener::bind(&path)?;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
             Ok(Self { path, listener })
         }
 

@@ -16,7 +16,9 @@ use parking_lot::RwLock;
 use serde_json::{json, Value};
 use url::Url;
 
-use crate::remote_server::{is_allowed_remote_scheme, try_resolve_allowed_save_directory};
+use crate::remote_server::{
+    is_allowed_remote_scheme, is_blocked_metadata_url, try_resolve_allowed_save_directory,
+};
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -211,6 +213,9 @@ impl McpServerHandler {
         if !is_allowed_remote_scheme(uri.scheme()) {
             return Err("Only http/https/ftp/ftps/sftp URLs are supported.".to_string());
         }
+        if is_blocked_metadata_url(&uri) {
+            return Err("Link-local/metadata and unspecified addresses are blocked.".to_string());
+        }
 
         let settings = self.settings.read().clone();
         let raw_name = args
@@ -265,7 +270,11 @@ impl McpServerHandler {
                 arr.iter()
                     .filter_map(Value::as_str)
                     .map(str::trim)
-                    .filter(|u| Url::parse(u).is_ok_and(|p| is_allowed_remote_scheme(p.scheme())))
+                    .filter(|u| {
+                        Url::parse(u).is_ok_and(|p| {
+                            is_allowed_remote_scheme(p.scheme()) && !is_blocked_metadata_url(&p)
+                        })
+                    })
                     .map(ToOwned::to_owned)
                     .collect()
             })
@@ -333,13 +342,22 @@ impl McpServerHandler {
             return Err("Remote ZIP inspection only supports http/https URLs.".to_string());
         }
 
-        let svc = RemoteZipService::new();
+        let svc = RemoteZipService::new_public_only();
         let raw_entries = svc
             .list_entries(uri.as_str(), &HashMap::new())
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| match e {
+                jdi_core::CoreError::Security(msg) => msg,
+                jdi_core::CoreError::InvalidArgument(msg) => msg,
+                other => {
+                    tracing::warn!(error = %other, "MCP inspect_remote_zip failed");
+                    "Failed to inspect remote ZIP archive.".to_string()
+                }
+            })?;
 
-        let total_archive_bytes: u64 = raw_entries.iter().map(|e| e.compressed_size).sum();
+        let total_archive_bytes: u64 = raw_entries
+            .iter()
+            .fold(0u64, |acc, e| acc.saturating_add(e.compressed_size));
         let entries: Vec<Value> = raw_entries
             .iter()
             .enumerate()

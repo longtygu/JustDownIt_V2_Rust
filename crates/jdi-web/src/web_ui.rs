@@ -1,4 +1,6 @@
 /// Embedded responsive Dark Mode LAN Remote Control UI (1:1 with v0.2.7 + native WebSocket live updates).
+/// Uses `addEventListener` (zero inline `onclick`) so CSP `script-src` stays strict, and pauses
+/// auto-polling on HTTP 401/429 to avoid triggering lockout loops.
 pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -35,12 +37,12 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
 
     <div class="card row">
       <input id="apiKey" type="password" placeholder="API Key (X-Api-Key)" />
-      <button class="sec" onclick="saveKey()">Connect</button>
+      <button id="connectBtn" class="sec" type="button">Connect</button>
     </div>
 
     <div class="card row">
       <input id="newUrl" type="url" placeholder="https://example.com/file.zip" />
-      <button onclick="addDownload()">Add URL</button>
+      <button id="addBtn" type="button">Add URL</button>
     </div>
 
     <div class="card" id="list">No downloads loaded.</div>
@@ -48,11 +50,14 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
 
   <script>
     const keyInput = document.getElementById("apiKey");
+    const statsEl = document.getElementById("stats");
     try { localStorage.removeItem("jdi_api_key"); } catch {}
     keyInput.value = sessionStorage.getItem("jdi_api_key") || "";
     let ws = null;
+    let pollBlocked = false;
 
     function saveKey() {
+      pollBlocked = false;
       sessionStorage.setItem("jdi_api_key", keyInput.value.trim());
       connectWs();
       refresh();
@@ -73,31 +78,41 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
 
     async function api(path, method = "GET", body = null) {
       const res = await fetch(path, { method, headers: headers(), body: body ? JSON.stringify(body) : null });
-      if (res.status === 401) throw new Error("Unauthorized — enter valid API Key");
-      if (res.status === 429) throw new Error("Rate limited — try again shortly");
+      if (res.status === 401) { pollBlocked = true; throw new Error("Unauthorized — enter valid API Key"); }
+      if (res.status === 429) { pollBlocked = true; throw new Error("Rate limited — try again shortly"); }
       if (res.status === 204) return null;
-      return res.json();
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
+      return data;
     }
 
     async function addDownload() {
       const url = document.getElementById("newUrl").value.trim();
       if (!url) return;
-      await api("/api/downloads", "POST", { url });
-      document.getElementById("newUrl").value = "";
-      refresh();
+      try {
+        await api("/api/downloads", "POST", { url });
+        document.getElementById("newUrl").value = "";
+        refresh();
+      } catch (e) {
+        statsEl.textContent = e.message;
+      }
     }
 
     async function action(id, act) {
-      if (act === "delete") await api(`/api/downloads/${encodeURIComponent(id)}`, "DELETE");
-      else await api(`/api/downloads/${encodeURIComponent(id)}/${act}`, "POST");
-      refresh();
+      try {
+        if (act === "delete") await api(`/api/downloads/${encodeURIComponent(id)}`, "DELETE");
+        else await api(`/api/downloads/${encodeURIComponent(id)}/${act}`, "POST");
+        refresh();
+      } catch (e) {
+        statsEl.textContent = e.message;
+      }
     }
 
     async function refresh() {
-      if (!keyInput.value.trim()) return;
+      if (pollBlocked || !keyInput.value.trim()) return;
       try {
         const [stats, items] = await Promise.all([api("/api/stats"), api("/api/downloads")]);
-        document.getElementById("stats").textContent =
+        statsEl.textContent =
           `Active: ${stats.activeCount} · ${Math.round(stats.aggregateSpeedBps / 1024)} KB/s · ${stats.powerProfile}`;
         const list = document.getElementById("list");
         list.textContent = "";
@@ -155,10 +170,12 @@ pub const INDEX_HTML: &str = r#"<!DOCTYPE html>
           list.appendChild(itemEl);
         }
       } catch (e) {
-        document.getElementById("stats").textContent = e.message;
+        statsEl.textContent = e.message;
       }
     }
 
+    document.getElementById("connectBtn").addEventListener("click", saveKey);
+    document.getElementById("addBtn").addEventListener("click", addDownload);
     if (keyInput.value.trim()) { connectWs(); refresh(); }
     setInterval(refresh, 2000);
   </script>

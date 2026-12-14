@@ -18,7 +18,10 @@ use serde_json::{json, Value};
 use url::Url;
 
 use crate::auth::ApiKeyAuth;
-use crate::remote_server::{is_allowed_remote_scheme, try_resolve_allowed_save_directory};
+use crate::ipc_contracts::sanitize_user_headers;
+use crate::remote_server::{
+    is_allowed_remote_scheme, is_blocked_metadata_url, try_resolve_allowed_save_directory,
+};
 
 const MAX_BATCH_REQUESTS: usize = 64;
 const ARIA2_ENABLED_FEATURES: &[&str] = &["Async DNS", "BitTorrent", "HTTPS", "Message Digest"];
@@ -54,10 +57,10 @@ impl Aria2JsonRpcHandler {
         header_authenticated: bool,
         client_ip: IpAddr,
     ) -> Response {
-        if !self.settings.read().enable_aria2_rpc {
+        if self.auth.is_rate_limited(client_ip) {
             return (
-                StatusCode::NOT_FOUND,
-                Json(json!({ "error": "Aria2 JSON-RPC compatibility layer is disabled." })),
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({ "error": "Too many failed authentication attempts." })),
             )
                 .into_response();
         }
@@ -65,6 +68,9 @@ impl Aria2JsonRpcHandler {
         let root: Value = match serde_json::from_slice(body) {
             Ok(v) => v,
             Err(_) => {
+                if !header_authenticated {
+                    self.auth.record_failure(client_ip);
+                }
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(build_error(Value::Null, -32700, "Parse error")),
@@ -73,7 +79,38 @@ impl Aria2JsonRpcHandler {
             }
         };
 
+        // Prevent unauthenticated LAN callers from probing whether Aria2 RPC is enabled.
+        if !self.settings.read().enable_aria2_rpc {
+            if !header_authenticated && !body_carries_valid_aria2_token(&root, &self.auth) {
+                self.auth.record_failure(client_ip);
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({ "error": "Unauthorized." })),
+                )
+                    .into_response();
+            }
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "Aria2 JSON-RPC compatibility layer is disabled." })),
+            )
+                .into_response();
+        }
+
         if let Some(arr) = root.as_array() {
+            if arr.is_empty() {
+                if !header_authenticated {
+                    self.auth.record_failure(client_ip);
+                }
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(build_error(
+                        Value::Null,
+                        -32600,
+                        "Invalid Request: empty JSON-RPC batch.",
+                    )),
+                )
+                    .into_response();
+            }
             if arr.len() > MAX_BATCH_REQUESTS {
                 return (
                     StatusCode::BAD_REQUEST,
@@ -85,27 +122,33 @@ impl Aria2JsonRpcHandler {
                 )
                     .into_response();
             }
+
             let mut results = Vec::with_capacity(arr.len());
             for item in arr {
-                if self.auth.is_rate_limited(client_ip) {
-                    return (
-                        StatusCode::TOO_MANY_REQUESTS,
-                        Json(json!({ "error": "Too many failed authentication attempts." })),
-                    )
-                        .into_response();
+                let (maybe_resp, auth_failed) = self
+                    .dispatch_single(item, header_authenticated, client_ip)
+                    .await;
+                if let Some(r) = maybe_resp {
+                    results.push(r);
                 }
-                results.push(
-                    self.dispatch_single(item, header_authenticated, client_ip)
-                        .await,
-                );
+                if auth_failed {
+                    // Abort batch immediately on first invalid token to prevent 64x brute-force amplification.
+                    break;
+                }
+            }
+            if results.is_empty() {
+                return StatusCode::NO_CONTENT.into_response();
             }
             return (StatusCode::OK, Json(Value::Array(results))).into_response();
         }
 
-        let resp = self
+        let (maybe_resp, _) = self
             .dispatch_single(&root, header_authenticated, client_ip)
             .await;
-        (StatusCode::OK, Json(resp)).into_response()
+        match maybe_resp {
+            Some(resp) => (StatusCode::OK, Json(resp)).into_response(),
+            None => StatusCode::NO_CONTENT.into_response(),
+        }
     }
 
     async fn dispatch_single(
@@ -113,15 +156,9 @@ impl Aria2JsonRpcHandler {
         req: &Value,
         header_authenticated: bool,
         client_ip: IpAddr,
-    ) -> Value {
+    ) -> (Option<Value>, bool) {
+        let has_id = req.get("id").is_some();
         let id = req.get("id").cloned().unwrap_or(Value::Null);
-        let Some(method) = req
-            .get("method")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-        else {
-            return build_error(id, -32600, "Invalid Request: missing method.");
-        };
 
         let raw_params: Vec<&Value> = req
             .get("params")
@@ -129,16 +166,16 @@ impl Aria2JsonRpcHandler {
             .map(|a| a.iter().collect())
             .unwrap_or_default();
 
+        // Authenticate BEFORE validating `method` so invalid method probes still trigger rate limiting.
         let param_offset = if !header_authenticated {
             let Some(token) = raw_params.first().and_then(|v| v.as_str()) else {
                 self.auth.record_failure(client_ip);
-                return build_error(id, 1, "Unauthorized");
+                return (Some(build_error(id, 1, "Unauthorized")), true);
             };
             if !self.auth.verify_aria2_token(token) {
                 self.auth.record_failure(client_ip);
-                return build_error(id, 1, "Unauthorized");
+                return (Some(build_error(id, 1, "Unauthorized")), true);
             }
-            self.auth.clear_failures(client_ip);
             1
         } else if raw_params
             .first()
@@ -148,6 +185,17 @@ impl Aria2JsonRpcHandler {
             1
         } else {
             0
+        };
+
+        let Some(method) = req
+            .get("method")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        else {
+            return (
+                Some(build_error(id, -32600, "Invalid Request: missing method.")),
+                false,
+            );
         };
 
         let args = &raw_params[param_offset..];
@@ -174,10 +222,15 @@ impl Aria2JsonRpcHandler {
             _ => Err((-32601, format!("Method not found: {method}"))),
         };
 
-        match outcome {
+        if !has_id {
+            return (None, false);
+        }
+
+        let resp = match outcome {
             Ok(result) => build_result(id, result),
             Err((code, msg)) => build_error(id, code, &msg),
-        }
+        };
+        (Some(resp), false)
     }
 
     async fn handle_add_uri(&self, args: &[&Value]) -> std::result::Result<String, (i32, String)> {
@@ -208,12 +261,21 @@ impl Aria2JsonRpcHandler {
                 "Only http, https, ftp, ftps, and sftp URIs are allowed.".into(),
             ));
         }
+        if is_blocked_metadata_url(&primary_uri) {
+            return Err((
+                -32602,
+                "Link-local/metadata and unspecified target addresses are blocked.".into(),
+            ));
+        }
 
-        // Validate mirror URIs use allowed schemes too.
         let mirrors: Vec<String> = uris
             .iter()
             .skip(1)
-            .filter(|u| Url::parse(u).is_ok_and(|p| is_allowed_remote_scheme(p.scheme())))
+            .filter(|u| {
+                Url::parse(u).is_ok_and(|p| {
+                    is_allowed_remote_scheme(p.scheme()) && !is_blocked_metadata_url(&p)
+                })
+            })
             .cloned()
             .collect();
 
@@ -246,7 +308,7 @@ impl Aria2JsonRpcHandler {
                 max_conn = split.clamp(1, 48);
             }
             if let Some(hdr_el) = opts.get("header") {
-                headers = parse_aria2_headers(hdr_el);
+                headers = sanitize_user_headers(parse_aria2_headers(hdr_el));
             }
         }
 
@@ -266,7 +328,10 @@ impl Aria2JsonRpcHandler {
             .categorizer
             .resolve(&filename, primary_uri.as_str(), default_root)
             .await
-            .map_err(|e| (-32000, e.to_string()))?;
+            .map_err(|e| {
+                tracing::warn!(error = %e, "aria2 categorization error");
+                (-32000, "Failed to categorize download.".into())
+            })?;
 
         let mut target_dir = cat.target_directory;
         if let Some(req_dir) = requested_dir {
@@ -292,47 +357,50 @@ impl Aria2JsonRpcHandler {
                 ..Default::default()
             })
             .await
-            .map_err(|e| (-32000, e.to_string()))?;
+            .map_err(|e| {
+                tracing::warn!(error = %e, "aria2 enqueue error");
+                (-32000, "Failed to enqueue download.".into())
+            })?;
 
         Ok(created.id)
     }
 
     async fn handle_pause(&self, args: &[&Value]) -> std::result::Result<String, (i32, String)> {
         let gid = require_gid(args)?;
-        self.engine
-            .pause(&gid)
-            .await
-            .map_err(|e| (-32000, e.to_string()))?;
+        self.engine.pause(&gid).await.map_err(|e| {
+            tracing::warn!(error = %e, gid = %gid, "aria2 pause error");
+            (-32000, "Failed to pause download.".into())
+        })?;
         Ok(gid)
     }
 
     async fn handle_pause_all(&self) -> std::result::Result<String, (i32, String)> {
-        self.engine
-            .pause_all()
-            .await
-            .map_err(|e| (-32000, e.to_string()))?;
+        self.engine.pause_all().await.map_err(|e| {
+            tracing::warn!(error = %e, "aria2 pauseAll error");
+            (-32000, "Failed to pause downloads.".into())
+        })?;
         Ok("OK".to_string())
     }
 
     async fn handle_unpause(&self, args: &[&Value]) -> std::result::Result<String, (i32, String)> {
         let gid = require_gid(args)?;
-        self.engine
-            .resume(&gid)
-            .await
-            .map_err(|e| (-32000, e.to_string()))?;
+        self.engine.resume(&gid).await.map_err(|e| {
+            tracing::warn!(error = %e, gid = %gid, "aria2 unpause error");
+            (-32000, "Failed to resume download.".into())
+        })?;
         Ok(gid)
     }
 
     async fn handle_remove(&self, args: &[&Value]) -> std::result::Result<String, (i32, String)> {
         let gid = require_gid(args)?;
-        self.engine
-            .cancel(&gid, false)
-            .await
-            .map_err(|e| (-32000, e.to_string()))?;
-        self.repo
-            .delete(&gid)
-            .await
-            .map_err(|e| (-32000, e.to_string()))?;
+        self.engine.cancel(&gid, false).await.map_err(|e| {
+            tracing::warn!(error = %e, gid = %gid, "aria2 cancel error");
+            (-32000, "Failed to remove download.".into())
+        })?;
+        self.repo.delete(&gid).await.map_err(|e| {
+            tracing::warn!(error = %e, gid = %gid, "aria2 delete error");
+            (-32000, "Failed to remove download.".into())
+        })?;
         Ok(gid)
     }
 
@@ -345,7 +413,7 @@ impl Aria2JsonRpcHandler {
             .repo
             .get_by_id(&gid)
             .await
-            .map_err(|e| (-32000, e.to_string()))?
+            .map_err(|_| (-32000, "Failed to query download.".into()))?
             .ok_or_else(|| (1, format!("Download '{gid}' not found.")))?;
         let snapshots = self.engine.active_snapshots();
         let snap = snapshots.iter().find(|s| s.download_id == gid);
@@ -360,7 +428,7 @@ impl Aria2JsonRpcHandler {
             .repo
             .get_all()
             .await
-            .map_err(|e| (-32000, e.to_string()))?;
+            .map_err(|_| (-32000, "Failed to list downloads.".into()))?;
         let snapshots = self.engine.active_snapshots();
         let active_map: HashMap<&str, &DownloadProgressSnapshot> = snapshots
             .iter()
@@ -405,7 +473,7 @@ impl Aria2JsonRpcHandler {
             .repo
             .get_all()
             .await
-            .map_err(|e| (-32000, e.to_string()))?;
+            .map_err(|_| (-32000, "Failed to query stats.".into()))?;
         let active_ids: HashSet<&str> = snapshots.iter().map(|s| s.download_id.as_str()).collect();
         let waiting = all
             .iter()
@@ -441,6 +509,19 @@ impl Aria2JsonRpcHandler {
             "numStoppedTotal": stopped.to_string()
         }))
     }
+}
+
+fn body_carries_valid_aria2_token(root: &Value, auth: &ApiKeyAuth) -> bool {
+    let first = match root {
+        Value::Array(arr) => arr.first(),
+        obj => Some(obj),
+    };
+    first
+        .and_then(|v| v.get("params"))
+        .and_then(Value::as_array)
+        .and_then(|p| p.first())
+        .and_then(Value::as_str)
+        .is_some_and(|tok| auth.verify_aria2_token(tok))
 }
 
 fn map_aria2_status(item: &DownloadItem, snap: Option<&DownloadProgressSnapshot>) -> Value {

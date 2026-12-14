@@ -32,6 +32,28 @@ pub struct BrowserAutoInstallResult {
     pub summary_message: String,
 }
 
+/// Validates a Chromium extension ID (strictly 32 ASCII letters in `a..=p`).
+pub fn is_valid_chromium_extension_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    trimmed.len() == 32
+        && trimmed
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'p' | b'A'..=b'P'))
+}
+
+/// Validates a Firefox WebExtension ID (email-like `name@domain` or `{uuid}` without wildcards/control chars).
+pub fn is_valid_firefox_addon_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed.contains(['*', '/', '\\', ' ', '\t'])
+        || trimmed.chars().any(char::is_control)
+    {
+        return false;
+    }
+    trimmed.contains('@') || (trimmed.starts_with('{') && trimmed.ends_with('}'))
+}
+
 /// Builds a Chromium-compatible Native Messaging Host JSON manifest (`allowed_origins`).
 pub fn build_chromium_manifest_json(
     native_host_path: &Path,
@@ -51,8 +73,14 @@ pub fn build_chromium_manifest_json(
         if trimmed.is_empty() {
             continue;
         }
-        let origin = format!("chrome-extension://{trimmed}/");
-        if seen.insert(origin.to_ascii_lowercase()) {
+        if !is_valid_chromium_extension_id(trimmed) {
+            return Err(CoreError::InvalidArgument(format!(
+                "invalid Chromium extension ID '{trimmed}' (expected 32 chars in a..p)"
+            )));
+        }
+        let lower_id = trimmed.to_ascii_lowercase();
+        let origin = format!("chrome-extension://{lower_id}/");
+        if seen.insert(lower_id) {
             origins.push(origin);
         }
     }
@@ -87,10 +115,10 @@ pub fn build_firefox_manifest_json(
         ));
     }
     let addon = firefox_addon_id.trim();
-    if addon.is_empty() {
-        return Err(CoreError::InvalidArgument(
-            "firefox_addon_id cannot be empty".into(),
-        ));
+    if !is_valid_firefox_addon_id(addon) {
+        return Err(CoreError::InvalidArgument(format!(
+            "invalid Firefox addon ID '{addon}'"
+        )));
     }
 
     let full_path =
@@ -110,25 +138,26 @@ pub fn build_firefox_manifest_json(
 pub fn find_extension_id_in_preferences_json(root: &Value) -> Option<String> {
     let settings = root.get("extensions")?.get("settings")?.as_object()?;
     for (id, entry) in settings {
+        if !is_valid_chromium_extension_id(id) {
+            continue;
+        }
         if id.eq_ignore_ascii_case(DEFAULT_DETERMINISTIC_EXTENSION_ID) {
-            return Some(id.clone());
+            return Some(id.to_ascii_lowercase());
         }
         let Some(obj) = entry.as_object() else {
             continue;
         };
-        if let Some(path_val) = obj.get("path").and_then(Value::as_str) {
-            if path_val.to_ascii_lowercase().contains("justdownit") {
-                return Some(id.clone());
-            }
-        }
-        if let Some(name_val) = obj
+        let has_exact_name = obj
             .get("manifest")
             .and_then(|m| m.get("name"))
             .and_then(Value::as_str)
-        {
-            if name_val.to_ascii_lowercase().contains("justdownit") {
-                return Some(id.clone());
-            }
+            .is_some_and(|n| n.eq_ignore_ascii_case("JustDownIt Browser Integration"));
+        let has_staged_path = obj
+            .get("path")
+            .and_then(Value::as_str)
+            .is_some_and(|p| p.to_ascii_lowercase().contains("justdownit"));
+        if has_exact_name && has_staged_path {
+            return Some(id.to_ascii_lowercase());
         }
     }
     None
@@ -232,15 +261,26 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
             continue;
         }
         if meta.is_dir() {
+            if let Ok(dst_meta) = std::fs::symlink_metadata(&dst_path) {
+                if dst_meta.file_type().is_symlink() {
+                    return Err(CoreError::Security(format!(
+                        "refusing to write through destination symlink '{}'",
+                        dst_path.display()
+                    )));
+                }
+            }
             copy_dir_recursive(&src_path, &dst_path)?;
         } else if meta.is_file() {
-            if let Ok(dst_meta) = std::fs::metadata(&dst_path) {
-                if dst_meta.len() == meta.len() && dst_meta.modified().ok() == meta.modified().ok()
+            if let Ok(dst_meta) = std::fs::symlink_metadata(&dst_path) {
+                if dst_meta.file_type().is_symlink() {
+                    std::fs::remove_file(&dst_path)?;
+                } else if dst_meta.len() == meta.len()
+                    && dst_meta.modified().ok() == meta.modified().ok()
                 {
                     continue;
                 }
             }
-            let _ = std::fs::copy(&src_path, &dst_path);
+            std::fs::copy(&src_path, &dst_path)?;
         }
     }
     Ok(())

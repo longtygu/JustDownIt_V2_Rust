@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, State};
@@ -15,18 +16,20 @@ use jdi_core::models::{DownloadRequest, PortableSettings};
 use jdi_core::text::sanitize_filename;
 use jdi_core::{CoreError, Result};
 use jdi_platform::ipc::{read_frame, write_frame, LocalIpcListener, MAX_FRAME_BYTES};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
 use serde_json::json;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, watch, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
 use url::Url;
 
 use crate::ipc_contracts::{
-    is_allowed_extension_origin, is_media_platform_or_stream_url, BrowserConfigSyncPayload,
-    BrowserDownloadInterceptedEvent, BrowserMediaDownloadRequestedEvent, ExtensionFilterRules,
-    IpcAckPayload, IpcEnvelope, SniffedMediaIpcPayload, DEFAULT_LOOPBACK_PORT,
-    DEFAULT_MONITORED_EXTENSIONS,
+    is_allowed_extension_origin, is_loopback_host_header, is_media_platform_or_stream_url,
+    sanitize_user_headers, BrowserConfigSyncPayload, BrowserDownloadInterceptedEvent,
+    BrowserMediaDownloadRequestedEvent, ExtensionFilterRules, IpcAckPayload, IpcEnvelope,
+    SniffedMediaIpcPayload, DEFAULT_LOOPBACK_PORT, DEFAULT_MONITORED_EXTENSIONS,
 };
+
+const IPC_CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct IpcProcessor {
     engine: Arc<DownloadEngine>,
@@ -111,14 +114,24 @@ impl IpcProcessor {
                 let Ok(parsed) = Url::parse(raw_url) else {
                     return error_ack(envelope.request_id, "Invalid download URL.");
                 };
-                if !matches!(
-                    parsed.scheme().to_ascii_lowercase().as_str(),
+
+                let is_explicit_media = envelope.msg_type.eq_ignore_ascii_case("download_media");
+                let scheme = parsed.scheme().to_ascii_lowercase();
+                if is_explicit_media {
+                    if !matches!(scheme.as_str(), "http" | "https") {
+                        return error_ack(
+                            envelope.request_id,
+                            "download_media only supports http/https URLs.",
+                        );
+                    }
+                } else if !matches!(
+                    scheme.as_str(),
                     "http" | "https" | "ftp" | "ftps" | "sftp" | "magnet"
                 ) {
                     return error_ack(envelope.request_id, "Unsupported download URL scheme.");
                 }
 
-                let is_media = envelope.msg_type.eq_ignore_ascii_case("download_media")
+                let is_media = is_explicit_media
                     || is_media_platform_or_stream_url(
                         &parsed,
                         envelope.stream_type.as_deref(),
@@ -146,12 +159,13 @@ impl IpcProcessor {
                     .unwrap_or_default();
                 }
 
-                let mut headers: HashMap<String, String> = envelope.headers.unwrap_or_default();
+                let mut headers: HashMap<String, String> =
+                    sanitize_user_headers(envelope.headers.unwrap_or_default());
                 if let Some(ua) = envelope
                     .user_agent
                     .as_deref()
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
                 {
                     headers.insert("User-Agent".into(), ua.to_string());
                 }
@@ -159,7 +173,7 @@ impl IpcProcessor {
                     .referer
                     .as_deref()
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
                 {
                     headers.insert("Referer".into(), rf.to_string());
                 }
@@ -256,12 +270,21 @@ impl IpcProcessor {
                 else {
                     return error_ack(envelope.request_id, "Missing streamUrl.");
                 };
+                let Ok(parsed_stream) = Url::parse(stream_url) else {
+                    return error_ack(envelope.request_id, "Invalid streamUrl.");
+                };
+                if !matches!(parsed_stream.scheme(), "http" | "https") {
+                    return error_ack(
+                        envelope.request_id,
+                        "sniffed_media streamUrl must use http/https.",
+                    );
+                }
                 let _ = self.media_sniffed_tx.send(SniffedMediaIpcPayload {
                     page_url: envelope.page_url.unwrap_or_default(),
                     page_title: envelope.page_title.unwrap_or_default(),
-                    stream_url: stream_url.to_string(),
+                    stream_url: parsed_stream.to_string(),
                     stream_type: envelope.stream_type.unwrap_or_else(|| "stream".into()),
-                    headers: envelope.headers,
+                    headers: envelope.headers.map(sanitize_user_headers),
                 });
                 serde_json::to_string(&IpcAckPayload {
                     msg_type: "ack".into(),
@@ -298,12 +321,12 @@ struct RunningState {
 
 /// Dual-transport browser integration server listening on BOTH:
 /// 1. Local OS IPC (Windows Owner-SID Named Pipe / Unix `0600` Domain Socket)
-/// 2. Loopback HTTP Bridge (`127.0.0.1:17891/ipc`, strict browser extension `Origin` allowlist)
+/// 2. Loopback HTTP Bridge (`127.0.0.1:17891/ipc`, strict browser extension `Origin` + `Host` allowlist)
 pub struct LocalIpcBridgeServer {
     endpoint: String,
     configured_loopback_port: Option<u16>,
     processor: Arc<IpcProcessor>,
-    running: Mutex<Option<RunningState>>,
+    running: AsyncMutex<Option<RunningState>>,
 }
 
 impl LocalIpcBridgeServer {
@@ -341,7 +364,7 @@ impl LocalIpcBridgeServer {
                 download_intercepted_tx,
                 media_download_tx,
             }),
-            running: Mutex::new(None),
+            running: AsyncMutex::new(None),
         }
     }
 
@@ -365,19 +388,21 @@ impl LocalIpcBridgeServer {
         self.processor.media_download_tx.subscribe()
     }
 
-    pub fn is_running(&self) -> bool {
-        self.running.lock().is_some()
+    pub async fn is_running(&self) -> bool {
+        self.running.lock().await.is_some()
     }
 
-    pub fn listening_loopback_port(&self) -> Option<u16> {
+    pub async fn listening_loopback_port(&self) -> Option<u16> {
         self.running
             .lock()
+            .await
             .as_ref()
             .and_then(|s| s.listening_loopback_port)
     }
 
     pub async fn start(&self) -> Result<()> {
-        if self.running.lock().is_some() {
+        let mut guard = self.running.lock().await;
+        if guard.is_some() {
             return Ok(());
         }
 
@@ -398,14 +423,20 @@ impl LocalIpcBridgeServer {
                             Ok(mut stream) => {
                                 let proc_c = Arc::clone(&proc_ipc);
                                 tokio::spawn(async move {
-                                    if let Ok(Some(req_json)) = read_frame(&mut stream).await {
+                                    if let Ok(Ok(Some(req_json))) =
+                                        tokio::time::timeout(IPC_CLIENT_IO_TIMEOUT, read_frame(&mut stream)).await
+                                    {
                                         let resp = proc_c.process_message(&req_json).await;
-                                        let _ = write_frame(&mut stream, &resp).await;
+                                        let _ = tokio::time::timeout(
+                                            IPC_CLIENT_IO_TIMEOUT,
+                                            write_frame(&mut stream, &resp),
+                                        )
+                                        .await;
                                     }
                                 });
                             }
                             Err(_) => {
-                                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                                tokio::time::sleep(Duration::from_millis(50)).await;
                             }
                         }
                     }
@@ -418,29 +449,37 @@ impl LocalIpcBridgeServer {
 
         if let Some(port) = self.configured_loopback_port {
             let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-            if let Ok(tcp) = tokio::net::TcpListener::bind(bind_addr).await {
-                let actual_port = tcp.local_addr().map(|a| a.port()).ok();
-                listening_port = actual_port;
+            match tokio::net::TcpListener::bind(bind_addr).await {
+                Ok(tcp) => {
+                    listening_port = tcp.local_addr().map(|a| a.port()).ok();
 
-                let app = Router::new()
-                    .route("/ipc", post(handle_http_ipc).options(handle_http_options))
-                    .route("/", post(handle_http_ipc).options(handle_http_options))
-                    .route("/*any", options(handle_http_options))
-                    .layer(DefaultBodyLimit::max(MAX_FRAME_BYTES))
-                    .with_state(Arc::clone(&self.processor));
+                    let app = Router::new()
+                        .route("/ipc", post(handle_http_ipc).options(handle_http_options))
+                        .route("/", post(handle_http_ipc).options(handle_http_options))
+                        .route("/*any", options(handle_http_options))
+                        .layer(DefaultBodyLimit::max(MAX_FRAME_BYTES))
+                        .with_state(Arc::clone(&self.processor));
 
-                let mut http_shutdown = shutdown_tx.subscribe();
-                http_task = Some(tokio::spawn(async move {
-                    let _ = axum::serve(tcp, app)
-                        .with_graceful_shutdown(async move {
-                            let _ = http_shutdown.wait_for(|&v| v).await;
-                        })
-                        .await;
-                }));
+                    let mut http_shutdown = shutdown_tx.subscribe();
+                    http_task = Some(tokio::spawn(async move {
+                        let _ = axum::serve(tcp, app)
+                            .with_graceful_shutdown(async move {
+                                let _ = http_shutdown.wait_for(|&v| v).await;
+                            })
+                            .await;
+                    }));
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        port,
+                        error = %e,
+                        "Loopback HTTP browser bridge could not bind 127.0.0.1"
+                    );
+                }
             }
         }
 
-        *self.running.lock() = Some(RunningState {
+        *guard = Some(RunningState {
             shutdown_tx,
             ipc_task,
             http_task,
@@ -451,13 +490,19 @@ impl LocalIpcBridgeServer {
     }
 
     pub async fn stop(&self) {
-        let state = self.running.lock().take();
+        let state = self.running.lock().await.take();
         if let Some(st) = state {
             let _ = st.shutdown_tx.send(true);
             st.ipc_task.abort();
             let _ = st.ipc_task.await;
-            if let Some(ht) = st.http_task {
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), ht).await;
+            if let Some(mut ht) = st.http_task {
+                if tokio::time::timeout(Duration::from_secs(2), &mut ht)
+                    .await
+                    .is_err()
+                {
+                    ht.abort();
+                    let _ = ht.await;
+                }
             }
         }
     }
@@ -470,15 +515,38 @@ impl LocalIpcBridgeServer {
     }
 }
 
-fn cors_headers(origin: Option<&str>) -> HeaderMap {
+/// Validates both `Host` (loopback-only anti-DNS-rebinding) and strictly single `Origin` header
+/// matching an authorized browser extension origin. Never reflects wildcards (`*`).
+fn validate_loopback_headers(headers: &HeaderMap) -> std::result::Result<String, Response> {
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+    if !is_loopback_host_header(host) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
+            r#"{"ok":false,"message":"Invalid Host header."}"#,
+        )
+            .into_response());
+    }
+
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    let first = origins.next().and_then(|v| v.to_str().ok());
+    if origins.next().is_some() || !is_allowed_extension_origin(first) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
+            r#"{"ok":false,"message":"Untrusted origin."}"#,
+        )
+            .into_response());
+    }
+    Ok(first.unwrap().trim().to_string())
+}
+
+fn cors_headers(validated_origin: &str) -> HeaderMap {
     let mut map = HeaderMap::new();
-    let allow = origin
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("*");
-    if let Ok(v) = HeaderValue::from_str(allow) {
+    if let Ok(v) = HeaderValue::from_str(validated_origin) {
         map.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, v);
     }
+    map.insert(header::VARY, HeaderValue::from_static("Origin"));
     map.insert(
         header::ACCESS_CONTROL_ALLOW_METHODS,
         HeaderValue::from_static("POST, OPTIONS"),
@@ -495,16 +563,11 @@ fn cors_headers(origin: Option<&str>) -> HeaderMap {
 }
 
 async fn handle_http_options(headers: HeaderMap) -> Response {
-    let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
-    if !is_allowed_extension_origin(origin) {
-        return (
-            StatusCode::FORBIDDEN,
-            [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
-            r#"{"ok":false,"message":"Untrusted origin."}"#,
-        )
-            .into_response();
-    }
-    (StatusCode::NO_CONTENT, cors_headers(origin)).into_response()
+    let validated_origin = match validate_loopback_headers(&headers) {
+        Ok(o) => o,
+        Err(resp) => return resp,
+    };
+    (StatusCode::NO_CONTENT, cors_headers(&validated_origin)).into_response()
 }
 
 async fn handle_http_ipc(
@@ -512,17 +575,12 @@ async fn handle_http_ipc(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
-    if !is_allowed_extension_origin(origin) {
-        return (
-            StatusCode::FORBIDDEN,
-            [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
-            r#"{"ok":false,"message":"Untrusted origin."}"#,
-        )
-            .into_response();
-    }
+    let validated_origin = match validate_loopback_headers(&headers) {
+        Ok(o) => o,
+        Err(resp) => return resp,
+    };
 
-    let mut resp_headers = cors_headers(origin);
+    let mut resp_headers = cors_headers(&validated_origin);
     resp_headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json; charset=utf-8"),

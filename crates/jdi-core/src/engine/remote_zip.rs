@@ -1,11 +1,15 @@
 use std::collections::HashMap;
 use std::io::Read;
+use std::net::IpAddr;
 use std::path::Path;
+use std::time::Duration;
 
 use flate2::read::DeflateDecoder;
+use futures_util::StreamExt;
 use reqwest::header::{self, HeaderValue};
 use url::Url;
 
+use crate::protocols::debrid::is_safe_public_http_url;
 use crate::protocols::mirror_pool::build_headers_for_url;
 use crate::{CoreError, Result};
 
@@ -34,6 +38,7 @@ pub struct RemoteZipEntry {
 
 pub struct RemoteZipService {
     client: reqwest::Client,
+    block_private_ips: bool,
 }
 
 impl Default for RemoteZipService {
@@ -44,15 +49,31 @@ impl Default for RemoteZipService {
 
 impl RemoteZipService {
     pub fn new() -> Self {
+        Self::build(false)
+    }
+
+    /// Creates a `RemoteZipService` that strictly rejects loopback, RFC1918 private,
+    /// link-local/cloud-metadata, and non-HTTP URLs (including DNS resolution and redirect hops).
+    pub fn new_public_only() -> Self {
+        Self::build(true)
+    }
+
+    fn build(block_private_ips: bool) -> Self {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(20))
             .no_gzip()
             .no_deflate()
             .no_brotli()
             .user_agent("JustDownIt/1.0.0")
             .build()
             .expect("reqwest client");
-        Self { client }
+        Self {
+            client,
+            block_private_ips,
+        }
     }
 
     pub async fn list_entries(
@@ -227,6 +248,16 @@ impl RemoteZipService {
         let mut current = origin.clone();
 
         for _ in 0..=MAX_REDIRECTS {
+            if !matches!(current.scheme(), "http" | "https") {
+                return Err(CoreError::Security(format!(
+                    "remote ZIP only permits http/https URLs, got '{}'",
+                    current.scheme()
+                )));
+            }
+            if self.block_private_ips {
+                validate_public_target_url(&current).await?;
+            }
+
             let mut h = build_headers_for_url(&origin, &current, headers, None);
             h.insert(
                 header::RANGE,
@@ -298,20 +329,94 @@ impl RemoteZipService {
         end: u64,
         headers: &HashMap<String, String>,
     ) -> Result<Vec<u8>> {
+        let expected_len = end.saturating_sub(start).saturating_add(1);
+        let max_allowed = expected_len.min(MAX_REMOTE_ZIP_ENTRY_BYTES) as usize;
         let resp = self
             .send_safe_get(url, headers, &format!("bytes={start}-{end}"))
             .await?;
-        if !resp.status().is_success() {
+        if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT
+            && !(start == 0 && resp.status() == reqwest::StatusCode::OK)
+        {
             return Err(CoreError::Http {
                 status: Some(resp.status().as_u16()),
                 message: format!("remote ZIP range HTTP {}", resp.status()),
             });
         }
-        let bytes = resp.bytes().await.map_err(|e| CoreError::Http {
+
+        let mut buf = Vec::with_capacity(max_allowed.min(64 * 1024));
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let data = chunk.map_err(|e| CoreError::Http {
+                status: None,
+                message: e.to_string(),
+            })?;
+            if buf.len().saturating_add(data.len()) > max_allowed {
+                return Err(CoreError::Security(format!(
+                    "remote ZIP response exceeded requested range bound ({max_allowed} bytes)"
+                )));
+            }
+            buf.extend_from_slice(&data);
+        }
+        Ok(buf)
+    }
+}
+
+async fn validate_public_target_url(url: &Url) -> Result<()> {
+    if !is_safe_public_http_url(url.as_str()) {
+        return Err(CoreError::Security(
+            "remote ZIP target blocked: non-public host or scheme".into(),
+        ));
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| CoreError::InvalidArgument("URL missing host".into()))?;
+    let port = url.port_or_known_default().unwrap_or(80);
+    let resolved = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| CoreError::Http {
             status: None,
-            message: e.to_string(),
+            message: format!("DNS lookup failed: {e}"),
         })?;
-        Ok(bytes.to_vec())
+    let mut saw_any = false;
+    for addr in resolved {
+        saw_any = true;
+        if !is_public_ip(addr.ip()) {
+            return Err(CoreError::Security(format!(
+                "remote ZIP target resolved to non-public IP {}",
+                addr.ip()
+            )));
+        }
+    }
+    if !saw_any {
+        return Err(CoreError::Http {
+            status: None,
+            message: "DNS lookup returned no addresses".into(),
+        });
+    }
+    Ok(())
+}
+
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            !(v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64))
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_public_ip(IpAddr::V4(mapped));
+            }
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80)
+        }
     }
 }
 

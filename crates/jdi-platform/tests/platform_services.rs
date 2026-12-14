@@ -116,7 +116,7 @@ async fn test_ipc_framing_rejects_zero_and_oversized_frames() {
 
 #[tokio::test]
 async fn test_local_ipc_server_client_roundtrip() {
-    let endpoint = format!("JustDownItTestPipe_{}", uuid::Uuid::new_v4().simple());
+    let endpoint = format!("jdi_t_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
     let listener = LocalIpcListener::bind(&endpoint).unwrap();
 
     let server = tokio::spawn(async move {
