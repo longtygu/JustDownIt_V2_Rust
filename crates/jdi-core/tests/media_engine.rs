@@ -82,11 +82,11 @@ fn test_yt_dlp_args_never_expose_raw_cookies_and_ephemeral_cookie_file_cleans_up
 fn test_media_tool_updater_resolves_all_3_os_feeds_and_status() {
     let win = resolve_tool_download_urls(TargetOs::WindowsX64);
     assert!(win.yt_dlp_url.ends_with("yt-dlp.exe"));
-    assert!(win.ffmpeg_url.as_deref().unwrap().contains("win64"));
+    assert!(win.ffmpeg_url.unwrap().contains("win64"));
 
     let linux = resolve_tool_download_urls(TargetOs::LinuxX64);
     assert!(linux.yt_dlp_url.ends_with("yt-dlp_linux"));
-    assert!(linux.ffmpeg_url.as_deref().unwrap().contains("linux64"));
+    assert!(linux.ffmpeg_url.unwrap().contains("linux64"));
 
     let mac_arm = resolve_tool_download_urls(TargetOs::MacOsArm64);
     assert!(mac_arm.yt_dlp_url.ends_with("yt-dlp_macos"));
