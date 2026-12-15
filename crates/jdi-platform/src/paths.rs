@@ -1,5 +1,57 @@
 use std::path::{Path, PathBuf};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetOsKind {
+    Windows,
+    MacOs,
+    Linux,
+}
+
+impl TargetOsKind {
+    pub const fn current() -> Self {
+        if cfg!(windows) {
+            Self::Windows
+        } else if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else {
+            Self::Linux
+        }
+    }
+}
+
+/// Evaluates whether the application should operate in Portable Mode for `install_dir`.
+/// - Windows: writable `install_dir` enables Portable Mode automatically (1:1 with v0.2.7 ZIP builds),
+///   while read-only `C:\Program Files\...` falls back to `%LOCALAPPDATA%\JustDownIt`.
+/// - macOS: `.app/Contents/MacOS` requires `portable.flag` beside the `.app` bundle; standalone binaries
+///   require `portable.flag` or `config.json` beside the binary.
+/// - Linux/Unix: requires `portable.flag` or `config.json` beside the binary so user-writable bin dirs
+///   like `~/.local/bin` are never polluted with `justdownit.db` / `logs/` / `extension/`.
+pub fn evaluate_portable_mode(install_dir: &Path, is_writable: bool, os: TargetOsKind) -> bool {
+    if !is_writable {
+        return false;
+    }
+    match os {
+        TargetOsKind::Windows => true,
+        TargetOsKind::MacOs => {
+            let in_macos_bundle = install_dir
+                .to_string_lossy()
+                .contains(".app/Contents/MacOS");
+            if in_macos_bundle {
+                install_dir
+                    .ancestors()
+                    .nth(3)
+                    .is_some_and(|p| p.join("portable.flag").exists())
+            } else {
+                install_dir.join("portable.flag").exists()
+                    || install_dir.join("config.json").exists()
+            }
+        }
+        TargetOsKind::Linux => {
+            install_dir.join("portable.flag").exists() || install_dir.join("config.json").exists()
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AppPaths {
     base_dir: PathBuf,
@@ -23,17 +75,8 @@ impl AppPaths {
             };
         }
 
-        let in_macos_bundle = install_dir
-            .to_string_lossy()
-            .contains(".app/Contents/MacOS");
-        let macos_portable_flag = in_macos_bundle
-            && install_dir
-                .ancestors()
-                .nth(3)
-                .map(|p| p.join("portable.flag").exists())
-                .unwrap_or(false);
-
-        if (!in_macos_bundle || macos_portable_flag) && is_directory_writable(&install_dir) {
+        let writable = is_directory_writable(&install_dir);
+        if evaluate_portable_mode(&install_dir, writable, TargetOsKind::current()) {
             return Self {
                 base_dir: install_dir.clone(),
                 install_dir,

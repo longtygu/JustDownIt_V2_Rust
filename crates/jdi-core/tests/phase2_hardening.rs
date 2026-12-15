@@ -501,4 +501,10 @@ async fn test_i3_i7_i8_i9_i10_automation_torrent_clipboard_and_eco_hardening() {
     let summary = "[download] 100% of 10.00MiB in 00:00:05 at 2.00MiB/s";
     let parsed = YtDlpParser::parse_progress_line(summary).expect("should parse 100% summary line");
     assert!((parsed.percent - 100.0).abs() < 0.01);
+
+    // HostResolverService must enforce exact dot boundary (rejecting `evilmediafire.com`).
+    use jdi_core::protocols::host_resolvers::HostResolverService;
+    assert!(!HostResolverService::is_mediafire_host("evilmediafire.com"));
+    assert!(HostResolverService::is_mediafire_host("mediafire.com"));
+    assert!(HostResolverService::is_mediafire_host("www.mediafire.com"));
 }

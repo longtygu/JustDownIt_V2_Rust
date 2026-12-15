@@ -29,6 +29,7 @@ pub struct BrowserAutoInstallResult {
     pub registered_host_count: usize,
     pub extension_directory: String,
     pub effective_extension_id: String,
+    pub allowed_extension_ids: Vec<String>,
     pub summary_message: String,
 }
 
@@ -420,11 +421,23 @@ impl NativeMessagingInstaller {
             )
         };
 
+        let effective_extension_id = custom_extension_id
+            .map(str::trim)
+            .filter(|s| is_valid_chromium_extension_id(s))
+            .map(|s| s.to_ascii_lowercase())
+            .or_else(|| {
+                updated_browsers
+                    .iter()
+                    .find_map(|b| b.discovered_extension_id.clone())
+            })
+            .unwrap_or_else(|| DEFAULT_DETERMINISTIC_EXTENSION_ID.to_string());
+
         Ok(BrowserAutoInstallResult {
             browsers: updated_browsers,
             registered_host_count: registered.len(),
             extension_directory: ext_dir.to_string_lossy().into_owned(),
-            effective_extension_id: DEFAULT_DETERMINISTIC_EXTENSION_ID.to_string(),
+            effective_extension_id,
+            allowed_extension_ids: ids,
             summary_message,
         })
     }

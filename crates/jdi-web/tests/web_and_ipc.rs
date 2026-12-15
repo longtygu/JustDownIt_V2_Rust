@@ -100,14 +100,54 @@ async fn test_local_ipc_and_loopback_http_bridge_enforce_strict_origin_host_and_
 
     let http = reqwest::Client::new();
 
-    // Missing Origin -> 403 Forbidden.
+    // Missing Origin WITHOUT `X-JDI-Client` -> 403 Forbidden (blocks <form> / no-cors CSRF).
     let no_origin = http
         .post(format!("http://127.0.0.1:{port}/ipc"))
+        .header("Content-Type", "application/json")
         .body(r#"{"type":"ping"}"#)
         .send()
         .await
         .unwrap();
     assert_eq!(no_origin.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Web Origin EVEN WITH `X-JDI-Client` -> 403 Forbidden.
+    let web_with_header = http
+        .post(format!("http://127.0.0.1:{port}/ipc"))
+        .header("Origin", "https://evil.com")
+        .header("Content-Type", "application/json")
+        .header("X-JDI-Client", "justdownit-extension")
+        .body(r#"{"type":"ping"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(web_with_header.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // MV3 background service worker omitting Origin WITH non-simple `X-JDI-Client` + JSON -> 200 OK.
+    let sw_no_origin = http
+        .post(format!("http://127.0.0.1:{port}/ipc"))
+        .header("Content-Type", "application/json")
+        .header("X-JDI-Client", "justdownit-extension")
+        .body(r#"{"type":"ping","requestId":"sw1"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sw_no_origin.status(), reqwest::StatusCode::OK);
+    assert!(sw_no_origin
+        .headers()
+        .get("access-control-allow-origin")
+        .is_none());
+
+    // Custom / discovered unpacked extension ID registered dynamically via `set_allowed_extension_ids`.
+    let custom_ext_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    server.set_allowed_extension_ids(vec![custom_ext_id.to_string()]);
+    let custom_ext_ok = http
+        .post(format!("http://127.0.0.1:{port}/ipc"))
+        .header("Origin", format!("chrome-extension://{custom_ext_id}"))
+        .body(r#"{"type":"ping","requestId":"cust1"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(custom_ext_ok.status(), reqwest::StatusCode::OK);
 
     // Arbitrary web Origin -> 403 Forbidden.
     let forbidden = http

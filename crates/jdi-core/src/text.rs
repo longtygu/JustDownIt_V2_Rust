@@ -47,6 +47,56 @@ pub fn parse_content_disposition_filename(header: &str) -> Option<String> {
     plain_candidate
 }
 
+const COMPOUND_EXTENSIONS: &[&str] = &[".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst"];
+
+fn is_windows_reserved_stem(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .trim_matches(['.', ' '])
+        .to_ascii_uppercase();
+    WINDOWS_RESERVED.contains(&stem.as_str())
+}
+
+fn split_preserved_extension(name: &str) -> (&str, &str) {
+    let bytes = name.as_bytes();
+    for &comp in COMPOUND_EXTENSIONS {
+        if bytes.len() > comp.len() {
+            let idx = bytes.len() - comp.len();
+            if bytes[idx..].eq_ignore_ascii_case(comp.as_bytes()) {
+                return name.split_at(idx);
+            }
+        }
+    }
+
+    if let Some(dot) = name.rfind('.') {
+        if dot > 0 {
+            let ext = &name[dot..];
+            if (2..=16).contains(&ext.len())
+                && ext[1..]
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                return (&name[..dot], ext);
+            }
+        }
+    }
+
+    (name, "")
+}
+
+fn truncate_utf8_on_boundary(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    &s[..cut]
+}
+
 pub fn sanitize_filename(raw: &str) -> String {
     let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
 
@@ -67,26 +117,30 @@ pub fn sanitize_filename(raw: &str) -> String {
     }
 
     let mut result = trimmed.to_string();
-    let stem = result
-        .split('.')
-        .next()
-        .unwrap_or(&result)
-        .trim()
-        .to_ascii_uppercase();
-    if WINDOWS_RESERVED.contains(&stem.as_str()) {
+    if is_windows_reserved_stem(&result) {
         result.insert(0, '_');
     }
 
     if result.len() > MAX_FILENAME_UTF8_BYTES {
-        let mut cut = MAX_FILENAME_UTF8_BYTES;
-        while cut > 0 && !result.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        let truncated = result[..cut].trim_end_matches(['.', ' ']).to_string();
-        if truncated.is_empty() {
+        let (stem_part, ext_part) = split_preserved_extension(&result);
+        let stem_budget = MAX_FILENAME_UTF8_BYTES.saturating_sub(ext_part.len());
+        let mut trunc_stem = truncate_utf8_on_boundary(stem_part, stem_budget)
+            .trim_end_matches(['.', ' '])
+            .to_string();
+
+        if trunc_stem.is_empty() {
             return "download.bin".to_string();
         }
-        return truncated;
+
+        if is_windows_reserved_stem(&trunc_stem) {
+            let reserved_budget = stem_budget.saturating_sub(1);
+            let adjusted = truncate_utf8_on_boundary(&trunc_stem, reserved_budget)
+                .trim_end_matches(['.', ' '])
+                .to_string();
+            trunc_stem = format!("_{adjusted}");
+        }
+
+        return format!("{trunc_stem}{ext_part}");
     }
 
     result

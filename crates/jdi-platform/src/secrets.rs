@@ -29,37 +29,55 @@ impl OsSecretProtector {
 
     fn load_or_create_v2_key(&self) -> Result<[u8; 32]> {
         let _guard = self.key_lock.lock();
+        let key_path = self.data_dir.join(".jdi_master.key");
 
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Ok(entry) = keyring::Entry::new("JustDownItV2", "master-key-v2") {
-            if let Ok(encoded) = entry.get_password() {
-                if let Ok(bytes) = BASE64.decode(encoded.trim()) {
-                    if bytes.len() == 32 {
+            match entry.get_password() {
+                Ok(encoded) => {
+                    let bytes = BASE64.decode(encoded.trim()).map_err(|e| {
+                        CoreError::Security(format!("invalid keyring master key encoding: {e}"))
+                    })?;
+                    if bytes.len() != 32 {
+                        return Err(CoreError::Security(
+                            "invalid keyring master key length".into(),
+                        ));
+                    }
+                    let mut key = [0u8; 32];
+                    key.copy_from_slice(&bytes);
+                    return Ok(key);
+                }
+                Err(keyring::Error::NoEntry) => {
+                    // Only create a new keyring master key when confirmed absent (`NoEntry`) AND
+                    // no pre-existing fallback `.jdi_master.key` file is already in use.
+                    if !key_path.exists() {
                         let mut key = [0u8; 32];
-                        key.copy_from_slice(&bytes);
-                        return Ok(key);
+                        rand::thread_rng().fill_bytes(&mut key);
+                        if entry.set_password(&BASE64.encode(key)).is_ok() {
+                            return Ok(key);
+                        }
                     }
                 }
-            }
-            let mut key = [0u8; 32];
-            rand::thread_rng().fill_bytes(&mut key);
-            if entry.set_password(&BASE64.encode(key)).is_ok() {
-                return Ok(key);
+                Err(_) => {
+                    // Transient keyring failure or headless system without SecretService daemon:
+                    // NEVER call `entry.set_password` (which could overwrite an existing key).
+                    // Fall through safely to `.jdi_master.key`.
+                }
             }
         }
 
         // Fallback for headless Linux / environments without an active OS keyring daemon.
-        let key_path = self.data_dir.join(".jdi_master.key");
         if key_path.exists() {
             let encoded = std::fs::read_to_string(&key_path)?;
             let bytes = BASE64
                 .decode(encoded.trim())
                 .map_err(|e| CoreError::Security(format!("invalid master key encoding: {e}")))?;
-            if bytes.len() == 32 {
-                let mut key = [0u8; 32];
-                key.copy_from_slice(&bytes);
-                return Ok(key);
+            if bytes.len() != 32 {
+                return Err(CoreError::Security("invalid master key file length".into()));
             }
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&bytes);
+            return Ok(key);
         }
 
         std::fs::create_dir_all(&self.data_dir)?;
@@ -71,8 +89,9 @@ impl OsSecretProtector {
 
     #[cfg_attr(windows, allow(dead_code))]
     fn protect_v2(&self, plaintext: &str) -> Result<String> {
-        let key_bytes = self.load_or_create_v2_key()?;
+        let mut key_bytes = self.load_or_create_v2_key()?;
         let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key_bytes));
+        key_bytes.fill(0);
         let mut nonce_bytes = [0u8; 12];
         rand::thread_rng().fill_bytes(&mut nonce_bytes);
         let ciphertext = cipher
@@ -92,8 +111,9 @@ impl OsSecretProtector {
         if payload.len() <= 12 {
             return Ok(None);
         }
-        let key_bytes = self.load_or_create_v2_key()?;
+        let mut key_bytes = self.load_or_create_v2_key()?;
         let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key_bytes));
+        key_bytes.fill(0);
         let (nonce_bytes, ciphertext) = payload.split_at(12);
         match cipher.decrypt(Nonce::from_slice(nonce_bytes), ciphertext) {
             Ok(plain) => Ok(String::from_utf8(plain).ok()),
@@ -112,6 +132,11 @@ fn write_secret_file_0600(path: &std::path::Path, bytes: &[u8]) -> std::io::Resu
         opts.mode(0o600);
     }
     let mut f = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
     f.write_all(bytes)?;
     f.sync_all()?;
     Ok(())
@@ -211,9 +236,13 @@ fn dpapi_protect(plaintext: &[u8]) -> Result<Vec<u8>> {
     }
 
     // SAFETY: `data_out.pbData` is valid for `data_out.cbData` bytes and freed with `LocalFree`.
+    // Zeroize the OS-allocated plaintext buffer before releasing it back to the Win32 heap.
     let out = unsafe {
-        let slice = std::slice::from_raw_parts(data_out.pbData, data_out.cbData as usize);
+        let slice = std::slice::from_raw_parts_mut(data_out.pbData, data_out.cbData as usize);
         let copied = slice.to_vec();
+        for b in slice.iter_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
         LocalFree(data_out.pbData.cast());
         copied
     };
@@ -261,9 +290,13 @@ fn dpapi_unprotect(ciphertext: &[u8]) -> Result<Vec<u8>> {
     }
 
     // SAFETY: `data_out.pbData` is valid for `data_out.cbData` bytes and freed with `LocalFree`.
+    // Zeroize the OS-allocated plaintext buffer before releasing it back to the Win32 heap.
     let out = unsafe {
-        let slice = std::slice::from_raw_parts(data_out.pbData, data_out.cbData as usize);
+        let slice = std::slice::from_raw_parts_mut(data_out.pbData, data_out.cbData as usize);
         let copied = slice.to_vec();
+        for b in slice.iter_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
         LocalFree(data_out.pbData.cast());
         copied
     };

@@ -206,7 +206,10 @@ async function sendViaLocalBridge(payload, timeoutMs = 1200) {
   try {
     const res = await fetch(LOCAL_BRIDGE_URL, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        "X-JDI-Client": "justdownit-extension"
+      },
       body: JSON.stringify(payload),
       signal: controller.signal
     });

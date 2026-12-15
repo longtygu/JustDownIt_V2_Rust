@@ -9,12 +9,16 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
+use bytes::Bytes;
+use futures_util::stream;
 use rand::RngCore;
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::oneshot;
 
 use crate::Result;
+
+const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
 #[derive(Clone)]
 struct PreviewState {
@@ -83,6 +87,14 @@ impl HttpPartPreviewServer {
     }
 }
 
+fn range_not_satisfiable(total_len: u64) -> Response {
+    Response::builder()
+        .status(StatusCode::RANGE_NOT_SATISFIABLE)
+        .header(header::CONTENT_RANGE, format!("bytes */{total_len}"))
+        .body(Body::empty())
+        .unwrap()
+}
+
 async fn handle_preview(
     State(state): State<PreviewState>,
     Query(query): Query<HashMap<String, String>>,
@@ -98,79 +110,101 @@ async fn handle_preview(
     let Ok(mut file) = tokio::fs::File::open(&state.part_path).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let disk_len = file
-        .metadata()
-        .await
-        .map(|m| m.len())
-        .unwrap_or(state.total_bytes);
-    let effective_len = disk_len.max(state.total_bytes);
-    if effective_len == 0 {
+    let disk_len = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+    if disk_len == 0 {
         return StatusCode::NO_CONTENT.into_response();
     }
+    let total_len = disk_len.max(state.total_bytes);
 
-    let (start, end, is_range) = if let Some(raw) = headers
-        .get(header::RANGE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("bytes="))
-    {
-        if let Some((s, e)) = raw.split_once('-') {
-            let start = s.parse::<u64>().unwrap_or(0);
-            let end = if e.is_empty() {
-                effective_len - 1
-            } else {
-                e.parse::<u64>()
-                    .unwrap_or(effective_len - 1)
-                    .min(effective_len - 1)
+    let (start, end, is_range) =
+        if let Some(raw_header) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+            let Some(raw) = raw_header.trim().strip_prefix("bytes=") else {
+                return range_not_satisfiable(total_len);
             };
-            if start > end || start >= effective_len {
-                return StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+            if raw.contains(',') {
+                return range_not_satisfiable(total_len);
             }
-            (start, end, true)
-        } else {
-            (0, effective_len - 1, false)
-        }
-    } else {
-        (0, effective_len - 1, false)
-    };
+            let Some((s, e)) = raw.split_once('-') else {
+                return range_not_satisfiable(total_len);
+            };
+            let s = s.trim();
+            let e = e.trim();
 
-    let len = (end - start + 1).min(4 * 1024 * 1024) as usize;
+            if s.is_empty() {
+                // Suffix byte-range: `bytes=-N` (last N bytes available on disk).
+                let Ok(suffix_len) = e.parse::<u64>() else {
+                    return range_not_satisfiable(total_len);
+                };
+                if suffix_len == 0 {
+                    return range_not_satisfiable(total_len);
+                }
+                let take = suffix_len.min(disk_len);
+                (disk_len - take, disk_len - 1, true)
+            } else {
+                let Ok(start) = s.parse::<u64>() else {
+                    return range_not_satisfiable(total_len);
+                };
+                if start >= disk_len {
+                    return range_not_satisfiable(total_len);
+                }
+                let end = if e.is_empty() {
+                    disk_len - 1
+                } else {
+                    let Ok(parsed_end) = e.parse::<u64>() else {
+                        return range_not_satisfiable(total_len);
+                    };
+                    parsed_end.min(disk_len - 1)
+                };
+                if start > end {
+                    return range_not_satisfiable(total_len);
+                }
+                (start, end, true)
+            }
+        } else {
+            (0, disk_len - 1, false)
+        };
+
+    let content_len = end - start + 1;
     if file.seek(SeekFrom::Start(start)).await.is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
-    let mut buf = vec![0u8; len];
-    let mut read_total = 0usize;
-    while read_total < len {
-        match file.read(&mut buf[read_total..]).await {
-            Ok(0) => break,
-            Ok(n) => read_total += n,
-            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-        }
-    }
-    buf.truncate(read_total);
 
-    let actual_end = if read_total == 0 {
-        start
-    } else {
-        start + (read_total as u64) - 1
-    };
+    let body_stream = stream::unfold((file, content_len), |(mut f, rem)| async move {
+        if rem == 0 {
+            return None;
+        }
+        let to_read = rem.min(STREAM_CHUNK_BYTES as u64) as usize;
+        let mut buf = vec![0u8; to_read];
+        match f.read(&mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                Some((
+                    Ok::<Bytes, std::io::Error>(Bytes::from(buf)),
+                    (f, rem - n as u64),
+                ))
+            }
+            Err(e) => Some((Err(e), (f, 0))),
+        }
+    });
 
     if is_range {
         Response::builder()
             .status(StatusCode::PARTIAL_CONTENT)
             .header(header::ACCEPT_RANGES, "bytes")
-            .header(header::CONTENT_LENGTH, buf.len())
+            .header(header::CONTENT_LENGTH, content_len)
             .header(
                 header::CONTENT_RANGE,
-                format!("bytes {start}-{actual_end}/{effective_len}"),
+                format!("bytes {start}-{end}/{total_len}"),
             )
-            .body(Body::from(buf))
+            .body(Body::from_stream(body_stream))
             .unwrap()
     } else {
         Response::builder()
             .status(StatusCode::OK)
             .header(header::ACCEPT_RANGES, "bytes")
-            .header(header::CONTENT_LENGTH, buf.len())
-            .body(Body::from(buf))
+            .header(header::CONTENT_LENGTH, content_len)
+            .body(Body::from_stream(body_stream))
             .unwrap()
     }
 }

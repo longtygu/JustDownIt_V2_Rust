@@ -149,3 +149,51 @@ fn test_power_eco_and_awake_calls_never_panic() {
     let _ = power.power_source();
     let _ = power.is_fullscreen_app_active();
 }
+
+#[test]
+fn test_portable_mode_detection_prevents_linux_bin_pollution_and_respects_flags() {
+    use jdi_platform::paths::{evaluate_portable_mode, TargetOsKind};
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // Linux ~/.local/bin (writable, no portable.flag or config.json) -> MUST NOT enter portable mode!
+    assert!(!evaluate_portable_mode(
+        dir.path(),
+        true,
+        TargetOsKind::Linux
+    ));
+
+    // Windows writable folder -> portable mode by default (unless non-writable Program Files).
+    assert!(evaluate_portable_mode(
+        dir.path(),
+        true,
+        TargetOsKind::Windows
+    ));
+    assert!(!evaluate_portable_mode(
+        dir.path(),
+        false,
+        TargetOsKind::Windows
+    ));
+
+    // Linux with `portable.flag` -> enters portable mode when writable.
+    std::fs::write(dir.path().join("portable.flag"), b"1").unwrap();
+    assert!(evaluate_portable_mode(
+        dir.path(),
+        true,
+        TargetOsKind::Linux
+    ));
+}
+
+#[test]
+fn test_autostart_xml_and_desktop_exec_escaping() {
+    use jdi_platform::os_integration::{escape_desktop_exec_arg, escape_plist_xml};
+
+    assert_eq!(
+        escape_plist_xml("/Applications/J&D <Test>/Contents/MacOS/jdi"),
+        "/Applications/J&amp;D &lt;Test&gt;/Contents/MacOS/jdi"
+    );
+    assert_eq!(
+        escape_desktop_exec_arg("/opt/Just \"Down\" 100%/jdi"),
+        "\"/opt/Just \\\"Down\\\" 100%%/jdi\""
+    );
+}

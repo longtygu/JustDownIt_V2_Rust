@@ -108,6 +108,9 @@ impl SqliteDownloadRepository {
 
     fn unprotect_item(&self, mut item: DownloadItem) -> Result<DownloadItem> {
         if let Some(sec) = &self.secrets {
+            if let Some(v) = item.headers_json.take() {
+                item.headers_json = sec.unprotect(&v)?;
+            }
             if let Some(v) = item.cookies_json.take() {
                 item.cookies_json = sec.unprotect(&v)?;
             }
@@ -156,6 +159,7 @@ impl DownloadRepository for SqliteDownloadRepository {
 
     async fn upsert(&self, item: &DownloadItem) -> Result<()> {
         let mut item = item.clone();
+        item.headers_json = self.protect_opt(item.headers_json)?;
         item.cookies_json = self.protect_opt(item.cookies_json)?;
         item.auth_payload = self.protect_opt(item.auth_payload)?;
         item.proxy_json = self.protect_opt(item.proxy_json)?;

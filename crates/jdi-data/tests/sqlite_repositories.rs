@@ -257,27 +257,36 @@ async fn test_repository_protects_credentials_at_rest_and_guards_terminal_status
 
     let repo = SqliteDownloadRepository::with_secrets(db.clone(), Arc::new(PrefixProtector));
     let mut item = sample_download("dl-sec");
+    item.headers_json = Some(r#"{"Authorization":"Bearer top-secret-jwt"}"#.to_string());
     item.cookies_json = Some("session=secret".to_string());
     item.auth_payload = Some("user:pass".to_string());
     item.proxy_json = Some(r#"{"proxyType":1,"host":"127.0.0.1","port":8080}"#.to_string());
     item.status = DownloadStatus::Completed;
     repo.upsert(&item).await.unwrap();
 
-    // Raw DB row must store encrypted ciphertext, not plaintext.
-    let raw_cookie: String = db
+    // Raw DB row must store encrypted ciphertext, not plaintext, including headers_json.
+    let (raw_headers, raw_cookie): (String, String) = db
         .execute_with_retry(|conn| {
             conn.query_row(
-                "SELECT cookies_json FROM downloads WHERE id = 'dl-sec';",
+                "SELECT headers_json, cookies_json FROM downloads WHERE id = 'dl-sec';",
                 [],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
         })
         .await
         .unwrap();
+    assert_eq!(
+        raw_headers,
+        r#"enc:v1:{"Authorization":"Bearer top-secret-jwt"}"#
+    );
     assert_eq!(raw_cookie, "enc:v1:session=secret");
 
     // Repository load decrypts seamlessly.
     let loaded = repo.get_by_id("dl-sec").await.unwrap().unwrap();
+    assert_eq!(
+        loaded.headers_json.as_deref(),
+        Some(r#"{"Authorization":"Bearer top-secret-jwt"}"#)
+    );
     assert_eq!(loaded.cookies_json.as_deref(), Some("session=secret"));
     assert_eq!(loaded.auth_payload.as_deref(), Some("user:pass"));
 

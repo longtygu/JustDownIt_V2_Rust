@@ -240,6 +240,81 @@ fn test_filename_sanitizer_strips_bidi_trims_reserved_and_caps_utf8_bytes() {
         "UTF-8 byte length {} exceeds Unix NAME_MAX safety cap (240)",
         sanitized.len()
     );
+    assert!(
+        sanitized.ends_with(".zip"),
+        "truncated filename must preserve .zip extension, got {sanitized}"
+    );
+
+    // Multi-byte UTF-8 without extension across all byte alignments must never panic.
+    for extra in ["", "a", "ab", "abc"] {
+        let no_ext = format!("{}{extra}", "ệ".repeat(120));
+        let s = sanitize_filename(&no_ext);
+        assert!(s.len() <= 240 && !s.is_empty());
+    }
+
+    let long_tar_gz = format!("{}.tar.gz", "a".repeat(260));
+    let sanitized_tar = sanitize_filename(&long_tar_gz);
+    assert!(sanitized_tar.len() <= 240);
+    assert!(
+        sanitized_tar.ends_with(".tar.gz"),
+        "truncated filename must preserve compound .tar.gz extension, got {sanitized_tar}"
+    );
+
+    // Post-truncation Windows reserved stem bypass check: "CON" + 240 spaces + "x.txt"
+    let sneaky_reserved = format!("CON{}x.txt", " ".repeat(240));
+    let sanitized_reserved = sanitize_filename(&sneaky_reserved);
+    let final_stem = sanitized_reserved.split('.').next().unwrap_or("");
+    assert_ne!(
+        final_stem.to_ascii_uppercase(),
+        "CON",
+        "post-truncation stem must never collapse back to Windows reserved device CON: got {sanitized_reserved}"
+    );
+}
+
+#[tokio::test]
+async fn test_preview_server_supports_suffix_range_and_streams_over_4mib() {
+    use jdi_core::engine::preview_server::HttpPartPreviewServer;
+
+    let dir = tempfile::tempdir().unwrap();
+    let part_path = dir.path().join("video.mp4.jdi.part");
+    // 5 MiB file (> old 4 MiB truncation cap) with distinct tail marker ("MOOVATOM")
+    let total_len: usize = 5 * 1024 * 1024;
+    let mut payload = vec![0x33u8; total_len];
+    payload[total_len - 8..].copy_from_slice(b"MOOVATOM");
+    tokio::fs::write(&part_path, &payload).await.unwrap();
+
+    let handle = HttpPartPreviewServer::start(part_path, total_len as u64)
+        .await
+        .unwrap();
+    let client = reqwest::Client::new();
+
+    // 1. Suffix range `bytes=-8` for MP4 moov atom at EOF.
+    let suffix_resp = client
+        .get(handle.url())
+        .header("Range", "bytes=-8")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(suffix_resp.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        suffix_resp
+            .headers()
+            .get("content-range")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        format!("bytes {}-{}/{total_len}", total_len - 8, total_len - 1)
+    );
+    assert_eq!(suffix_resp.bytes().await.unwrap().as_ref(), b"MOOVATOM");
+
+    // 2. Non-Range GET must stream all 5 MiB without truncating at 4 MiB.
+    let full_resp = client.get(handle.url()).send().await.unwrap();
+    assert_eq!(full_resp.status(), reqwest::StatusCode::OK);
+    let full_bytes = full_resp.bytes().await.unwrap();
+    assert_eq!(full_bytes.len(), total_len);
+    assert_eq!(&full_bytes[total_len - 8..], b"MOOVATOM");
+
+    handle.shutdown().await;
 }
 
 #[tokio::test]

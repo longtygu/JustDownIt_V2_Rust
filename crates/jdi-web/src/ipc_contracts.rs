@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 pub const DEFAULT_LOOPBACK_PORT: u16 = 17891;
+pub const EXT_CLIENT_HEADER: &str = "x-jdi-client";
+pub const EXT_CLIENT_HEADER_VALUE: &str = "justdownit-extension";
 
 pub const DEFAULT_MONITORED_EXTENSIONS: &[&str] = &[
     ".zip", ".rar", ".7z", ".tar", ".gz", ".iso", ".exe", ".msi", ".mp4", ".mkv", ".webm", ".mp3",

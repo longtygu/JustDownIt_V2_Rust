@@ -23,10 +23,14 @@ use tokio::task::JoinHandle;
 use url::Url;
 
 use crate::ipc_contracts::{
-    is_allowed_extension_origin, is_loopback_host_header, is_media_platform_or_stream_url,
+    is_allowed_extension_origin_with_ids, is_loopback_host_header, is_media_platform_or_stream_url,
     sanitize_user_headers, BrowserConfigSyncPayload, BrowserDownloadInterceptedEvent,
     BrowserMediaDownloadRequestedEvent, ExtensionFilterRules, IpcAckPayload, IpcEnvelope,
-    SniffedMediaIpcPayload, DEFAULT_LOOPBACK_PORT, DEFAULT_MONITORED_EXTENSIONS,
+    SniffedMediaIpcPayload, DEFAULT_LOOPBACK_PORT, DEFAULT_MONITORED_EXTENSIONS, EXT_CLIENT_HEADER,
+    EXT_CLIENT_HEADER_VALUE,
+};
+use jdi_platform::browser_installer::{
+    is_valid_chromium_extension_id, DEFAULT_DETERMINISTIC_EXTENSION_ID,
 };
 
 const IPC_CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -35,6 +39,7 @@ struct IpcProcessor {
     engine: Arc<DownloadEngine>,
     categorizer: Arc<CategorizationService>,
     settings: RwLock<PortableSettings>,
+    allowed_extension_ids: RwLock<Vec<String>>,
     media_sniffed_tx: broadcast::Sender<SniffedMediaIpcPayload>,
     download_intercepted_tx: broadcast::Sender<BrowserDownloadInterceptedEvent>,
     media_download_tx: broadcast::Sender<BrowserMediaDownloadRequestedEvent>,
@@ -360,6 +365,9 @@ impl LocalIpcBridgeServer {
                 engine,
                 categorizer,
                 settings: RwLock::new(settings),
+                allowed_extension_ids: RwLock::new(vec![
+                    DEFAULT_DETERMINISTIC_EXTENSION_ID.to_string()
+                ]),
                 media_sniffed_tx,
                 download_intercepted_tx,
                 media_download_tx,
@@ -370,6 +378,23 @@ impl LocalIpcBridgeServer {
 
     pub fn update_settings(&self, settings: PortableSettings) {
         *self.processor.settings.write() = settings;
+    }
+
+    /// Updates the authorized Chromium/Edge extension ID allowlist for the loopback HTTP bridge
+    /// (always preserving `DEFAULT_DETERMINISTIC_EXTENSION_ID`).
+    pub fn set_allowed_extension_ids(&self, extra_ids: Vec<String>) {
+        let mut list = vec![DEFAULT_DETERMINISTIC_EXTENSION_ID.to_string()];
+        for id in extra_ids {
+            let trimmed = id.trim();
+            if is_valid_chromium_extension_id(trimmed)
+                && !list
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+            {
+                list.push(trimmed.to_ascii_lowercase());
+            }
+        }
+        *self.processor.allowed_extension_ids.write() = list;
     }
 
     pub fn subscribe_media_sniffed(&self) -> broadcast::Receiver<SniffedMediaIpcPayload> {
@@ -515,9 +540,18 @@ impl LocalIpcBridgeServer {
     }
 }
 
-/// Validates both `Host` (loopback-only anti-DNS-rebinding) and strictly single `Origin` header
-/// matching an authorized browser extension origin. Never reflects wildcards (`*`).
-fn validate_loopback_headers(headers: &HeaderMap) -> std::result::Result<String, Response> {
+/// Validates `Host` (loopback-only anti-DNS-rebinding) and `Origin` / `X-JDI-Client` headers:
+/// - If `Origin` is present: must be a single `Origin` header matching an authorized browser
+///   extension origin (`allowed_ids` for Chromium/Edge, UUID for Firefox `moz-extension://`).
+/// - If `Origin` is omitted (privileged MV3 background service worker with `<all_urls>`):
+///   rejected on `OPTIONS` preflight, and allowed on `POST` ONLY when accompanied by both
+///   `Content-Type: application/json` AND the non-CORS-safelisted `X-JDI-Client` header
+///   (which browsers forbid web pages / `<form>`s from sending without passing `OPTIONS` preflight).
+fn validate_loopback_headers(
+    headers: &HeaderMap,
+    allowed_ids: &[String],
+    is_preflight: bool,
+) -> std::result::Result<Option<String>, Response> {
     let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
     if !is_loopback_host_header(host) {
         return Err((
@@ -529,45 +563,91 @@ fn validate_loopback_headers(headers: &HeaderMap) -> std::result::Result<String,
     }
 
     let mut origins = headers.get_all(header::ORIGIN).iter();
-    let first = origins.next().and_then(|v| v.to_str().ok());
-    if origins.next().is_some() || !is_allowed_extension_origin(first) {
+    if let Some(first_val) = origins.next() {
+        let first = first_val.to_str().ok();
+        let allowed_refs: Vec<&str> = allowed_ids.iter().map(String::as_str).collect();
+        if origins.next().is_some() || !is_allowed_extension_origin_with_ids(first, &allowed_refs) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
+                r#"{"ok":false,"message":"Untrusted origin."}"#,
+            )
+                .into_response());
+        }
+        return Ok(Some(first.unwrap().trim().to_string()));
+    }
+
+    if is_preflight {
         return Err((
+            StatusCode::FORBIDDEN,
+            [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
+            r#"{"ok":false,"message":"Missing Origin on preflight."}"#,
+        )
+            .into_response());
+    }
+
+    let client_hdr = headers
+        .get(EXT_CLIENT_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim);
+    let is_json = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            ct.trim()
+                .to_ascii_lowercase()
+                .starts_with("application/json")
+        });
+
+    if client_hdr == Some(EXT_CLIENT_HEADER_VALUE) && is_json {
+        Ok(None)
+    } else {
+        Err((
             StatusCode::FORBIDDEN,
             [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
             r#"{"ok":false,"message":"Untrusted origin."}"#,
         )
-            .into_response());
+            .into_response())
     }
-    Ok(first.unwrap().trim().to_string())
 }
 
-fn cors_headers(validated_origin: &str) -> HeaderMap {
+fn cors_headers(validated_origin: Option<&str>) -> HeaderMap {
     let mut map = HeaderMap::new();
-    if let Ok(v) = HeaderValue::from_str(validated_origin) {
-        map.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, v);
+    if let Some(origin) = validated_origin {
+        if let Ok(v) = HeaderValue::from_str(origin) {
+            map.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, v);
+        }
+        map.insert(header::VARY, HeaderValue::from_static("Origin"));
+        map.insert(
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            HeaderValue::from_static("POST, OPTIONS"),
+        );
+        map.insert(
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            HeaderValue::from_static("Content-Type, X-JDI-Client"),
+        );
+        map.insert(
+            header::HeaderName::from_static("access-control-allow-private-network"),
+            HeaderValue::from_static("true"),
+        );
     }
-    map.insert(header::VARY, HeaderValue::from_static("Origin"));
-    map.insert(
-        header::ACCESS_CONTROL_ALLOW_METHODS,
-        HeaderValue::from_static("POST, OPTIONS"),
-    );
-    map.insert(
-        header::ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static("Content-Type"),
-    );
-    map.insert(
-        header::HeaderName::from_static("access-control-allow-private-network"),
-        HeaderValue::from_static("true"),
-    );
     map
 }
 
-async fn handle_http_options(headers: HeaderMap) -> Response {
-    let validated_origin = match validate_loopback_headers(&headers) {
+async fn handle_http_options(
+    State(processor): State<Arc<IpcProcessor>>,
+    headers: HeaderMap,
+) -> Response {
+    let allowed = processor.allowed_extension_ids.read().clone();
+    let validated_origin = match validate_loopback_headers(&headers, &allowed, true) {
         Ok(o) => o,
         Err(resp) => return resp,
     };
-    (StatusCode::NO_CONTENT, cors_headers(&validated_origin)).into_response()
+    (
+        StatusCode::NO_CONTENT,
+        cors_headers(validated_origin.as_deref()),
+    )
+        .into_response()
 }
 
 async fn handle_http_ipc(
@@ -575,12 +655,13 @@ async fn handle_http_ipc(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let validated_origin = match validate_loopback_headers(&headers) {
+    let allowed = processor.allowed_extension_ids.read().clone();
+    let validated_origin = match validate_loopback_headers(&headers, &allowed, false) {
         Ok(o) => o,
         Err(resp) => return resp,
     };
 
-    let mut resp_headers = cors_headers(&validated_origin);
+    let mut resp_headers = cors_headers(validated_origin.as_deref());
     resp_headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json; charset=utf-8"),

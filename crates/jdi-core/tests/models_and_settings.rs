@@ -134,6 +134,24 @@ async fn test_settings_store_protects_secrets_and_writes_atomically() {
     let settings = PortableSettings {
         remote_web_api_key: "super-secret-web-key".to_string(),
         debrid_api_key: "super-secret-debrid-key".to_string(),
+        site_rules: vec![jdi_core::models::SiteRule {
+            domain_pattern: "*.private.example".to_string(),
+            proxy: Some(jdi_core::models::ProxyConfig {
+                proxy_type: jdi_core::models::ProxyType::Http,
+                host: "127.0.0.1".to_string(),
+                port: 8080,
+                username: Some("proxy-user".to_string()),
+                password: Some("super-secret-proxy-pass".to_string()),
+            }),
+            custom_headers: Some(std::collections::HashMap::from([
+                (
+                    "Authorization".to_string(),
+                    "Bearer secret-site-token".to_string(),
+                ),
+                ("X-Custom".to_string(), "public-flag".to_string()),
+            ])),
+            ..Default::default()
+        }],
         ..Default::default()
     };
 
@@ -142,11 +160,28 @@ async fn test_settings_store_protects_secrets_and_writes_atomically() {
     let raw_on_disk = tokio::fs::read_to_string(&cfg_path).await.unwrap();
     assert!(raw_on_disk.contains("mock:v1:super-secret-web-key"));
     assert!(raw_on_disk.contains("mock:v1:super-secret-debrid-key"));
+    assert!(raw_on_disk.contains("mock:v1:super-secret-proxy-pass"));
+    assert!(raw_on_disk.contains("mock:v1:Bearer secret-site-token"));
+    assert!(!raw_on_disk.contains("\"super-secret-proxy-pass\""));
     assert!(!cfg_path.with_extension("json.tmp").exists());
 
     let loaded = store.load().await.unwrap();
     assert_eq!(loaded.remote_web_api_key, "super-secret-web-key");
     assert_eq!(loaded.debrid_api_key, "super-secret-debrid-key");
+    assert_eq!(
+        loaded.site_rules[0]
+            .proxy
+            .as_ref()
+            .and_then(|p| p.password.as_deref()),
+        Some("super-secret-proxy-pass")
+    );
+    assert_eq!(
+        loaded.site_rules[0]
+            .custom_headers
+            .as_ref()
+            .and_then(|h| h.get("Authorization").map(String::as_str)),
+        Some("Bearer secret-site-token")
+    );
 }
 
 #[test]
