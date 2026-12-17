@@ -229,14 +229,39 @@ pub fn ensure_extension_directory_synchronized(
         }
     }
 
-    std::fs::create_dir_all(&staged_dir)?;
-    Ok(staged_dir)
+    if staged_dir.join("manifest.json").is_file() {
+        return Ok(staged_dir);
+    }
+
+    Err(CoreError::NotFound(format!(
+        "bundled browser extension not found near {} (expected manifest.json)",
+        install_dir.display()
+    )))
 }
 
-fn resolve_source_extension_dir(base_dir: &Path) -> Option<PathBuf> {
+pub fn resolve_source_extension_dir(base_dir: &Path) -> Option<PathBuf> {
     let adjacent = base_dir.join("extension");
     if adjacent.join("manifest.json").is_file() {
         return Some(adjacent);
+    }
+
+    // macOS `.app/Contents/MacOS` -> `../Resources/extension`
+    // Linux `/usr/bin` or AppImage `usr/bin` -> `../share/justdownit/extension`
+    if let Some(parent) = base_dir.parent() {
+        for rel in ["Resources/extension", "share/justdownit/extension"] {
+            let cand = parent.join(rel);
+            if cand.join("manifest.json").is_file() {
+                return Some(cand);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        let system_share = Path::new("/usr/share/justdownit/extension");
+        if system_share.join("manifest.json").is_file() {
+            return Some(system_share.to_path_buf());
+        }
     }
 
     let mut current = Some(base_dir);
@@ -358,7 +383,7 @@ impl NativeMessagingInstaller {
         extension_ids: &[String],
         firefox_addon_id: &str,
     ) -> Result<Vec<String>> {
-        let host_path = self
+        let resolved_host = self
             .native_host_override
             .clone()
             .or_else(|| resolve_native_host_binary(&self.install_dir))
@@ -369,6 +394,31 @@ impl NativeMessagingInstaller {
                     self.install_dir.display()
                 ))
             })?;
+
+        // Under Linux AppImage, `install_dir` lives inside an ephemeral `/tmp/.mount_*` FUSE dir.
+        // Stage `jdi-native-host` into persistent `<writable_data_dir>/bin/` and record `$APPIMAGE`
+        // so the browser can still launch JustDownIt V2 after the AppImage unmounts.
+        #[cfg(target_os = "linux")]
+        let host_path = if let Some(appimage_path) =
+            std::env::var_os("APPIMAGE").filter(|v| !v.is_empty())
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let bin_dir = self.writable_data_dir.join("bin");
+            std::fs::create_dir_all(&bin_dir)?;
+            let persistent_host = bin_dir.join(native_host_binary_name());
+            std::fs::copy(&resolved_host, &persistent_host)?;
+            let _ =
+                std::fs::set_permissions(&persistent_host, std::fs::Permissions::from_mode(0o755));
+            let _ = std::fs::write(
+                bin_dir.join(".jdi-desktop-path"),
+                appimage_path.to_string_lossy().as_bytes(),
+            );
+            persistent_host
+        } else {
+            resolved_host
+        };
+        #[cfg(not(target_os = "linux"))]
+        let host_path = resolved_host;
 
         let mut ids = vec![DEFAULT_DETERMINISTIC_EXTENSION_ID.to_string()];
         ids.extend(extension_ids.iter().cloned());
@@ -447,10 +497,13 @@ impl NativeMessagingInstaller {
     }
 }
 
-fn strip_win_verbatim_prefix(path: &Path) -> String {
+pub fn strip_win_verbatim_prefix(path: &Path) -> String {
     let s = path.to_string_lossy();
     #[cfg(windows)]
     {
+        if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{unc}");
+        }
         if let Some(stripped) = s.strip_prefix(r"\\?\") {
             return stripped.to_string();
         }
@@ -851,8 +904,20 @@ mod platform_impl {
     ) -> Result<Vec<String>> {
         let home = dirs::home_dir()
             .ok_or_else(|| CoreError::Platform("cannot resolve macOS home directory".into()))?;
+        let installed: Vec<&MacBrowserSpec> = BROWSERS
+            .iter()
+            .filter(|spec| {
+                Path::new(spec.app_path).exists() || home.join(spec.user_data_rel).is_dir()
+            })
+            .collect();
+        let targets: Vec<&MacBrowserSpec> = if installed.is_empty() {
+            BROWSERS.iter().collect()
+        } else {
+            installed
+        };
+
         let mut registered = Vec::new();
-        for spec in BROWSERS {
+        for spec in targets {
             let dir = home.join(spec.nmh_rel);
             std::fs::create_dir_all(&dir)?;
             let target = dir.join(format!("{NATIVE_HOST_NAME}.json"));
@@ -1001,8 +1066,20 @@ mod platform_impl {
     ) -> Result<Vec<String>> {
         let home = dirs::home_dir()
             .ok_or_else(|| CoreError::Platform("cannot resolve Linux home directory".into()))?;
+        let installed: Vec<&LinuxBrowserSpec> = BROWSERS
+            .iter()
+            .filter(|spec| {
+                find_on_path(spec.bins).is_some() || home.join(spec.user_data_rel).is_dir()
+            })
+            .collect();
+        let targets: Vec<&LinuxBrowserSpec> = if installed.is_empty() {
+            BROWSERS.iter().collect()
+        } else {
+            installed
+        };
+
         let mut registered = Vec::new();
-        for spec in BROWSERS {
+        for spec in targets {
             let dir = home.join(spec.nmh_rel);
             std::fs::create_dir_all(&dir)?;
             let target = dir.join(format!("{NATIVE_HOST_NAME}.json"));

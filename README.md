@@ -66,7 +66,7 @@ cargo build --release -p jdi-desktop -p jdi-native-host
 
 | Platform | Packaging Script | Artifacts |
 | :--- | :--- | :--- |
-| **Windows x64** | `.\packaging\windows\package-windows.ps1 -Version 1.0.0` | `JustDownIt-V2-v1.0.0-win-x64-portable.zip`, `JustDownIt-V2-v1.0.0-win-x64-setup.exe` |
+| **Windows x64** | `powershell -ExecutionPolicy Bypass -File .\packaging\windows\package-windows.ps1 -Version 1.0.0` (pass `-SkipInstaller` if Inno Setup 6 is not installed) | `JustDownIt-V2-v1.0.0-win-x64-portable.zip`, `JustDownIt-V2-v1.0.0-win-x64-setup.exe` |
 | **Linux x64** | `./packaging/linux/package-linux.sh 1.0.0` | `JustDownIt-V2-v1.0.0-linux-x64.deb`, `.tar.gz`, `.AppImage` |
 | **macOS arm64 / x64** | `./packaging/macos/package-macos.sh 1.0.0 arm64` | `JustDownIt-V2-v1.0.0-macos-arm64.dmg`, `JustDownIt-V2-v1.0.0-macos-x64.dmg` |
 

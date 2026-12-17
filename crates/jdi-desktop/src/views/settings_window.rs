@@ -414,7 +414,7 @@ fn tab_downloads(app: &JustDownItApp) -> Element<'_, Message> {
                     .size(12)
                     .color(p.text_secondary)
                     .width(Length::Fixed(220.0)),
-                text_input("16", &s.default_max_connections.to_string())
+                text_input("16", &app.draft_max_conn_text)
                     .on_input(Message::SettingsMaxConnChanged)
                     .width(Length::Fixed(100.0))
                     .padding([6, 8])
@@ -427,7 +427,7 @@ fn tab_downloads(app: &JustDownItApp) -> Element<'_, Message> {
                     .size(12)
                     .color(p.text_secondary)
                     .width(Length::Fixed(220.0)),
-                text_input("3", &s.max_concurrent_downloads.to_string())
+                text_input("3", &app.draft_max_concurrent_text)
                     .on_input(Message::SettingsMaxConcurrentChanged)
                     .width(Length::Fixed(100.0))
                     .padding([6, 8])
@@ -440,7 +440,7 @@ fn tab_downloads(app: &JustDownItApp) -> Element<'_, Message> {
                     .size(12)
                     .color(p.text_secondary)
                     .width(Length::Fixed(220.0)),
-                text_input("0", &(s.global_speed_limit_bps / 1024).to_string())
+                text_input("0", &app.draft_global_limit_text)
                     .on_input(Message::SettingsGlobalLimitChanged)
                     .width(Length::Fixed(120.0))
                     .padding([6, 8])
@@ -453,7 +453,7 @@ fn tab_downloads(app: &JustDownItApp) -> Element<'_, Message> {
                     .size(12)
                     .color(p.text_secondary)
                     .width(Length::Fixed(220.0)),
-                text_input("128", &s.max_write_buffer_ram_mb.to_string())
+                text_input("128", &app.draft_ram_cap_text)
                     .on_input(Message::SettingsRamCapChanged)
                     .width(Length::Fixed(100.0))
                     .padding([6, 8])
@@ -545,7 +545,7 @@ fn tab_integrations(app: &JustDownItApp) -> Element<'_, Message> {
             .on_toggle(Message::SettingsToggleRemoteWeb),
             row![
                 text("Port:").size(12).color(p.text_secondary),
-                text_input("17890", &s.remote_web_api_port.to_string())
+                text_input("17890", &app.draft_remote_port_text)
                     .on_input(Message::SettingsRemoteWebPortChanged)
                     .width(Length::Fixed(90.0))
                     .padding([5, 8])

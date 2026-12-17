@@ -15,10 +15,7 @@ fn load_initial_settings_sync(paths: &AppPaths) -> PortableSettings {
         .unwrap_or_default()
 }
 
-fn forward_cli_urls_to_running_instance(urls: &[String]) {
-    if urls.is_empty() {
-        return;
-    }
+fn notify_running_instance(urls: &[String]) {
     let Ok(rt) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -26,6 +23,16 @@ fn forward_cli_urls_to_running_instance(urls: &[String]) {
         return;
     };
     rt.block_on(async {
+        if urls.is_empty() {
+            if let Ok(mut stream) = LocalIpcClient::connect(DEFAULT_PIPE_NAME).await {
+                let payload = serde_json::json!({
+                    "type": "show_main",
+                    "requestId": uuid::Uuid::new_v4().to_string(),
+                });
+                let _ = write_frame(&mut stream, &payload.to_string()).await;
+            }
+            return;
+        }
         for url in urls {
             if let Ok(mut stream) = LocalIpcClient::connect(DEFAULT_PIPE_NAME).await {
                 let payload = serde_json::json!({
@@ -64,7 +71,7 @@ fn main() -> iced::Result {
     let _single_instance_guard = match SingleInstanceGuard::try_acquire(paths.base_dir()) {
         Ok(Some(guard)) => Some(guard),
         Ok(None) => {
-            forward_cli_urls_to_running_instance(&initial_urls);
+            notify_running_instance(&initial_urls);
             return Ok(());
         }
         Err(e) => {

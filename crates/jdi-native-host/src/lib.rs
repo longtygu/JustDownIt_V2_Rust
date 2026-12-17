@@ -262,6 +262,52 @@ fn unix_socket_path(endpoint: &str) -> Option<std::path::PathBuf> {
     )
 }
 
+fn spawn_detached_desktop(desktop_exe: &std::path::Path, work_dir: &std::path::Path) -> bool {
+    // Detach stdio completely so the GUI process NEVER inherits the browser's
+    // Native Messaging stdout/stdin pipes (which would corrupt framing and block EOF).
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_BREAKAWAY_FROM_JOB (0x01000000) prevents Chromium's Job Object from killing
+        // jdi-desktop.exe when jdi-native-host.exe exits after chrome.runtime.sendNativeMessage.
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+        let try_breakaway = Command::new(desktop_exe)
+            .arg("--minimized")
+            .current_dir(work_dir)
+            .creation_flags(CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        if try_breakaway.is_ok() {
+            return true;
+        }
+        Command::new(desktop_exe)
+            .arg("--minimized")
+            .current_dir(work_dir)
+            .creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(not(windows))]
+    {
+        Command::new(desktop_exe)
+            .arg("--minimized")
+            .current_dir(work_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
+    }
+}
+
 fn try_launch_desktop_minimized() -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
@@ -269,6 +315,18 @@ fn try_launch_desktop_minimized() -> bool {
     let Some(dir) = exe.parent() else {
         return false;
     };
+
+    // Check optional AppImage / relocated launcher hint file written by NativeMessagingInstaller.
+    let hint_file = dir.join(".jdi-desktop-path");
+    if let Ok(raw) = std::fs::read_to_string(&hint_file) {
+        let target = std::path::PathBuf::from(raw.trim());
+        if target.is_file() {
+            let work_dir = target.parent().unwrap_or(dir);
+            if spawn_detached_desktop(&target, work_dir) {
+                return true;
+            }
+        }
+    }
 
     #[cfg(windows)]
     let candidates = ["JustDownIt.exe", "jdi-desktop.exe"];
@@ -278,16 +336,7 @@ fn try_launch_desktop_minimized() -> bool {
     for name in candidates {
         let desktop_exe = dir.join(name);
         if desktop_exe.is_file() {
-            // Detach stdio completely so the GUI process NEVER inherits the browser's
-            // Native Messaging stdout/stdin pipes (which would corrupt framing and block EOF).
-            return Command::new(&desktop_exe)
-                .arg("--minimized")
-                .current_dir(dir)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .is_ok();
+            return spawn_detached_desktop(&desktop_exe, dir);
         }
     }
     false

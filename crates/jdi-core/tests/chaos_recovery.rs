@@ -253,3 +253,42 @@ fn test_phase5_release_asset_naming_and_checksum_manifest_contract() {
         assert!(parsed.contains_key(n));
     }
 }
+
+/// Regression test: local `.torrent` file paths (both Windows and POSIX style) must be
+/// accepted by `DownloadEngine::enqueue` as `DownloadProtocol::Torrent` rather than failing
+/// `Url::parse`.
+#[tokio::test]
+async fn test_local_torrent_file_path_enqueues_as_torrent_protocol() {
+    use jdi_core::models::DownloadProtocol;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = SqliteDatabase::open(&dir.path().join("torrent_enqueue.db")).unwrap();
+    db.migrate().await.unwrap();
+    let repo = Arc::new(SqliteDownloadRepository::new(db));
+    let platform = Arc::new(OsPlatformServices::new(dir.path().to_path_buf()));
+    let dl_dir = dir.path().join("downloads");
+    tokio::fs::create_dir_all(&dl_dir).await.unwrap();
+
+    let torrent_file = dir.path().join("ubuntu-24.04.iso.torrent");
+    tokio::fs::write(&torrent_file, b"d8:announce0:e")
+        .await
+        .unwrap();
+
+    let engine = Arc::new(DownloadEngine::new(
+        repo,
+        platform,
+        PortableSettings::default(),
+    ));
+    let item = engine
+        .enqueue(DownloadRequest {
+            url: torrent_file.to_string_lossy().into_owned(),
+            save_directory: dl_dir.to_string_lossy().into_owned(),
+            auto_start: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(item.protocol, DownloadProtocol::Torrent);
+    assert_eq!(item.filename, "ubuntu-24.04.iso.torrent");
+}

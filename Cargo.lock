@@ -3456,6 +3456,7 @@ version = "1.0.0"
 dependencies = [
  "arboard",
  "chrono",
+ "gtk",
  "iced",
  "jdi-core",
  "jdi-data",

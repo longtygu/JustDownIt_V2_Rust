@@ -105,16 +105,18 @@ impl DesktopBackend {
             settings.clone(),
         ));
 
-        let ffmpeg_opt = paths.ffmpeg_path().is_file().then(|| paths.ffmpeg_path());
+        // Always pass the managed bin/ffmpeg path; YtDlpMediaEngine & PostProcessor check `.exists()`
+        // dynamically at execution time so newly downloaded FFmpeg works immediately without restart.
+        let ffmpeg_managed = Some(paths.ffmpeg_path());
         let media_engine = Arc::new(YtDlpMediaEngine::new(
             paths.yt_dlp_path(),
-            ffmpeg_opt.clone(),
+            ffmpeg_managed.clone(),
             paths.base_dir().join("tmp"),
         ));
         let post_processor = Arc::new(PostProcessor::with_hooks(
             Arc::new(TokioProcessRunner),
             None,
-            ffmpeg_opt,
+            ffmpeg_managed,
         ));
         engine.set_media_engine(media_engine.clone());
         engine.set_post_processor(post_processor.clone());
@@ -225,6 +227,31 @@ impl DesktopBackend {
         Ok(te)
     }
 
+    pub async fn ensure_torrent_ready_for_url(
+        &self,
+        url: &str,
+        settings: &PortableSettings,
+    ) -> Result<()> {
+        let lower = url.trim().to_ascii_lowercase();
+        if lower.starts_with("magnet:") || lower.ends_with(".torrent") {
+            let _ = self.ensure_torrent_engine(settings).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn ensure_torrent_ready_for_item(
+        &self,
+        download_id: &str,
+        settings: &PortableSettings,
+    ) -> Result<()> {
+        if let Ok(Some(item)) = self.download_repo.get_by_id(download_id).await {
+            if item.protocol == jdi_core::models::DownloadProtocol::Torrent {
+                let _ = self.ensure_torrent_engine(settings).await?;
+            }
+        }
+        Ok(())
+    }
+
     pub async fn apply_settings(&self, settings: &PortableSettings) -> Result<()> {
         self.settings_store.save(settings).await?;
         self.engine.update_settings(settings.clone());
@@ -233,7 +260,20 @@ impl DesktopBackend {
         self.ipc_bridge.update_settings(settings.clone());
         self.remote_web.update_settings(settings.clone());
 
-        if let Ok(exe) = std::env::current_exe() {
+        let autostart_exe = {
+            #[cfg(target_os = "linux")]
+            {
+                std::env::var_os("APPIMAGE")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+                    .or_else(|| std::env::current_exe().ok())
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                std::env::current_exe().ok()
+            }
+        };
+        if let Some(exe) = autostart_exe {
             let _ = jdi_platform::os_integration::set_autostart(settings.start_with_windows, &exe);
         }
 

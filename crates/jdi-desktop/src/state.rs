@@ -521,6 +521,7 @@ pub struct JustDownItApp {
     pub browser_dl_rx: Option<broadcast::Receiver<BrowserDownloadInterceptedEvent>>,
     pub browser_media_rx: Option<broadcast::Receiver<BrowserMediaDownloadRequestedEvent>>,
     pub queue_done_rx: Option<broadcast::Receiver<QueueCompletedEvent>>,
+    pub show_main_rx: Option<broadcast::Receiver<()>>,
 
     // Live data & snapshots
     pub downloads: Vec<DownloadItem>,
@@ -549,6 +550,14 @@ pub struct JustDownItApp {
     // Clipboard monitor state
     pub tick_counter: u64,
     pub last_clipboard_text: String,
+    pub clipboard: Option<arboard::Clipboard>,
+
+    // Raw text buffers for numeric Settings inputs (allows clearing/backspacing cleanly)
+    pub draft_max_conn_text: String,
+    pub draft_max_concurrent_text: String,
+    pub draft_global_limit_text: String,
+    pub draft_ram_cap_text: String,
+    pub draft_remote_port_text: String,
 
     // Dialog & Secondary Window states
     pub settings_tab: SettingsTab,
@@ -585,6 +594,7 @@ impl JustDownItApp {
             browser_dl_rx: None,
             browser_media_rx: None,
             queue_done_rx: None,
+            show_main_rx: None,
             downloads: Vec::new(),
             live_snapshots: HashMap::new(),
             queues: Vec::new(),
@@ -607,6 +617,12 @@ impl JustDownItApp {
             browser_install_summary: String::new(),
             tick_counter: 0,
             last_clipboard_text: String::new(),
+            clipboard: arboard::Clipboard::new().ok(),
+            draft_max_conn_text: settings.default_max_connections.to_string(),
+            draft_max_concurrent_text: settings.max_concurrent_downloads.to_string(),
+            draft_global_limit_text: (settings.global_speed_limit_bps / 1024).to_string(),
+            draft_ram_cap_text: settings.max_write_buffer_ram_mb.to_string(),
+            draft_remote_port_text: settings.remote_web_api_port.to_string(),
             settings_tab: SettingsTab::General,
             theme_category_filter: ThemeCategoryFilter::All,
             add_form: AddDownloadForm {
@@ -691,6 +707,11 @@ impl JustDownItApp {
             start_minimized: true,
             initial_urls: Vec::new(),
         };
+        let draft_max_conn_text = settings.default_max_connections.to_string();
+        let draft_max_concurrent_text = settings.max_concurrent_downloads.to_string();
+        let draft_global_limit_text = (settings.global_speed_limit_bps / 1024).to_string();
+        let draft_ram_cap_text = settings.max_write_buffer_ram_mb.to_string();
+        let draft_remote_port_text = settings.remote_web_api_port.to_string();
         Self {
             boot,
             backend: None,
@@ -703,6 +724,7 @@ impl JustDownItApp {
             browser_dl_rx: None,
             browser_media_rx: None,
             queue_done_rx: None,
+            show_main_rx: None,
             downloads: Vec::new(),
             live_snapshots: HashMap::new(),
             queues: Vec::new(),
@@ -725,6 +747,12 @@ impl JustDownItApp {
             browser_install_summary: String::new(),
             tick_counter: 0,
             last_clipboard_text: String::new(),
+            clipboard: None,
+            draft_max_conn_text,
+            draft_max_concurrent_text,
+            draft_global_limit_text,
+            draft_ram_cap_text,
+            draft_remote_port_text,
             settings_tab: SettingsTab::General,
             theme_category_filter: ThemeCategoryFilter::All,
             add_form: AddDownloadForm::default(),
@@ -943,6 +971,15 @@ impl JustDownItApp {
         self.palette = AppearancePaletteBuilder::from_settings(&self.settings);
     }
 
+    pub fn sync_draft_text_fields(&mut self) {
+        self.draft_max_conn_text = self.draft_settings.default_max_connections.to_string();
+        self.draft_max_concurrent_text = self.draft_settings.max_concurrent_downloads.to_string();
+        self.draft_global_limit_text =
+            (self.draft_settings.global_speed_limit_bps / 1024).to_string();
+        self.draft_ram_cap_text = self.draft_settings.max_write_buffer_ram_mb.to_string();
+        self.draft_remote_port_text = self.draft_settings.remote_web_api_port.to_string();
+    }
+
     fn reload_downloads_task(&self) -> Task<Message> {
         let Some(b) = self.backend.clone() else {
             return Task::none();
@@ -974,11 +1011,13 @@ impl JustDownItApp {
                 Ok((backend, loaded_settings)) => {
                     self.settings = loaded_settings.clone();
                     self.draft_settings = loaded_settings.clone();
+                    self.sync_draft_text_fields();
                     self.refresh_palette_and_loc();
                     self.browser_dl_rx = Some(backend.ipc_bridge.subscribe_download_intercepted());
                     self.browser_media_rx =
                         Some(backend.ipc_bridge.subscribe_media_download_requested());
                     self.queue_done_rx = Some(backend.queue_manager.subscribe_queue_completed());
+                    self.show_main_rx = Some(backend.ipc_bridge.subscribe_show_main());
                     self.backend = Some(Arc::clone(&backend));
 
                     let mut tasks = vec![
@@ -1018,16 +1057,30 @@ impl JustDownItApp {
                         ));
                     }
 
-                    // Enqueue any CLI URLs / magnet links passed at launch.
+                    // Enqueue any CLI URLs / magnet links / local .torrent files passed at launch.
                     for raw_url in self.boot.initial_urls.clone() {
                         let b = Arc::clone(&backend);
+                        let settings_snapshot = loaded_settings.clone();
                         let dir = loaded_settings.default_download_directory.clone();
                         tasks.push(Task::perform(
                             async move {
+                                let _ = b
+                                    .ensure_torrent_ready_for_url(&raw_url, &settings_snapshot)
+                                    .await;
+                                let hint = infer_filename_hint(&raw_url);
+                                let (category, save_directory) = match b
+                                    .categorizer
+                                    .resolve(&hint, &raw_url, &PathBuf::from(&dir))
+                                    .await
+                                {
+                                    Ok(r) => (Some(r.category_name), r.target_directory),
+                                    Err(_) => (None, dir),
+                                };
                                 b.engine
                                     .enqueue(DownloadRequest {
                                         url: raw_url,
-                                        save_directory: dir,
+                                        save_directory,
+                                        category,
                                         auto_start: true,
                                         ..Default::default()
                                     })
@@ -1100,6 +1153,7 @@ impl JustDownItApp {
                             }
                             TrayAction::ResumeAll => {
                                 if let Some(b) = self.backend.clone() {
+                                    let settings_snapshot = self.settings.clone();
                                     let ids: Vec<String> = self
                                         .downloads
                                         .iter()
@@ -1114,6 +1168,12 @@ impl JustDownItApp {
                                     tasks.push(Task::perform(
                                         async move {
                                             for id in ids {
+                                                let _ = b
+                                                    .ensure_torrent_ready_for_item(
+                                                        &id,
+                                                        &settings_snapshot,
+                                                    )
+                                                    .await;
                                                 let _ = b.engine.resume(&id).await;
                                             }
                                             Ok("Resumed paused tasks".to_string())
@@ -1138,6 +1198,7 @@ impl JustDownItApp {
                             }
                             TrayAction::OpenSettings => {
                                 self.draft_settings = self.settings.clone();
+                                self.sync_draft_text_fields();
                                 tasks.push(self.open_or_focus_window(WindowKind::Settings));
                             }
                             TrayAction::Quit => {
@@ -1147,7 +1208,17 @@ impl JustDownItApp {
                     }
                 }
 
-                // 3. Poll Browser Extension IPC events
+                // 3. Poll Browser Extension & Single-Instance IPC events
+                let mut should_show_main = false;
+                if let Some(rx) = &mut self.show_main_rx {
+                    while rx.try_recv().is_ok() {
+                        should_show_main = true;
+                    }
+                }
+                if should_show_main {
+                    tasks.push(self.open_or_focus_window(WindowKind::Main));
+                }
+
                 let mut dl_ev = None;
                 if let Some(rx) = &mut self.browser_dl_rx {
                     if let Ok(ev) = rx.try_recv() {
@@ -1222,7 +1293,10 @@ impl JustDownItApp {
 
                 // 5. Clipboard URL Monitor (every ~1.5s = 6 ticks)
                 if self.settings.enable_clipboard_monitor && self.tick_counter.is_multiple_of(6) {
-                    if let Ok(mut cb) = arboard::Clipboard::new() {
+                    if self.clipboard.is_none() {
+                        self.clipboard = arboard::Clipboard::new().ok();
+                    }
+                    if let Some(cb) = self.clipboard.as_mut() {
                         if let Ok(text) = cb.get_text() {
                             if !text.is_empty() && text != self.last_clipboard_text {
                                 self.last_clipboard_text = text.clone();
@@ -1250,6 +1324,7 @@ impl JustDownItApp {
             Message::OpenWindow(kind) => {
                 if kind == WindowKind::Settings {
                     self.draft_settings = self.settings.clone();
+                    self.sync_draft_text_fields();
                 } else if let WindowKind::RefreshAddress(ref id) = kind {
                     self.refresh_form.download_id = id.clone();
                     if let Some(dl) = self.downloads.iter().find(|d| d.id == *id) {
@@ -1436,8 +1511,12 @@ impl JustDownItApp {
                 let Some(b) = self.backend.clone() else {
                     return Task::none();
                 };
+                let settings_snapshot = self.settings.clone();
                 Task::perform(
                     async move {
+                        let _ = b
+                            .ensure_torrent_ready_for_item(&id, &settings_snapshot)
+                            .await;
                         b.engine
                             .resume(&id)
                             .await
@@ -1501,10 +1580,14 @@ impl JustDownItApp {
                 let Some(b) = self.backend.clone() else {
                     return Task::none();
                 };
+                let settings_snapshot = self.settings.clone();
                 let ids: Vec<String> = self.checked_ids.iter().cloned().collect();
                 Task::perform(
                     async move {
                         for id in ids {
+                            let _ = b
+                                .ensure_torrent_ready_for_item(&id, &settings_snapshot)
+                                .await;
                             let _ = b.engine.resume(&id).await;
                         }
                         Ok("Started selected tasks".to_string())
@@ -1592,7 +1675,10 @@ impl JustDownItApp {
             }
             Message::CopyDownloadUrl(id) => {
                 if let Some(d) = self.downloads.iter().find(|d| d.id == id) {
-                    if let Ok(mut cb) = arboard::Clipboard::new() {
+                    if self.clipboard.is_none() {
+                        self.clipboard = arboard::Clipboard::new().ok();
+                    }
+                    if let Some(cb) = self.clipboard.as_mut() {
                         let _ = cb.set_text(d.url.clone());
                         self.last_clipboard_text = d.url.clone();
                         self.status_banner = Some("Copied URL to clipboard".to_string());
@@ -1695,6 +1781,7 @@ impl JustDownItApp {
             Message::SetPerformanceMode(mode) => {
                 self.settings.apply_performance_mode(mode);
                 self.draft_settings.apply_performance_mode(mode);
+                self.sync_draft_text_fields();
                 if let Some(b) = self.backend.clone() {
                     let s = self.settings.clone();
                     return Task::perform(
@@ -1826,14 +1913,18 @@ impl JustDownItApp {
                     None
                 };
 
-                let req = DownloadRequest {
+                let default_root = self.settings.default_download_directory.clone();
+                let custom_save_dir = self.add_form.save_dir.trim().to_string();
+                let user_customized_dir =
+                    !custom_save_dir.is_empty() && custom_save_dir != default_root;
+                let mut req = DownloadRequest {
                     url,
                     filename: (!self.add_form.filename.trim().is_empty())
                         .then(|| self.add_form.filename.trim().to_string()),
-                    save_directory: if self.add_form.save_dir.trim().is_empty() {
-                        self.settings.default_download_directory.clone()
+                    save_directory: if custom_save_dir.is_empty() {
+                        default_root.clone()
                     } else {
-                        self.add_form.save_dir.trim().to_string()
+                        custom_save_dir
                     },
                     queue_id: Some(if self.add_form.queue_id.trim().is_empty() {
                         "main".to_string()
@@ -1860,9 +1951,27 @@ impl JustDownItApp {
 
                 self.add_form.url.clear();
                 self.add_form.filename.clear();
+                let settings_snapshot = self.settings.clone();
                 let close_task = self.close_window_kind(&WindowKind::AddDownload);
                 let run_task = Task::perform(
                     async move {
+                        let _ = b
+                            .ensure_torrent_ready_for_url(&req.url, &settings_snapshot)
+                            .await;
+                        let hint = req
+                            .filename
+                            .clone()
+                            .unwrap_or_else(|| infer_filename_hint(&req.url));
+                        if let Ok(resolved) = b
+                            .categorizer
+                            .resolve(&hint, &req.url, &PathBuf::from(&default_root))
+                            .await
+                        {
+                            req.category = Some(resolved.category_name);
+                            if !user_customized_dir {
+                                req.save_directory = resolved.target_directory;
+                            }
+                        }
                         b.engine
                             .enqueue(req)
                             .await
@@ -1899,21 +2008,44 @@ impl JustDownItApp {
                 let Some(b) = self.backend.clone() else {
                     return Task::none();
                 };
-                let save_dir = if self.batch_form.save_dir.trim().is_empty() {
-                    self.settings.default_download_directory.clone()
+                let default_root = self.settings.default_download_directory.clone();
+                let custom_save_dir = self.batch_form.save_dir.trim().to_string();
+                let user_customized_dir =
+                    !custom_save_dir.is_empty() && custom_save_dir != default_root;
+                let save_dir = if custom_save_dir.is_empty() {
+                    default_root.clone()
                 } else {
-                    self.batch_form.save_dir.trim().to_string()
+                    custom_save_dir
                 };
+                let settings_snapshot = self.settings.clone();
                 let count = urls.len();
                 let close_task = self.close_window_kind(&WindowKind::BatchDownload);
                 let run_task = Task::perform(
                     async move {
                         for u in urls {
+                            let _ = b.ensure_torrent_ready_for_url(&u, &settings_snapshot).await;
+                            let hint = infer_filename_hint(&u);
+                            let (category, target_dir) = match b
+                                .categorizer
+                                .resolve(&hint, &u, &PathBuf::from(&default_root))
+                                .await
+                            {
+                                Ok(r) => (
+                                    Some(r.category_name),
+                                    if user_customized_dir {
+                                        save_dir.clone()
+                                    } else {
+                                        r.target_directory
+                                    },
+                                ),
+                                Err(_) => (None, save_dir.clone()),
+                            };
                             let _ = b
                                 .engine
                                 .enqueue(DownloadRequest {
                                     url: u,
-                                    save_directory: save_dir.clone(),
+                                    save_directory: target_dir,
+                                    category,
                                     auto_start: true,
                                     ..Default::default()
                                 })
@@ -2698,24 +2830,28 @@ impl JustDownItApp {
                 Task::none()
             }
             Message::SettingsMaxConnChanged(v) => {
+                self.draft_max_conn_text = v.clone();
                 if let Ok(n) = v.trim().parse::<i32>() {
                     self.draft_settings.default_max_connections = n.clamp(1, 32);
                 }
                 Task::none()
             }
             Message::SettingsMaxConcurrentChanged(v) => {
+                self.draft_max_concurrent_text = v.clone();
                 if let Ok(n) = v.trim().parse::<i32>() {
                     self.draft_settings.max_concurrent_downloads = n.clamp(1, 16);
                 }
                 Task::none()
             }
             Message::SettingsGlobalLimitChanged(v) => {
+                self.draft_global_limit_text = v.clone();
                 if let Ok(kbps) = v.trim().parse::<i64>() {
                     self.draft_settings.global_speed_limit_bps = kbps.max(0) * 1024;
                 }
                 Task::none()
             }
             Message::SettingsRamCapChanged(v) => {
+                self.draft_ram_cap_text = v.clone();
                 if let Ok(mb) = v.trim().parse::<i32>() {
                     self.draft_settings.max_write_buffer_ram_mb = mb.clamp(16, 1024);
                 }
@@ -2742,6 +2878,7 @@ impl JustDownItApp {
                 Task::none()
             }
             Message::SettingsRemoteWebPortChanged(v) => {
+                self.draft_remote_port_text = v.clone();
                 if let Ok(p) = v.trim().parse::<u16>() {
                     self.draft_settings.remote_web_api_port = p;
                 }
@@ -2932,6 +3069,7 @@ impl JustDownItApp {
             }
             Message::SettingsSave => {
                 self.settings = self.draft_settings.clone();
+                self.sync_draft_text_fields();
                 self.refresh_palette_and_loc();
                 let mut tasks = Vec::new();
                 if self.settings.enable_mini_widget {
@@ -3004,4 +3142,21 @@ impl JustDownItApp {
             })
             .collect()
     }
+}
+
+fn infer_filename_hint(url: &str) -> String {
+    let trimmed = url.trim();
+    if let Ok(parsed) = url::Url::parse(trimmed) {
+        if let Some(seg) = parsed
+            .path_segments()
+            .and_then(|mut s| s.rfind(|part| !part.is_empty()))
+        {
+            return seg.to_string();
+        }
+    }
+    std::path::Path::new(trimmed)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_string()
 }

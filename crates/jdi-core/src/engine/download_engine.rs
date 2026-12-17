@@ -185,19 +185,39 @@ impl DownloadEngine {
         let settings = self.settings.read().clone();
         let req = SiteRulesService::new(settings.clone()).apply_rule(req);
         let raw_url = req.url.trim();
-        let parsed = url::Url::parse(raw_url)
-            .map_err(|e| CoreError::InvalidArgument(format!("invalid download URL: {e}")))?;
+        let is_local_torrent = {
+            let p = Path::new(raw_url);
+            raw_url.to_ascii_lowercase().ends_with(".torrent") && p.is_file()
+        };
 
-        let protocol = match parsed.scheme().to_ascii_lowercase().as_str() {
-            "http" | "https" => DownloadProtocol::Http,
-            "ftp" | "ftps" => DownloadProtocol::Ftp,
-            "sftp" => DownloadProtocol::Sftp,
-            "magnet" => DownloadProtocol::Torrent,
-            other => {
-                return Err(CoreError::InvalidArgument(format!(
-                    "unsupported URL scheme: {other}"
-                )));
-            }
+        let (protocol, fallback_name) = if is_local_torrent {
+            let fname = Path::new(raw_url)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(sanitize_filename)
+                .unwrap_or_else(|| "torrent.torrent".to_string());
+            (DownloadProtocol::Torrent, fname)
+        } else {
+            let parsed = url::Url::parse(raw_url)
+                .map_err(|e| CoreError::InvalidArgument(format!("invalid download URL: {e}")))?;
+            let proto = match parsed.scheme().to_ascii_lowercase().as_str() {
+                "http" | "https" => DownloadProtocol::Http,
+                "ftp" | "ftps" => DownloadProtocol::Ftp,
+                "sftp" => DownloadProtocol::Sftp,
+                "magnet" => DownloadProtocol::Torrent,
+                other => {
+                    return Err(CoreError::InvalidArgument(format!(
+                        "unsupported URL scheme: {other}"
+                    )));
+                }
+            };
+            let fname = parsed
+                .path_segments()
+                .and_then(|mut s| s.next_back())
+                .filter(|s| !s.is_empty())
+                .map(sanitize_filename)
+                .unwrap_or_else(|| "download.bin".to_string());
+            (proto, fname)
         };
 
         let save_dir = if req.save_directory.trim().is_empty() {
@@ -211,14 +231,7 @@ impl DownloadEngine {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .map(sanitize_filename)
-            .unwrap_or_else(|| {
-                parsed
-                    .path_segments()
-                    .and_then(|mut s| s.next_back())
-                    .filter(|s| !s.is_empty())
-                    .map(sanitize_filename)
-                    .unwrap_or_else(|| "download.bin".to_string())
-            });
+            .unwrap_or(fallback_name);
 
         let id = format!("dl_{}", &Uuid::new_v4().simple().to_string()[..12]);
         let (final_path, temp_path, suggested_name) = self

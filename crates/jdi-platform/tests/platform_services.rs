@@ -182,6 +182,38 @@ fn test_portable_mode_detection_prevents_linux_bin_pollution_and_respects_flags(
         true,
         TargetOsKind::Linux
     ));
+
+    // Windows per-user Inno Setup install (writable, but has `installed.flag` or `unins000.exe`) -> NOT portable!
+    let win_installed = tempfile::tempdir().unwrap();
+    std::fs::write(win_installed.path().join("installed.flag"), b"1").unwrap();
+    assert!(!evaluate_portable_mode(
+        win_installed.path(),
+        true,
+        TargetOsKind::Windows
+    ));
+    let win_unins = tempfile::tempdir().unwrap();
+    std::fs::write(win_unins.path().join("unins000.exe"), b"").unwrap();
+    assert!(!evaluate_portable_mode(
+        win_unins.path(),
+        true,
+        TargetOsKind::Windows
+    ));
+
+    // macOS `.app` bundle keeps portable data OUTSIDE the signed `.app` bundle (`<parent>/JustDownIt-Data`).
+    let mac_root = tempfile::tempdir().unwrap();
+    let mac_bin = mac_root
+        .path()
+        .join("JustDownIt V2.app")
+        .join("Contents")
+        .join("MacOS");
+    std::fs::create_dir_all(&mac_bin).unwrap();
+    assert!(!evaluate_portable_mode(&mac_bin, true, TargetOsKind::MacOs));
+    std::fs::write(mac_root.path().join("portable.flag"), b"1").unwrap();
+    assert!(evaluate_portable_mode(&mac_bin, true, TargetOsKind::MacOs));
+    assert_eq!(
+        jdi_platform::paths::resolve_portable_base_dir(&mac_bin, TargetOsKind::MacOs),
+        mac_root.path().join("JustDownIt-Data")
+    );
 }
 
 #[test]

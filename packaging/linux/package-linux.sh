@@ -9,7 +9,7 @@ TARGET_BIN="$REPO_ROOT/target/release"
 
 mkdir -p "$DIST_DIR"
 
-if [[ ! -f "$TARGET_BIN/jdi-desktop" || ! -f "$TARGET_BIN/jdi-native-host" ]]; then
+if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
   echo "Building Linux release binaries..."
   (cd "$REPO_ROOT" && cargo build --release -p jdi-desktop -p jdi-native-host)
 fi
@@ -36,14 +36,14 @@ if command -v dpkg-deb >/dev/null 2>&1; then
            "$DEB_STAGE/usr/bin" \
            "$DEB_STAGE/usr/share/justdownit" \
            "$DEB_STAGE/usr/share/applications" \
-           "$DEB_STAGE/usr/share/icons/hicolor/256x256/apps"
+           "$DEB_STAGE/usr/share/icons/hicolor/512x512/apps"
 
   cp "$TARGET_BIN/jdi-desktop" "$DEB_STAGE/usr/bin/jdi-desktop"
   cp "$TARGET_BIN/jdi-native-host" "$DEB_STAGE/usr/bin/jdi-native-host"
   chmod 755 "$DEB_STAGE/usr/bin/jdi-desktop" "$DEB_STAGE/usr/bin/jdi-native-host"
   cp -R "$REPO_ROOT/extension" "$DEB_STAGE/usr/share/justdownit/extension"
   cp "$SCRIPT_DIR/justdownit-v2.desktop" "$DEB_STAGE/usr/share/applications/justdownit-v2.desktop"
-  cp "$REPO_ROOT/assets/AppIconSource.png" "$DEB_STAGE/usr/share/icons/hicolor/256x256/apps/justdownit-v2.png"
+  cp "$REPO_ROOT/assets/AppIconSource.png" "$DEB_STAGE/usr/share/icons/hicolor/512x512/apps/justdownit-v2.png"
 
   cat > "$DEB_STAGE/DEBIAN/control" <<EOF
 Package: justdownit-v2
@@ -52,7 +52,7 @@ Section: net
 Priority: optional
 Architecture: amd64
 Maintainer: longtygu <https://github.com/longtygu/JustDownIt_V2_Rust>
-Depends: libc6, libgtk-3-0, libdbus-1-3, libxkbcommon0
+Depends: libc6, libgtk-3-0, libdbus-1-3, libxkbcommon0, libxdo3, libayatana-appindicator3-1 | libappindicator3-1
 Description: JustDownIt V2 — High-Speed Multi-Platform Rust Download Manager
  Adaptive multi-segment HTTP/FTP/SFTP, BitTorrent, yt-dlp media, and browser
  integration built in Pure Rust.
@@ -67,14 +67,14 @@ fi
 if command -v appimagetool >/dev/null 2>&1; then
   APPDIR="$DIST_DIR/JustDownIt.AppDir"
   rm -rf "$APPDIR"
-  mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/share/applications" "$APPDIR/usr/share/icons/hicolor/256x256/apps"
+  mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/share/justdownit" "$APPDIR/usr/share/applications" "$APPDIR/usr/share/icons/hicolor/512x512/apps"
 
   cp "$TARGET_BIN/jdi-desktop" "$APPDIR/usr/bin/jdi-desktop"
   cp "$TARGET_BIN/jdi-native-host" "$APPDIR/usr/bin/jdi-native-host"
   chmod 755 "$APPDIR/usr/bin/jdi-desktop" "$APPDIR/usr/bin/jdi-native-host"
-  cp -R "$REPO_ROOT/extension" "$APPDIR/usr/bin/extension"
+  cp -R "$REPO_ROOT/extension" "$APPDIR/usr/share/justdownit/extension"
   cp "$REPO_ROOT/assets/AppIconSource.png" "$APPDIR/justdownit-v2.png"
-  cp "$REPO_ROOT/assets/AppIconSource.png" "$APPDIR/usr/share/icons/hicolor/256x256/apps/justdownit-v2.png"
+  cp "$REPO_ROOT/assets/AppIconSource.png" "$APPDIR/usr/share/icons/hicolor/512x512/apps/justdownit-v2.png"
   sed 's|Exec=/usr/bin/jdi-desktop|Exec=jdi-desktop|g' "$SCRIPT_DIR/justdownit-v2.desktop" > "$APPDIR/justdownit-v2.desktop"
   cp "$APPDIR/justdownit-v2.desktop" "$APPDIR/usr/share/applications/justdownit-v2.desktop"
 

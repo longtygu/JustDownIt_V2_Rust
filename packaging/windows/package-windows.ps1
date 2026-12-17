@@ -57,7 +57,7 @@ if (-not $SkipInstaller) {
         if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
         Write-Host "Created Inno Setup installer in $DistDir" -ForegroundColor Green
     } else {
-        Write-Warning "Inno Setup 6 (iscc.exe) not found; skipped .exe installer generation."
+        throw "Inno Setup 6 (iscc.exe) not found. Install Inno Setup 6 or pass -SkipInstaller explicitly."
     }
 }
 

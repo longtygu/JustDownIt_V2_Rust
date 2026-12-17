@@ -75,7 +75,8 @@ async fn test_local_ipc_and_loopback_http_bridge_enforce_strict_origin_host_and_
         .await
         .expect("loopback HTTP bridge should bind an ephemeral port");
 
-    // 1. OS Local IPC roundtrip (`ping` -> `pong`).
+    // 1. OS Local IPC roundtrip (`ping` -> `pong` and `show_main` single-instance wake).
+    let mut show_main_rx = server.subscribe_show_main();
     let mut client = LocalIpcClient::connect(&endpoint).await.unwrap();
     write_frame(&mut client, r#"{"type":"ping","requestId":"p1"}"#)
         .await
@@ -84,6 +85,16 @@ async fn test_local_ipc_and_loopback_http_bridge_enforce_strict_origin_host_and_
         serde_json::from_str(&read_frame(&mut client).await.unwrap().unwrap()).unwrap();
     assert_eq!(pong["type"], "pong");
     assert_eq!(pong["requestId"], "p1");
+
+    let mut wake_client = LocalIpcClient::connect(&endpoint).await.unwrap();
+    write_frame(&mut wake_client, r#"{"type":"show_main","requestId":"w1"}"#)
+        .await
+        .unwrap();
+    let wake_ack: Value =
+        serde_json::from_str(&read_frame(&mut wake_client).await.unwrap().unwrap()).unwrap();
+    assert_eq!(wake_ack["type"], "ack");
+    assert_eq!(wake_ack["ok"], true);
+    assert!(show_main_rx.try_recv().is_ok());
 
     // 2. Strict Origin & Host allowlist checks (C1).
     assert!(!is_allowed_extension_origin(None));

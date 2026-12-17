@@ -43,6 +43,7 @@ struct IpcProcessor {
     media_sniffed_tx: broadcast::Sender<SniffedMediaIpcPayload>,
     download_intercepted_tx: broadcast::Sender<BrowserDownloadInterceptedEvent>,
     media_download_tx: broadcast::Sender<BrowserMediaDownloadRequestedEvent>,
+    show_main_tx: broadcast::Sender<()>,
 }
 
 impl IpcProcessor {
@@ -84,6 +85,18 @@ impl IpcProcessor {
                     "extensionVersion": ver
                 })
                 .to_string()
+            }
+
+            "show_main" => {
+                let _ = self.show_main_tx.send(());
+                serde_json::to_string(&IpcAckPayload {
+                    msg_type: "ack".into(),
+                    request_id: envelope.request_id,
+                    ok: true,
+                    download_id: None,
+                    message: Some("Focusing main window.".into()),
+                })
+                .unwrap_or_default()
             }
 
             "get_config" => {
@@ -357,6 +370,7 @@ impl LocalIpcBridgeServer {
         let (media_sniffed_tx, _) = broadcast::channel(64);
         let (download_intercepted_tx, _) = broadcast::channel(64);
         let (media_download_tx, _) = broadcast::channel(64);
+        let (show_main_tx, _) = broadcast::channel(16);
 
         Self {
             endpoint: effective_ep,
@@ -371,6 +385,7 @@ impl LocalIpcBridgeServer {
                 media_sniffed_tx,
                 download_intercepted_tx,
                 media_download_tx,
+                show_main_tx,
             }),
             running: AsyncMutex::new(None),
         }
@@ -411,6 +426,10 @@ impl LocalIpcBridgeServer {
         &self,
     ) -> broadcast::Receiver<BrowserMediaDownloadRequestedEvent> {
         self.processor.media_download_tx.subscribe()
+    }
+
+    pub fn subscribe_show_main(&self) -> broadcast::Receiver<()> {
+        self.processor.show_main_tx.subscribe()
     }
 
     pub async fn is_running(&self) -> bool {

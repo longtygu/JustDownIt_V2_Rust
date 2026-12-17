@@ -39,5 +39,10 @@
   "action": {
     "default_popup": "popup.html",
     "default_title": "JustDownIt"
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "justdownit@justdownit.local"
+    }
   }
 }

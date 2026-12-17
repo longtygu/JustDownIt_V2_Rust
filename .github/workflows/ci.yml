@@ -54,3 +54,12 @@ jobs:
 
       - name: Run workspace tests
         run: cargo test --workspace
+
+  security-and-licenses:
+    name: Cargo Deny (Advisories, Licenses, Bans)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check licenses bans sources

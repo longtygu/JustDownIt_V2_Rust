@@ -15,7 +15,7 @@ else
   TARGET_BIN="$REPO_ROOT/target/release"
 fi
 
-if [[ ! -f "$TARGET_BIN/jdi-desktop" || ! -f "$TARGET_BIN/jdi-native-host" ]]; then
+if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
   echo "Building macOS release binaries (${RUST_TARGET:-host})..."
   if [[ -n "$RUST_TARGET" ]]; then
     (cd "$REPO_ROOT" && cargo build --release --target "$RUST_TARGET" -p jdi-desktop -p jdi-native-host)
@@ -33,7 +33,7 @@ mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 cp "$TARGET_BIN/jdi-desktop" "$APP_BUNDLE/Contents/MacOS/jdi-desktop"
 cp "$TARGET_BIN/jdi-native-host" "$APP_BUNDLE/Contents/MacOS/jdi-native-host"
 chmod 755 "$APP_BUNDLE/Contents/MacOS/jdi-desktop" "$APP_BUNDLE/Contents/MacOS/jdi-native-host"
-cp -R "$REPO_ROOT/extension" "$APP_BUNDLE/Contents/MacOS/extension"
+cp -R "$REPO_ROOT/extension" "$APP_BUNDLE/Contents/Resources/extension"
 cp "$REPO_ROOT/LICENSE" "$APP_BUNDLE/Contents/Resources/LICENSE"
 
 sed "s/__VERSION__/${VERSION}/g" "$SCRIPT_DIR/Info.plist" > "$APP_BUNDLE/Contents/Info.plist"
@@ -52,8 +52,10 @@ if command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
   rm -rf "$ICONSET"
 fi
 
-# Ad-hoc sign so Apple Silicon Gatekeeper accepts the local bundle without commercial certs.
-codesign --force --deep --sign - "$APP_BUNDLE"
+# Ad-hoc sign inside-out (helper first, then bundle) without deprecated --deep so Apple Silicon accepts it.
+xattr -cr "$APP_BUNDLE"
+codesign --force --sign - "$APP_BUNDLE/Contents/MacOS/jdi-native-host"
+codesign --force --sign - "$APP_BUNDLE"
 ln -s /Applications "$DMG_STAGE/Applications"
 
 DMG_OUT="$DIST_DIR/JustDownIt-V2-v${VERSION}-macos-${ARCH_LABEL}.dmg"

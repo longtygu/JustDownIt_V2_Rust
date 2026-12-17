@@ -265,7 +265,10 @@ impl GitHubAppUpdater {
             })
             .unwrap_or_default();
 
-        let prefer_installer = !is_dir_writable(&self.install_dir);
+        let has_installer_marker = self.install_dir.join("installed.flag").is_file()
+            || self.install_dir.join("unins000.exe").is_file()
+            || self.install_dir.join("unins000.dat").is_file();
+        let prefer_installer = has_installer_marker || !is_dir_writable(&self.install_dir);
         let selected = select_release_asset(&assets, TargetOs::current(), prefer_installer)
             .filter(|a| self.validate_release_url(&a.download_url).is_ok());
 

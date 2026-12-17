@@ -259,6 +259,31 @@ fn test_format_helpers_and_headless_ui_filtering_state() {
     assert_eq!(app.filtered_presets().len(), 15);
 }
 
+#[test]
+fn test_settings_numeric_inputs_allow_clearing_and_clamp_on_save() {
+    let mut app = JustDownItApp::new_headless(PortableSettings::default());
+    assert_eq!(app.draft_max_conn_text, "16");
+
+    // Backspacing to empty string MUST be preserved in the raw text buffer instead of snapping back.
+    let _ = app.update(Message::SettingsMaxConnChanged(String::new()));
+    assert_eq!(app.draft_max_conn_text, "");
+    assert_eq!(app.draft_settings.default_max_connections, 16);
+
+    // Typing a new valid value updates both text buffer and clamped draft setting.
+    let _ = app.update(Message::SettingsMaxConnChanged("8".into()));
+    assert_eq!(app.draft_max_conn_text, "8");
+    assert_eq!(app.draft_settings.default_max_connections, 8);
+
+    // Out-of-range input is clamped in draft_settings and normalized when saved.
+    let _ = app.update(Message::SettingsMaxConnChanged("99".into()));
+    assert_eq!(app.draft_max_conn_text, "99");
+    assert_eq!(app.draft_settings.default_max_connections, 32);
+
+    let _ = app.update(Message::SettingsSave);
+    assert_eq!(app.settings.default_max_connections, 32);
+    assert_eq!(app.draft_max_conn_text, "32");
+}
+
 #[tokio::test]
 async fn test_desktop_backend_initializes_and_shuts_down_cleanly() {
     let dir = tempfile::tempdir().unwrap();

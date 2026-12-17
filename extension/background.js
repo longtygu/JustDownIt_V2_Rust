@@ -228,7 +228,7 @@ async function sendViaLocalBridge(payload, timeoutMs = 1200) {
   }
 }
 
-function sendNativeDetailed(payload, timeoutMs = 1500) {
+function sendNativeDetailed(payload, timeoutMs = (payload?.type === "ping" ? 1500 : 7000)) {
   const started = Date.now();
   return new Promise((resolve) => {
     let settled = false;
