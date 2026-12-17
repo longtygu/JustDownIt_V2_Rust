@@ -2,7 +2,7 @@
   <img src="assets/AppIconSource.png" width="128" height="128" alt="JustDownIt V2 Logo">
 </p>
 
-<h1 align="center">JustDownIt V2 (Pure Rust)</h1>
+<h1 align="center">JustDownIt V2 (Pure Rust - TEST VERSION)</h1>
 
 <p align="center">
   <b>High-Speed Cross-Platform Download Manager — Windows · Linux · macOS</b><br>
