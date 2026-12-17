@@ -10,9 +10,15 @@ use jdi_core::models::{CategoryRuleType, PostCompletionAction};
 use jdi_core::torrent::engine::{filter_torrent_files, TorrentFileFilter};
 
 use crate::format::{format_bytes, format_size_pair, format_speed, status_label};
-use crate::state::{JustDownItApp, Message, WindowKind};
+use crate::state::{JustDownItApp, LegalDocTab, Message, WindowKind};
 use crate::widgets::speed_graph::SpeedGraphProgram;
 use crate::widgets::titlebar::themed_titlebar;
+
+const APACHE_2_LICENSE_TEXT: &str = include_str!("../../../../LICENSE");
+const NOTICE_TEXT: &str = include_str!("../../../../NOTICE");
+const DISCLAIMER_TEXT: &str = include_str!("../../../../DISCLAIMER.md");
+const PRIVACY_TEXT: &str = include_str!("../../../../PRIVACY.md");
+const THIRD_PARTY_TEXT: &str = include_str!("../../../../THIRD_PARTY_NOTICES.md");
 
 pub fn view<'a>(
     app: &'a JustDownItApp,
@@ -36,6 +42,7 @@ pub fn view<'a>(
         WindowKind::QueueManager => view_queue_manager(app, window_id),
         WindowKind::CategoryRules => view_category_rules(app, window_id),
         WindowKind::Donate => view_donate(app, window_id),
+        WindowKind::LegalNotice => view_legal_notice(app, window_id),
         WindowKind::PowerCountdown => view_power_countdown(app),
         WindowKind::MiniWidget => view_mini_widget(app, window_id),
         WindowKind::DropZone => view_drop_zone(app, window_id),
@@ -449,6 +456,9 @@ fn view_media_download(app: &JustDownItApp, window_id: window::Id) -> Element<'_
         .height(Length::Fill)
         .style(move |_| p.card_container()),
         live_speed_card,
+        text("Legal Notice: Only download media you own or have permission to access (no DRM circumvention).")
+            .size(10.5)
+            .color(p.text_muted),
         row![
             button(text("Minimize to Main").size(11.5))
                 .padding([7, 12])
@@ -809,6 +819,11 @@ fn view_torrent_selection(app: &JustDownItApp, window_id: window::Id) -> Element
         .width(Length::Fill)
         .height(Length::Fill)
         .style(move |_| p.card_container()),
+        text(
+            "Legal Notice: Use BitTorrent strictly for authorized, legal, or open-source content."
+        )
+        .size(10.5)
+        .color(p.text_muted),
         row![
             horizontal_space(),
             button(text("Cancel").size(12))
@@ -1426,5 +1441,95 @@ fn view_drop_zone(app: &JustDownItApp, window_id: window::Id) -> Element<'_, Mes
     .width(Length::Fill)
     .height(Length::Fill)
     .style(move |_| p.card_container())
+    .into()
+}
+
+fn view_legal_notice(app: &JustDownItApp, window_id: window::Id) -> Element<'_, Message> {
+    let p = app.palette;
+    let accepted = app.has_accepted_legal_notice();
+
+    let tab_btn = |label: &'static str, tab: LegalDocTab| {
+        let active = app.legal_tab == tab;
+        button(text(label).size(11.5))
+            .padding([5, 11])
+            .style(move |_, st| p.secondary_button(active, st))
+            .on_press(Message::LegalSelectTab(tab))
+    };
+
+    let tabs_row = row![
+        tab_btn("Disclaimer & Terms", LegalDocTab::Disclaimer),
+        tab_btn("Apache-2.0 License", LegalDocTab::ApacheLicense),
+        tab_btn("Privacy Policy", LegalDocTab::Privacy),
+        tab_btn("NOTICE & Third-Party", LegalDocTab::ThirdPartyNotice),
+    ]
+    .spacing(6);
+
+    let body_text = match app.legal_tab {
+        LegalDocTab::Disclaimer => DISCLAIMER_TEXT.to_string(),
+        LegalDocTab::ApacheLicense => APACHE_2_LICENSE_TEXT.to_string(),
+        LegalDocTab::Privacy => PRIVACY_TEXT.to_string(),
+        LegalDocTab::ThirdPartyNotice => {
+            format!("{NOTICE_TEXT}\n\n================================================================================\n\n{THIRD_PARTY_TEXT}")
+        }
+    };
+
+    let header_note = if accepted {
+        text("You have accepted the JustDownIt V2 Legal Notice & Apache-2.0 Terms (v1.0). You may review any document below at any time.")
+            .size(11.5)
+            .color(p.text_secondary)
+    } else {
+        text("Before using JustDownIt V2, please review and accept the Legal Disclaimer, Privacy Policy, and Apache License 2.0 terms below.")
+            .size(12)
+            .color(p.accent)
+    };
+
+    let footer: Element<'_, Message> = if accepted {
+        row![
+            text("License: Apache-2.0  |  Copyright 2026 Longtygu")
+                .size(11)
+                .color(p.text_muted),
+            horizontal_space(),
+            button(text("Close").size(12.5))
+                .padding([7, 16])
+                .style(move |_, st| p.primary_button(st))
+                .on_press(Message::WindowCloseRequested(window_id)),
+        ]
+        .align_y(Vertical::Center)
+        .into()
+    } else {
+        row![
+            text("Required once on first launch")
+                .size(11)
+                .color(p.text_muted),
+            horizontal_space(),
+            button(text("Decline & Exit").size(12))
+                .padding([7, 14])
+                .style(move |_, st| p.colored_button(p.danger, st))
+                .on_press(Message::LegalDecline),
+            button(text("I Understand & Accept").size(12.5))
+                .padding([7, 18])
+                .style(move |_, st| p.primary_button(st))
+                .on_press(Message::LegalAccept),
+        ]
+        .spacing(8)
+        .align_y(Vertical::Center)
+        .into()
+    };
+
+    column![
+        header_note,
+        tabs_row,
+        container(
+            scrollable(container(text(body_text).size(11.5).color(p.text_primary)).padding([4, 6]))
+                .height(Length::Fill)
+                .style(move |_, st| p.scrollable_style(st))
+        )
+        .padding(10)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(move |_| p.card_container()),
+        footer,
+    ]
+    .spacing(10)
     .into()
 }

@@ -230,6 +230,8 @@ pub struct PortableSettings {
     pub debrid_api_key: String,
     pub enable_aria2_rpc: bool,
     pub enable_mcp_server: bool,
+    /// Tracks which version of the Legal Notice & Apache-2.0 Terms the user accepted (e.g. "1.0").
+    pub accepted_legal_notice_version: String,
 }
 
 impl Default for PortableSettings {
@@ -330,6 +332,7 @@ impl Default for PortableSettings {
             debrid_api_key: String::new(),
             enable_aria2_rpc: false,
             enable_mcp_server: false,
+            accepted_legal_notice_version: String::new(),
         }
     }
 }

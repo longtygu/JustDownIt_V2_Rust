@@ -35,6 +35,10 @@ cp "$TARGET_BIN/jdi-native-host" "$APP_BUNDLE/Contents/MacOS/jdi-native-host"
 chmod 755 "$APP_BUNDLE/Contents/MacOS/jdi-desktop" "$APP_BUNDLE/Contents/MacOS/jdi-native-host"
 cp -R "$REPO_ROOT/extension" "$APP_BUNDLE/Contents/Resources/extension"
 cp "$REPO_ROOT/LICENSE" "$APP_BUNDLE/Contents/Resources/LICENSE"
+cp "$REPO_ROOT/NOTICE" "$APP_BUNDLE/Contents/Resources/NOTICE"
+cp "$REPO_ROOT/DISCLAIMER.md" "$APP_BUNDLE/Contents/Resources/DISCLAIMER.md"
+cp "$REPO_ROOT/PRIVACY.md" "$APP_BUNDLE/Contents/Resources/PRIVACY.md"
+cp "$REPO_ROOT/THIRD_PARTY_NOTICES.md" "$APP_BUNDLE/Contents/Resources/THIRD_PARTY_NOTICES.md"
 
 sed "s/__VERSION__/${VERSION}/g" "$SCRIPT_DIR/Info.plist" > "$APP_BUNDLE/Contents/Info.plist"
 

@@ -1,7 +1,7 @@
 # JustDownIt V2 (Pure Rust)
 
 [![CI](https://github.com/longtygu/JustDownIt_V2_Rust/actions/workflows/ci.yml/badge.svg)](https://github.com/longtygu/JustDownIt_V2_Rust/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
 **JustDownIt V2** is a complete 1:1 Pure-Rust rewrite of JustDownIt engineered simultaneously for **Windows, Linux, and macOS** — built for peak disk & network throughput, ultra-low memory footprint, cross-OS visual parity, and strict memory & security hardening.
 
@@ -86,7 +86,9 @@ xattr -dr com.apple.quarantine "/Applications/JustDownIt V2.app"
 
 ---
 
-## License & Acknowledgements
+## Legal, Privacy & License
 
-Licensed under the [MIT License](LICENSE).
-Selected architectural patterns (Windows `Zone.Identifier` ADS tagging, Stdio MCP/CLI native-host ergonomics, 2-pass target-size media shrinking, SponsorBlock hash-prefix lookup, and Sigstore build provenance attestations) were inspired by the MIT-licensed [Prism Download Manager](https://github.com/FortoGraphy/prism-download-manager).
+- **License**: Licensed under the [Apache License, Version 2.0](LICENSE) (see [NOTICE](NOTICE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
+- **Disclaimer & Acceptable Use**: [DISCLAIMER.md](DISCLAIMER.md) — JustDownIt V2 is a neutral client-side download utility; users are solely responsible for copyright and site ToS compliance.
+- **Privacy Policy**: [PRIVACY.md](PRIVACY.md) — Zero telemetry, zero accounts, local-only browser extension IPC.
+- **Security Policy**: [SECURITY.md](SECURITY.md) — Private vulnerability reporting via GitHub Security Advisories and Sigstore verification.

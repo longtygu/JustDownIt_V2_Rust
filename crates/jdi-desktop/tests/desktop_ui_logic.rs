@@ -372,3 +372,29 @@ async fn test_desktop_backend_initializes_and_shuts_down_cleanly() {
     assert!(!backend.scheduler.is_running());
     assert!(!backend.ipc_bridge.is_running().await);
 }
+
+#[test]
+fn test_first_run_legal_notice_acceptance_and_doc_tab_switching() {
+    use jdi_desktop::state::{LegalDocTab, LEGAL_NOTICE_VERSION};
+
+    let mut app = JustDownItApp::new_headless(PortableSettings::default());
+    assert!(!app.has_accepted_legal_notice());
+    assert_eq!(app.legal_tab, LegalDocTab::Disclaimer);
+
+    let _ = app.update(Message::LegalSelectTab(LegalDocTab::ApacheLicense));
+    assert_eq!(app.legal_tab, LegalDocTab::ApacheLicense);
+
+    let _ = app.update(Message::LegalSelectTab(LegalDocTab::ThirdPartyNotice));
+    assert_eq!(app.legal_tab, LegalDocTab::ThirdPartyNotice);
+
+    let _ = app.update(Message::LegalAccept);
+    assert!(app.has_accepted_legal_notice());
+    assert_eq!(
+        app.settings.accepted_legal_notice_version,
+        LEGAL_NOTICE_VERSION
+    );
+    assert_eq!(
+        app.draft_settings.accepted_legal_notice_version,
+        LEGAL_NOTICE_VERSION
+    );
+}

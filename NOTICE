@@ -1,0 +1,28 @@
+JustDownIt V2 (Pure Rust)
+Copyright 2026 Longtygu
+
+This product includes software developed by Longtygu
+(https://github.com/longtygu/JustDownIt_V2_Rust).
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at:
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+--------------------------------------------------------------------------------
+Third-Party Design Attributions
+--------------------------------------------------------------------------------
+
+Selected architectural patterns (Windows Mark-of-the-Web Zone.Identifier ADS
+tagging, Stdio MCP/CLI ergonomics in the native messaging host, 2-pass
+target-size media compression planning, SponsorBlock hash-prefix lookup, and
+Sigstore build provenance attestations) were inspired by:
+
+  Prism Download Manager
+  Copyright (c) 2026 Jan Sechovec and Prism contributors
+  https://github.com/FortoGraphy/prism-download-manager
+  Licensed under the MIT License.
+
+For complete third-party dependency licenses and external tool notices
+(yt-dlp, FFmpeg), see THIRD_PARTY_NOTICES.md.

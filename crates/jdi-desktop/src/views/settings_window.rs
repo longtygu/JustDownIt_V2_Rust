@@ -6,7 +6,9 @@ use iced::widget::{
 use iced::{window, Element, Length};
 
 use crate::i18n::Language;
-use crate::state::{JustDownItApp, Message, SettingsTab, ThemeCategoryFilter, WindowKind};
+use crate::state::{
+    JustDownItApp, LegalDocTab, Message, SettingsTab, ThemeCategoryFilter, WindowKind,
+};
 use crate::theme::{AppearancePaletteBuilder, BUILT_IN_PRESETS};
 use crate::widgets::titlebar::themed_titlebar;
 
@@ -857,8 +859,9 @@ fn tab_diagnostics(app: &JustDownItApp) -> Element<'_, Message> {
 
 fn tab_about(app: &JustDownItApp) -> Element<'_, Message> {
     let p = app.palette;
+    let accepted = app.has_accepted_legal_notice();
 
-    container(
+    let about_card = container(
         column![
             text(format!("JustDownIt V2 — v{}", env!("CARGO_PKG_VERSION")))
                 .size(18)
@@ -866,7 +869,7 @@ fn tab_about(app: &JustDownItApp) -> Element<'_, Message> {
             text("Pure-Rust cross-platform high-speed download manager (Windows, Linux, macOS).")
                 .size(12.5)
                 .color(p.text_secondary),
-            text("Engine: Tokio + Zero-Merge Sparse Disk I/O + Dynamic 512 KiB Work-Stealing + SQLite WAL + librqbit + yt-dlp + iced.")
+            text("Engine: Tokio + Zero-Merge Sparse Disk I/O + Dynamic 512 KiB Work-Stealing + SQLite WAL + librqbit + yt-dlp + FFmpeg + iced.")
                 .size(12)
                 .color(p.text_muted),
             row![
@@ -887,6 +890,47 @@ fn tab_about(app: &JustDownItApp) -> Element<'_, Message> {
     )
     .padding(14)
     .width(Length::Fill)
-    .style(move |_| p.card_container())
-    .into()
+    .style(move |_| p.card_container());
+
+    let legal_card = container(
+        column![
+            text("Legal, License & Privacy Compliance")
+                .size(15)
+                .color(p.text_primary),
+            text(format!(
+                "Licensed under Apache License, Version 2.0  |  Copyright 2026 Longtygu  |  Terms Status: {}",
+                if accepted { "Accepted (v1.0)" } else { "Pending Acceptance" }
+            ))
+            .size(12)
+            .color(p.text_secondary),
+            text("JustDownIt V2 is a neutral download utility (zero telemetry, no DRM circumvention). External tools (yt-dlp, FFmpeg) are downloaded optionally from official upstream releases.")
+                .size(11.5)
+                .color(p.text_muted),
+            row![
+                button(text("Review Legal Notice & Disclaimer").size(12))
+                    .padding([6, 12])
+                    .style(move |_, st| p.primary_button(st))
+                    .on_press(Message::OpenLegalDoc(LegalDocTab::Disclaimer)),
+                button(text("Apache-2.0 License").size(12))
+                    .padding([6, 12])
+                    .style(move |_, st| p.secondary_button(false, st))
+                    .on_press(Message::OpenLegalDoc(LegalDocTab::ApacheLicense)),
+                button(text("Privacy Policy").size(12))
+                    .padding([6, 12])
+                    .style(move |_, st| p.secondary_button(false, st))
+                    .on_press(Message::OpenLegalDoc(LegalDocTab::Privacy)),
+                button(text("NOTICE & 3rd-Party").size(12))
+                    .padding([6, 12])
+                    .style(move |_, st| p.secondary_button(false, st))
+                    .on_press(Message::OpenLegalDoc(LegalDocTab::ThirdPartyNotice)),
+            ]
+            .spacing(8),
+        ]
+        .spacing(10),
+    )
+    .padding(14)
+    .width(Length::Fill)
+    .style(move |_| p.card_container());
+
+    column![about_card, legal_card].spacing(12).into()
 }

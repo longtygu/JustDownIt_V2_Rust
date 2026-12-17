@@ -36,6 +36,15 @@ use crate::tray::{TrayAction, TrayController};
 use crate::views;
 
 const MAX_SPEED_SAMPLES: usize = 60;
+pub const LEGAL_NOTICE_VERSION: &str = "1.0";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegalDocTab {
+    Disclaimer,
+    ApacheLicense,
+    Privacy,
+    ThirdPartyNotice,
+}
 
 #[derive(Debug, Clone)]
 pub struct BootConfig {
@@ -61,6 +70,7 @@ pub enum WindowKind {
     CategoryRules,
     Settings,
     Donate,
+    LegalNotice,
     PowerCountdown,
     MiniWidget,
     DropZone,
@@ -560,7 +570,11 @@ pub enum Message {
     SettingsCheckpointWal,
     SettingsSave,
 
-    // Power Countdown & Links
+    // Power Countdown, Legal Notice & Links
+    LegalSelectTab(LegalDocTab),
+    OpenLegalDoc(LegalDocTab),
+    LegalAccept,
+    LegalDecline,
     PowerExecuteNow,
     PowerCancel,
     OpenExternalUrl(String),
@@ -641,6 +655,7 @@ pub struct JustDownItApp {
     pub queue_form: QueueEditorForm,
     pub rule_form: RuleEditorForm,
     pub power_countdown: Option<PowerCountdownState>,
+    pub legal_tab: LegalDocTab,
 }
 
 impl JustDownItApp {
@@ -738,12 +753,16 @@ impl JustDownItApp {
                 ..Default::default()
             },
             power_countdown: None,
+            legal_tab: LegalDocTab::Disclaimer,
         };
 
         let mut tasks = Vec::new();
 
         if !boot.start_minimized {
             tasks.push(app.open_or_focus_window(WindowKind::Main));
+            if settings.accepted_legal_notice_version != LEGAL_NOTICE_VERSION {
+                tasks.push(app.open_or_focus_window(WindowKind::LegalNotice));
+            }
         }
         if settings.enable_mini_widget {
             tasks.push(app.open_or_focus_window(WindowKind::MiniWidget));
@@ -843,7 +862,12 @@ impl JustDownItApp {
             queue_form: QueueEditorForm::default(),
             rule_form: RuleEditorForm::default(),
             power_countdown: None,
+            legal_tab: LegalDocTab::Disclaimer,
         }
+    }
+
+    pub fn has_accepted_legal_notice(&self) -> bool {
+        self.settings.accepted_legal_notice_version == LEGAL_NOTICE_VERSION
     }
 
     pub fn sidebar_counts(&self) -> SidebarCounts {
@@ -958,6 +982,9 @@ impl JustDownItApp {
             Some(WindowKind::CategoryRules) => self.loc.tr("Dialog_Rules_Title").to_string(),
             Some(WindowKind::Settings) => self.loc.tr("Settings_Title").to_string(),
             Some(WindowKind::Donate) => self.loc.tr("Dialog_Donate_Title").to_string(),
+            Some(WindowKind::LegalNotice) => {
+                "JustDownIt V2 — Legal Notice & Apache-2.0 License".to_string()
+            }
             Some(WindowKind::PowerCountdown) => self.loc.tr("Dialog_Power_Title").to_string(),
             Some(WindowKind::MiniWidget) => self.loc.tr("Widget_Mini_Title").to_string(),
             Some(WindowKind::DropZone) => self.loc.tr("Widget_DropZone_Title").to_string(),
@@ -1016,6 +1043,7 @@ impl JustDownItApp {
             WindowKind::QueueManager => (Size::new(720.0, 540.0), window::Level::Normal, true),
             WindowKind::CategoryRules => (Size::new(760.0, 580.0), window::Level::Normal, true),
             WindowKind::Donate => (Size::new(520.0, 380.0), window::Level::Normal, false),
+            WindowKind::LegalNotice => (Size::new(720.0, 580.0), window::Level::AlwaysOnTop, true),
             WindowKind::PowerCountdown => {
                 (Size::new(460.0, 260.0), window::Level::AlwaysOnTop, false)
             }
@@ -1120,6 +1148,12 @@ impl JustDownItApp {
                             Message::RulesLoaded,
                         ),
                     ];
+
+                    if loaded_settings.accepted_legal_notice_version != LEGAL_NOTICE_VERSION
+                        && !self.boot.start_minimized
+                    {
+                        tasks.push(self.open_or_focus_window(WindowKind::LegalNotice));
+                    }
 
                     if loaded_settings.auto_check_for_updates {
                         let b = Arc::clone(&backend);
@@ -1294,6 +1328,9 @@ impl JustDownItApp {
                 }
                 if should_show_main {
                     tasks.push(self.open_or_focus_window(WindowKind::Main));
+                    if !self.has_accepted_legal_notice() {
+                        tasks.push(self.open_or_focus_window(WindowKind::LegalNotice));
+                    }
                 }
 
                 let mut dl_ev = None;
@@ -1414,7 +1451,13 @@ impl JustDownItApp {
             }
             Message::WindowOpened(_) => Task::none(),
             Message::WindowCloseRequested(id) => {
-                let is_main = matches!(self.windows.get(&id), Some(WindowKind::Main));
+                let kind = self.windows.get(&id).cloned();
+                if matches!(kind, Some(WindowKind::LegalNotice))
+                    && !self.has_accepted_legal_notice()
+                {
+                    return self.update(Message::QuitApp);
+                }
+                let is_main = matches!(kind, Some(WindowKind::Main));
                 if is_main && self.settings.minimize_to_tray_on_close && self.tray.is_some() {
                     window::close(id)
                 } else if is_main {
@@ -3405,7 +3448,37 @@ impl JustDownItApp {
                 Task::batch(tasks)
             }
 
-            // Power Countdown & external URLs
+            // Legal Notice, Power Countdown & external URLs
+            Message::LegalSelectTab(tab) => {
+                self.legal_tab = tab;
+                Task::none()
+            }
+            Message::OpenLegalDoc(tab) => {
+                self.legal_tab = tab;
+                self.open_or_focus_window(WindowKind::LegalNotice)
+            }
+            Message::LegalAccept => {
+                self.settings.accepted_legal_notice_version = LEGAL_NOTICE_VERSION.to_string();
+                self.draft_settings.accepted_legal_notice_version =
+                    LEGAL_NOTICE_VERSION.to_string();
+                let close_task = self.close_window_kind(&WindowKind::LegalNotice);
+                if let Some(b) = self.backend.clone() {
+                    let s = self.settings.clone();
+                    let save_task = Task::perform(
+                        async move {
+                            b.settings_store
+                                .save(&s)
+                                .await
+                                .map(|_| "Legal terms accepted (Apache-2.0)".to_string())
+                                .map_err(|e| e.to_string())
+                        },
+                        Message::ActionDone,
+                    );
+                    return Task::batch([close_task, save_task]);
+                }
+                close_task
+            }
+            Message::LegalDecline => self.update(Message::QuitApp),
             Message::PowerExecuteNow => {
                 let action = self.power_countdown.take().map(|p| p.action);
                 let close_task = self.close_window_kind(&WindowKind::PowerCountdown);

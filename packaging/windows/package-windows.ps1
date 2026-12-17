@@ -32,6 +32,10 @@ New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
 Copy-Item $DesktopExe (Join-Path $StageDir "jdi-desktop.exe")
 Copy-Item $HostExe (Join-Path $StageDir "jdi-native-host.exe")
 Copy-Item (Join-Path $RepoRoot "LICENSE") (Join-Path $StageDir "LICENSE")
+Copy-Item (Join-Path $RepoRoot "NOTICE") (Join-Path $StageDir "NOTICE")
+Copy-Item (Join-Path $RepoRoot "DISCLAIMER.md") (Join-Path $StageDir "DISCLAIMER.md")
+Copy-Item (Join-Path $RepoRoot "PRIVACY.md") (Join-Path $StageDir "PRIVACY.md")
+Copy-Item (Join-Path $RepoRoot "THIRD_PARTY_NOTICES.md") (Join-Path $StageDir "THIRD_PARTY_NOTICES.md")
 if (Test-Path (Join-Path $RepoRoot "README.md")) {
     Copy-Item (Join-Path $RepoRoot "README.md") (Join-Path $StageDir "README.md")
 }
