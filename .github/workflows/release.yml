@@ -122,7 +122,7 @@ jobs:
   build-macos:
     name: Package macOS (${{ matrix.arch_label }})
     needs: [verify-version]
-    runs-on: macos-14
+    runs-on: macos-15
     strategy:
       fail-fast: false
       matrix:

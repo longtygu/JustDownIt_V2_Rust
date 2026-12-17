@@ -86,12 +86,40 @@ pub fn select_release_asset(
     prefer_installer: bool,
 ) -> Option<&ReleaseAsset> {
     let patterns: &[&str] = match (target, prefer_installer) {
-        (TargetOs::WindowsX64, true) => &["win-x64-setup.exe", "win-x64-portable.zip"],
-        (TargetOs::WindowsX64, false) => &["win-x64-portable.zip", "win-x64-setup.exe"],
-        (TargetOs::LinuxX64, true) => &["linux-x64.deb", "linux-x64.appimage", "linux-x64.tar.gz"],
-        (TargetOs::LinuxX64, false) => &["linux-x64.appimage", "linux-x64.tar.gz", "linux-x64.deb"],
-        (TargetOs::MacOsArm64, _) => &["macos-arm64.dmg", "macos-arm64.tar.gz"],
-        (TargetOs::MacOsX64, _) => &["macos-x64.dmg", "macos-x64.tar.gz"],
+        (TargetOs::WindowsX64, true) => &[
+            "win_x64-setup.exe",
+            "win-x64-setup.exe",
+            "win_x64-portable.zip",
+            "win-x64-portable.zip",
+        ],
+        (TargetOs::WindowsX64, false) => &[
+            "win_x64-portable.zip",
+            "win-x64-portable.zip",
+            "win_x64-setup.exe",
+            "win-x64-setup.exe",
+        ],
+        (TargetOs::LinuxX64, true) => &[
+            "ubuntu_x64.deb",
+            "linux-x64.deb",
+            "linux_x64.appimage",
+            "linux-x64.appimage",
+            "linux_x64-portable.tar.gz",
+            "linux-x64.tar.gz",
+        ],
+        (TargetOs::LinuxX64, false) => &[
+            "linux_x64.appimage",
+            "linux-x64.appimage",
+            "linux_x64-portable.tar.gz",
+            "linux-x64.tar.gz",
+            "ubuntu_x64.deb",
+            "linux-x64.deb",
+        ],
+        (TargetOs::MacOsArm64, _) => &[
+            "macos_applesilicon_arm64.dmg",
+            "macos-arm64.dmg",
+            "macos-arm64.tar.gz",
+        ],
+        (TargetOs::MacOsX64, _) => &["macos_intel_x64.dmg", "macos-x64.dmg", "macos-x64.tar.gz"],
     };
 
     for pat in patterns {

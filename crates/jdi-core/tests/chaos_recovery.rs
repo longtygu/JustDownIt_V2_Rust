@@ -202,13 +202,13 @@ async fn test_chaos_abrupt_crash_recovery_resumes_with_exact_sha256() {
 fn test_phase5_release_asset_naming_and_checksum_manifest_contract() {
     let ver = env!("CARGO_PKG_VERSION");
     let names = [
-        format!("JustDownIt-V2-v{ver}-win-x64-setup.exe"),
-        format!("JustDownIt-V2-v{ver}-win-x64-portable.zip"),
-        format!("JustDownIt-V2-v{ver}-linux-x64.deb"),
-        format!("JustDownIt-V2-v{ver}-linux-x64.AppImage"),
-        format!("JustDownIt-V2-v{ver}-linux-x64.tar.gz"),
-        format!("JustDownIt-V2-v{ver}-macos-arm64.dmg"),
-        format!("JustDownIt-V2-v{ver}-macos-x64.dmg"),
+        format!("JustDownIt_v2_v{ver}_Win_x64-Setup.exe"),
+        format!("JustDownIt_v2_v{ver}_Win_x64-Portable.zip"),
+        format!("JustDownIt_v2_v{ver}_Ubuntu_x64.deb"),
+        format!("JustDownIt_v2_v{ver}_Linux_x64.AppImage"),
+        format!("JustDownIt_v2_v{ver}_Linux_x64-Portable.tar.gz"),
+        format!("JustDownIt_v2_v{ver}_macOS_AppleSilicon_arm64.dmg"),
+        format!("JustDownIt_v2_v{ver}_macOS_Intel_x64.dmg"),
     ];
     let assets: Vec<ReleaseAsset> = names
         .iter()
@@ -224,23 +224,23 @@ fn test_phase5_release_asset_naming_and_checksum_manifest_contract() {
     assert!(select_release_asset(&assets, TargetOs::WindowsX64, true)
         .unwrap()
         .name
-        .ends_with("win-x64-setup.exe"));
+        .ends_with("Win_x64-Setup.exe"));
     assert!(select_release_asset(&assets, TargetOs::WindowsX64, false)
         .unwrap()
         .name
-        .ends_with("win-x64-portable.zip"));
+        .ends_with("Win_x64-Portable.zip"));
     assert!(select_release_asset(&assets, TargetOs::LinuxX64, true)
         .unwrap()
         .name
-        .ends_with("linux-x64.deb"));
+        .ends_with("Ubuntu_x64.deb"));
     assert!(select_release_asset(&assets, TargetOs::MacOsArm64, false)
         .unwrap()
         .name
-        .ends_with("macos-arm64.dmg"));
+        .ends_with("macOS_AppleSilicon_arm64.dmg"));
     assert!(select_release_asset(&assets, TargetOs::MacOsX64, false)
         .unwrap()
         .name
-        .ends_with("macos-x64.dmg"));
+        .ends_with("macOS_Intel_x64.dmg"));
 
     let sums_raw = names
         .iter()

@@ -43,7 +43,7 @@ Copy-Item -Recurse (Join-Path $RepoRoot "extension") (Join-Path $StageDir "exten
 New-Item -ItemType Directory -Force -Path (Join-Path $StageDir "assets") | Out-Null
 Copy-Item (Join-Path $RepoRoot "assets\AppIcon.ico") (Join-Path $StageDir "assets\AppIcon.ico")
 
-$ZipName = "JustDownIt-V2-v$Version-win-x64-portable.zip"
+$ZipName = "JustDownIt_v2_v${Version}_Win_x64-Portable.zip"
 $ZipPath = Join-Path $DistDir $ZipName
 if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
 Compress-Archive -Path (Join-Path $StageDir "*") -DestinationPath $ZipPath -CompressionLevel Optimal

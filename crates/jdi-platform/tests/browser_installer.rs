@@ -126,11 +126,14 @@ fn test_cross_os_extension_resolution_unc_normalization_and_missing_manifest_err
     assert!(ensure_extension_directory_synchronized(&missing_install, &missing_data).is_err());
 
     // 4. Windows UNC verbatim path `\\?\UNC\server\share\...` normalizes to `\\server\share\...`
-    let unc_manifest = build_chromium_manifest_json(
-        Path::new(r"\\?\UNC\127.0.0.1\share\jdi-native-host.exe"),
-        &[DEFAULT_DETERMINISTIC_EXTENSION_ID.to_string()],
-    )
-    .unwrap();
-    let unc_v: Value = serde_json::from_str(&unc_manifest).unwrap();
-    assert_eq!(unc_v["path"], r"\\127.0.0.1\share\jdi-native-host.exe");
+    #[cfg(windows)]
+    {
+        let unc_manifest = build_chromium_manifest_json(
+            Path::new(r"\\?\UNC\127.0.0.1\share\jdi-native-host.exe"),
+            &[DEFAULT_DETERMINISTIC_EXTENSION_ID.to_string()],
+        )
+        .unwrap();
+        let unc_v: Value = serde_json::from_str(&unc_manifest).unwrap();
+        assert_eq!(unc_v["path"], r"\\127.0.0.1\share\jdi-native-host.exe");
+    }
 }

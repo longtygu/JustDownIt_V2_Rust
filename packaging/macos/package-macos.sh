@@ -62,7 +62,11 @@ codesign --force --sign - "$APP_BUNDLE/Contents/MacOS/jdi-native-host"
 codesign --force --sign - "$APP_BUNDLE"
 ln -s /Applications "$DMG_STAGE/Applications"
 
-DMG_OUT="$DIST_DIR/JustDownIt-V2-v${VERSION}-macos-${ARCH_LABEL}.dmg"
+if [[ "$ARCH_LABEL" == "arm64" ]]; then
+  DMG_OUT="$DIST_DIR/JustDownIt_v2_v${VERSION}_macOS_AppleSilicon_arm64.dmg"
+else
+  DMG_OUT="$DIST_DIR/JustDownIt_v2_v${VERSION}_macOS_Intel_x64.dmg"
+fi
 rm -f "$DMG_OUT"
 hdiutil create -volname "JustDownIt V2 v${VERSION}" \
   -srcfolder "$DMG_STAGE" \

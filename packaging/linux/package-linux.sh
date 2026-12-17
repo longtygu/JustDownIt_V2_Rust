@@ -15,7 +15,7 @@ if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
 fi
 
 # 1. Portable .tar.gz archive
-TAR_STAGE="$DIST_DIR/stage-linux-tar/JustDownIt-V2-v${VERSION}-linux-x64"
+TAR_STAGE="$DIST_DIR/stage-linux-tar/JustDownIt_v2_v${VERSION}_Linux_x64-Portable"
 rm -rf "$DIST_DIR/stage-linux-tar"
 mkdir -p "$TAR_STAGE"
 cp "$TARGET_BIN/jdi-desktop" "$TAR_STAGE/jdi-desktop"
@@ -28,9 +28,9 @@ cp "$REPO_ROOT/DISCLAIMER.md" "$TAR_STAGE/DISCLAIMER.md"
 cp "$REPO_ROOT/PRIVACY.md" "$TAR_STAGE/PRIVACY.md"
 cp "$REPO_ROOT/THIRD_PARTY_NOTICES.md" "$TAR_STAGE/THIRD_PARTY_NOTICES.md"
 [[ -f "$REPO_ROOT/README.md" ]] && cp "$REPO_ROOT/README.md" "$TAR_STAGE/README.md"
-tar -C "$DIST_DIR/stage-linux-tar" -czf "$DIST_DIR/JustDownIt-V2-v${VERSION}-linux-x64.tar.gz" "JustDownIt-V2-v${VERSION}-linux-x64"
+tar -C "$DIST_DIR/stage-linux-tar" -czf "$DIST_DIR/JustDownIt_v2_v${VERSION}_Linux_x64-Portable.tar.gz" "JustDownIt_v2_v${VERSION}_Linux_x64-Portable"
 rm -rf "$DIST_DIR/stage-linux-tar"
-echo "Created $DIST_DIR/JustDownIt-V2-v${VERSION}-linux-x64.tar.gz"
+echo "Created $DIST_DIR/JustDownIt_v2_v${VERSION}_Linux_x64-Portable.tar.gz"
 
 # 2. Debian .deb package
 if command -v dpkg-deb >/dev/null 2>&1; then
@@ -68,9 +68,9 @@ Description: JustDownIt V2 — High-Speed Multi-Platform Rust Download Manager
  integration built in Pure Rust.
 EOF
 
-  dpkg-deb --build --root-owner-group "$DEB_STAGE" "$DIST_DIR/JustDownIt-V2-v${VERSION}-linux-x64.deb"
+  dpkg-deb --build --root-owner-group "$DEB_STAGE" "$DIST_DIR/JustDownIt_v2_v${VERSION}_Ubuntu_x64.deb"
   rm -rf "$DEB_STAGE"
-  echo "Created $DIST_DIR/JustDownIt-V2-v${VERSION}-linux-x64.deb"
+  echo "Created $DIST_DIR/JustDownIt_v2_v${VERSION}_Ubuntu_x64.deb"
 fi
 
 # 3. Portable AppImage (if appimagetool is available)
@@ -96,7 +96,7 @@ exec "$HERE/usr/bin/jdi-desktop" "$@"
 EOF
   chmod 755 "$APPDIR/AppRun"
 
-  ARCH=x86_64 appimagetool --no-appstream "$APPDIR" "$DIST_DIR/JustDownIt-V2-v${VERSION}-linux-x64.AppImage"
+  ARCH=x86_64 appimagetool --no-appstream "$APPDIR" "$DIST_DIR/JustDownIt_v2_v${VERSION}_Linux_x64.AppImage"
   rm -rf "$APPDIR"
-  echo "Created $DIST_DIR/JustDownIt-V2-v${VERSION}-linux-x64.AppImage"
+  echo "Created $DIST_DIR/JustDownIt_v2_v${VERSION}_Linux_x64.AppImage"
 fi

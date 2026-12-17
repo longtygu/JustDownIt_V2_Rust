@@ -128,12 +128,12 @@ Download the package for your OS from the **[Releases](https://github.com/longty
 
 | Platform | Artifact | Notes |
 | :--- | :--- | :--- |
-| **Windows x64** | `JustDownIt-V2-v1.0.0-win-x64-setup.exe` | Recommended per-user Inno Setup installer (no admin required) |
-| **Windows x64 (Portable)** | `JustDownIt-V2-v1.0.0-win-x64-portable.zip` | Extract anywhere and run `jdi-desktop.exe` (stores data locally) |
-| **Linux x64 (Debian/Ubuntu)** | `JustDownIt-V2-v1.0.0-linux-x64.deb` | `sudo apt install ./JustDownIt-V2-v1.0.0-linux-x64.deb` |
-| **Linux x64 (Portable)** | `JustDownIt-V2-v1.0.0-linux-x64.tar.gz` | Extract & run `./jdi-desktop` (create `portable.flag` for portable mode) |
-| **macOS Apple Silicon** | `JustDownIt-V2-v1.0.0-macos-arm64.dmg` | Drag `JustDownIt V2.app` into `/Applications` |
-| **macOS Intel** | `JustDownIt-V2-v1.0.0-macos-x64.dmg` | Drag `JustDownIt V2.app` into `/Applications` |
+| **Windows x64** | `JustDownIt_v2_v1.0.0_Win_x64-Setup.exe` | Recommended per-user Inno Setup installer (no admin required) |
+| **Windows x64 (Portable)** | `JustDownIt_v2_v1.0.0_Win_x64-Portable.zip` | Extract anywhere and run `jdi-desktop.exe` (stores data locally) |
+| **Ubuntu / Debian Linux x64** | `JustDownIt_v2_v1.0.0_Ubuntu_x64.deb` | `sudo apt install ./JustDownIt_v2_v1.0.0_Ubuntu_x64.deb` |
+| **Linux x64 (Portable)** | `JustDownIt_v2_v1.0.0_Linux_x64-Portable.tar.gz` | Extract & run `./jdi-desktop` (create `portable.flag` for portable mode) |
+| **macOS Apple Silicon** | `JustDownIt_v2_v1.0.0_macOS_AppleSilicon_arm64.dmg` | Drag `JustDownIt V2.app` into `/Applications` |
+| **macOS Intel** | `JustDownIt_v2_v1.0.0_macOS_Intel_x64.dmg` | Drag `JustDownIt V2.app` into `/Applications` |
 
 ### Verifying Authenticity (Sigstore Provenance + SHA-256)
 Because JustDownIt V2 is a free, community open-source build without commercial code-signing certificates, every official release is built exclusively on GitHub Actions and cryptographically attested with **Sigstore** alongside **`SHA256SUMS.txt`**:
@@ -146,7 +146,7 @@ gh attestation verify <downloaded-file> -R longtygu/JustDownIt_V2_Rust
 sha256sum -c SHA256SUMS.txt --ignore-missing
 
 # Windows PowerShell checksum verification
-Get-FileHash .\JustDownIt-V2-v1.0.0-win-x64-portable.zip -Algorithm SHA256
+Get-FileHash .\JustDownIt_v2_v1.0.0_Win_x64-Portable.zip -Algorithm SHA256
 ```
 
 - **Windows SmartScreen**: After verifying the hash/attestation above, click **More info → Run anyway**.
