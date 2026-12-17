@@ -1,0 +1,178 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without leading v (e.g. 1.0.0)"
+        required: true
+        default: "1.0.0"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-win-x64:
+    name: Package Windows x64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: ver
+        shell: pwsh
+        run: |
+          $v = "${{ github.event.inputs.version }}"
+          if (-not $v) { $v = "${{ github.ref_name }}".TrimStart("v") }
+          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build & Package Windows Portable ZIP + Inno Setup Installer
+        shell: pwsh
+        run: |
+          .\packaging\windows\package-windows.ps1 -Version "${{ steps.ver.outputs.version }}"
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-win-x64
+          path: |
+            dist/*.zip
+            dist/*.exe
+
+  build-linux-x64:
+    name: Package Linux x64
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: ver
+        run: |
+          V="${{ github.event.inputs.version }}"
+          if [ -z "$V" ]; then V="${GITHUB_REF_NAME#v}"; fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libdbus-1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            libxdo-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxi-dev \
+            libxcursor-dev \
+            libxrandr-dev \
+            dpkg-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build & Package Linux (.tar.gz, .deb)
+        run: |
+          chmod +x packaging/linux/package-linux.sh
+          ./packaging/linux/package-linux.sh "${{ steps.ver.outputs.version }}"
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x64
+          path: |
+            dist/*.tar.gz
+            dist/*.deb
+            dist/*.AppImage
+          if-no-files-found: ignore
+
+  build-macos:
+    name: Package macOS (${{ matrix.arch_label }})
+    runs-on: macos-14
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch_label: arm64
+            rust_target: aarch64-apple-darwin
+          - arch_label: x64
+            rust_target: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: ver
+        run: |
+          V="${{ github.event.inputs.version }}"
+          if [ -z "$V" ]; then V="${GITHUB_REF_NAME#v}"; fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Cache Cargo build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build & Package macOS .app (ad-hoc signed) + .dmg
+        run: |
+          chmod +x packaging/macos/package-macos.sh
+          ./packaging/macos/package-macos.sh "${{ steps.ver.outputs.version }}" "${{ matrix.arch_label }}" "${{ matrix.rust_target }}"
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-${{ matrix.arch_label }}
+          path: dist/*.dmg
+
+  publish:
+    name: Generate SHA256SUMS & Publish GitHub Release
+    needs: [build-win-x64, build-linux-x64, build-macos]
+    runs-on: ubuntu-22.04
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-bundle
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-bundle
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-bundle/*
+          generate_release_notes: true
+          body: |
+            ## JustDownIt V2 — Cross-Platform Pure Rust Release
+
+            ### Security & Verification
+            - All release artifacts are verified via **`SHA256SUMS.txt`**.
+            - **Windows**: Unsigned open-source build. If SmartScreen prompts, verify the SHA-256 hash against `SHA256SUMS.txt`, then click **More info → Run anyway**.
+            - **macOS**: Ad-hoc signed (`codesign --sign -`). After dragging `JustDownIt V2.app` to `/Applications`, clear the download quarantine flag if Gatekeeper warns:
+              ```bash
+              xattr -dr com.apple.quarantine "/Applications/JustDownIt V2.app"
+              ```
+            - **Linux**: Supports `.deb` (Debian/Ubuntu) and portable `.tar.gz`.

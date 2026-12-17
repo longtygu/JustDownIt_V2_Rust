@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=JustDownIt V2
+GenericName=Download Manager
+Comment=High-Speed Multi-Platform Rust Download Manager
+Exec=/usr/bin/jdi-desktop %u
+Icon=justdownit-v2
+Terminal=false
+Categories=Network;FileTransfer;P2P;
+MimeType=x-scheme-handler/magnet;application/x-bittorrent;
+StartupNotify=true
+StartupWMClass=jdi-desktop
