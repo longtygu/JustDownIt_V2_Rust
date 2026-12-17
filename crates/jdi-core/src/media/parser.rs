@@ -32,6 +32,10 @@ pub struct MediaInfo {
     pub thumbnail_url: Option<String>,
     pub formats: Vec<MediaFormatOption>,
     pub subtitles: Vec<String>,
+    #[serde(default)]
+    pub resolved_stream_url: Option<String>,
+    #[serde(default)]
+    pub resolved_referer: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -156,6 +160,8 @@ impl YtDlpParser {
             thumbnail_url,
             formats,
             subtitles,
+            resolved_stream_url: None,
+            resolved_referer: None,
         })
     }
 

@@ -10,6 +10,7 @@ use jdi_core::eco::eco_power::EcoPowerService;
 use jdi_core::engine::download_engine::DownloadEngine;
 use jdi_core::engine::preview_server::PreviewHandle;
 use jdi_core::engine::remote_zip::RemoteZipService;
+use jdi_core::media::converter::MediaConverterService;
 use jdi_core::media::updater::MediaToolUpdaterService;
 use jdi_core::media::yt_dlp::YtDlpMediaEngine;
 use jdi_core::models::{
@@ -47,6 +48,7 @@ pub struct DesktopBackend {
     pub eco_power: Arc<EcoPowerService>,
     pub post_processor: Arc<PostProcessor>,
     pub media_engine: Arc<YtDlpMediaEngine>,
+    pub media_converter: Arc<MediaConverterService>,
     pub tool_updater: Arc<MediaToolUpdaterService>,
     pub app_updater: Arc<GitHubAppUpdater>,
     pub browser_installer: Arc<NativeMessagingInstaller>,
@@ -113,6 +115,7 @@ impl DesktopBackend {
             ffmpeg_managed.clone(),
             paths.base_dir().join("tmp"),
         ));
+        let media_converter = Arc::new(MediaConverterService::new(ffmpeg_managed.clone()));
         let post_processor = Arc::new(PostProcessor::with_hooks(
             Arc::new(TokioProcessRunner),
             None,
@@ -156,6 +159,7 @@ impl DesktopBackend {
             ipc_endpoint,
             loopback_port,
         ));
+        ipc_bridge.set_queue_repo(queue_repo.clone());
         if let Err(e) = ipc_bridge.start().await {
             tracing::warn!(error = %e, "Failed to start local IPC browser bridge");
         }
@@ -192,6 +196,7 @@ impl DesktopBackend {
             eco_power,
             post_processor,
             media_engine,
+            media_converter,
             tool_updater,
             app_updater,
             browser_installer,

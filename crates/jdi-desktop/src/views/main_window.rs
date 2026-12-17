@@ -522,6 +522,7 @@ fn build_workspace(app: &JustDownItApp) -> Element<'_, Message> {
                 let id_chk = item.id.clone();
                 row_content = row_content.push(
                     checkbox("", checked)
+                        .style(move |_, st| p.checkbox_style(st))
                         .on_toggle(move |_| Message::ToggleRowChecked(id_chk.clone())),
                 );
             }

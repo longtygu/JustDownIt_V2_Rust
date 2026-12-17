@@ -13,6 +13,7 @@ pub struct CustomPostProcessRule {
     pub id: String,
     pub name: String,
     pub is_enabled: bool,
+    pub domain_pattern: String,
     pub source_extensions: String,
     pub action_type: PostProcessActionType,
     pub target_format: String,
@@ -28,12 +29,63 @@ impl Default for CustomPostProcessRule {
             id: format!("pp-{short}"),
             name: String::new(),
             is_enabled: true,
+            domain_pattern: String::new(),
             source_extensions: "*".to_string(),
             action_type: PostProcessActionType::ConvertMedia,
             target_format: "mp4".to_string(),
             overwrite_original: false,
             target_directory: String::new(),
             command_template: String::new(),
+        }
+    }
+}
+
+impl CustomPostProcessRule {
+    pub fn has_domain_filter(&self) -> bool {
+        let trimmed = self.domain_pattern.trim();
+        !trimmed.is_empty() && trimmed != "*"
+    }
+
+    pub fn summary_text(&self) -> String {
+        let prefix = if self.has_domain_filter() {
+            format!("[{}] ", self.domain_pattern.trim())
+        } else {
+            String::new()
+        };
+        match self.action_type {
+            PostProcessActionType::ConvertMedia => format!(
+                "{}{} -> .{} ({})",
+                prefix,
+                self.source_extensions,
+                self.target_format.trim_start_matches('.'),
+                if self.overwrite_original {
+                    "Overwrite"
+                } else {
+                    "Copy"
+                }
+            ),
+            PostProcessActionType::MoveToDirectory => {
+                format!(
+                    "{}{} -> Move: {}",
+                    prefix, self.source_extensions, self.target_directory
+                )
+            }
+            PostProcessActionType::ExtractArchive => format!(
+                "{}{} -> Extract: {}",
+                prefix,
+                self.source_extensions,
+                if self.target_directory.trim().is_empty() {
+                    "Sibling folder"
+                } else {
+                    self.target_directory.trim()
+                }
+            ),
+            PostProcessActionType::RunCommand => {
+                format!(
+                    "{}{} -> Cmd: {}",
+                    prefix, self.source_extensions, self.command_template
+                )
+            }
         }
     }
 }

@@ -22,6 +22,26 @@ use crate::{CoreError, Result};
 
 pub const OVERLAP_VERIFY_BYTES: i64 = 64;
 const MAX_REDIRECTS: usize = 10;
+const PROBE_HEAD_TIMEOUT: Duration = Duration::from_secs(10);
+const PROBE_RANGE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Detects one-shot / live on-the-fly relay hosts (e.g. Send Anywhere dynamic ZIP transfers)
+/// that stall on `HEAD` or invalidate single-use download tokens when probed with `Range: bytes=0-0`.
+pub fn is_one_shot_or_live_relay_host(uri: &Url) -> bool {
+    let host = uri.host_str().unwrap_or_default().to_ascii_lowercase();
+    if host == "send-anywhere.com"
+        || host.ends_with(".send-anywhere.com")
+        || host == "sendanywhe.re"
+        || host.ends_with(".sendanywhe.re")
+        || host == "send-anywhere.net"
+        || host.ends_with(".send-anywhere.net")
+        || host == "estmob.com"
+        || host.ends_with(".estmob.com")
+    {
+        return true;
+    }
+    uri.path().to_ascii_lowercase().contains("/web/v1/key/")
+}
 
 pub struct HttpProtocolHandler {
     client: reqwest::Client,
@@ -157,16 +177,42 @@ impl HttpProtocolHandler {
         headers: &HashMap<String, String>,
         cookies: Option<&str>,
     ) -> Result<ProbeResult> {
+        let parsed =
+            Url::parse(url).map_err(|e| CoreError::InvalidArgument(format!("invalid URL: {e}")))?;
+
+        // One-shot / live on-the-fly relay hosts invalidate single-use tokens on extra probes:
+        // skip HEAD + Range probes and fall directly into a single GET stream.
+        if is_one_shot_or_live_relay_host(&parsed) {
+            let suggested = parsed
+                .path_segments()
+                .and_then(|mut s| s.rfind(|seg| !seg.is_empty()))
+                .map(sanitize_filename)
+                .filter(|s| !s.is_empty());
+            return Ok(ProbeResult {
+                total_bytes: None,
+                supports_ranges: false,
+                suggested_filename: suggested,
+                etag: None,
+                last_modified: None,
+                mime_type: None,
+                final_url: parsed.to_string(),
+            });
+        }
+
         let head_extra = [(header::CONNECTION, HeaderValue::from_static("close"))];
-        if let Ok((final_url, resp)) = self
-            .send_following_safe_redirects(Method::HEAD, url, headers, cookies, &head_extra)
-            .await
+        let mut head_probe: Option<ProbeResult> = None;
+        if let Ok(Ok((final_url, resp))) = tokio::time::timeout(
+            PROBE_HEAD_TIMEOUT,
+            self.send_following_safe_redirects(Method::HEAD, url, headers, cookies, &head_extra),
+        )
+        .await
         {
             if resp.status().is_success() {
                 let probe = parse_probe_headers(&final_url, resp.headers(), false);
                 if probe.total_bytes.is_some() && probe.supports_ranges {
                     return Ok(probe);
                 }
+                head_probe = Some(probe);
             }
         }
 
@@ -174,19 +220,48 @@ impl HttpProtocolHandler {
             (header::RANGE, HeaderValue::from_static("bytes=0-0")),
             (header::CONNECTION, HeaderValue::from_static("close")),
         ];
-        let (final_url, resp) = self
-            .send_following_safe_redirects(Method::GET, url, headers, cookies, &range_extra)
-            .await?;
-
-        if !resp.status().is_success() {
-            return Err(CoreError::Http {
-                status: Some(resp.status().as_u16()),
-                message: format!("probe returned HTTP {}", resp.status()),
-            });
+        match tokio::time::timeout(
+            PROBE_RANGE_TIMEOUT,
+            self.send_following_safe_redirects(Method::GET, url, headers, cookies, &range_extra),
+        )
+        .await
+        {
+            Ok(Ok((final_url, resp))) => {
+                if !resp.status().is_success() {
+                    if let Some(fallback) = head_probe {
+                        return Ok(fallback);
+                    }
+                    return Err(CoreError::Http {
+                        status: Some(resp.status().as_u16()),
+                        message: format!("probe returned HTTP {}", resp.status()),
+                    });
+                }
+                let is_partial = resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+                Ok(parse_probe_headers(&final_url, resp.headers(), is_partial))
+            }
+            Ok(Err(e)) => {
+                if let Some(fallback) = head_probe {
+                    return Ok(fallback);
+                }
+                Err(e)
+            }
+            Err(_) => {
+                // Range probe timed out (common on live relays / streaming proxies) -> fall back to single stream.
+                Ok(head_probe.unwrap_or(ProbeResult {
+                    total_bytes: None,
+                    supports_ranges: false,
+                    suggested_filename: parsed
+                        .path_segments()
+                        .and_then(|mut s| s.rfind(|seg| !seg.is_empty()))
+                        .map(sanitize_filename)
+                        .filter(|s| !s.is_empty()),
+                    etag: None,
+                    last_modified: None,
+                    mime_type: None,
+                    final_url: parsed.to_string(),
+                }))
+            }
         }
-
-        let is_partial = resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
-        Ok(parse_probe_headers(&final_url, resp.headers(), is_partial))
     }
 
     #[allow(clippy::too_many_arguments)]

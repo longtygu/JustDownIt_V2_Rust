@@ -220,10 +220,13 @@ impl PostProcessor {
             }
         }
 
-        // 5. Custom post-processing rules
+        // 5. Custom post-processing rules (supports domain-scoped filtering from v0.3.1)
         let mut custom_rules_executed = 0usize;
         for rule in &options.custom_rules {
             if !rule.is_enabled {
+                continue;
+            }
+            if !matches_domain_pattern(&item.url, &item.original_url, &rule.domain_pattern) {
                 continue;
             }
             let ext = file_ext_lower(&current_path);
@@ -1136,4 +1139,51 @@ fn find_on_path(names: &[&str]) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Checks whether either `url` or `original_url` matches a comma/semicolon-separated domain filter
+/// (e.g. `youtube.com, *.tiktok.com`). Empty or `*` matches every URL.
+pub fn matches_domain_pattern(url: &str, original_url: &str, domain_pattern: &str) -> bool {
+    let trimmed = domain_pattern.trim();
+    if trimmed.is_empty() || trimmed == "*" {
+        return true;
+    }
+
+    let hosts: Vec<String> = [url, original_url]
+        .into_iter()
+        .filter_map(|raw| url::Url::parse(raw.trim()).ok())
+        .filter_map(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .collect();
+    if hosts.is_empty() {
+        return false;
+    }
+
+    for token in trimmed.split([',', ';', '|']) {
+        let raw_pat = token.trim().to_ascii_lowercase();
+        if raw_pat.is_empty() {
+            continue;
+        }
+        if raw_pat == "*" {
+            return true;
+        }
+        let clean_pat = raw_pat
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .split('/')
+            .next()
+            .unwrap_or_default()
+            .trim_start_matches("*.")
+            .trim_start_matches('.');
+        if clean_pat.is_empty() {
+            continue;
+        }
+        for host in &hosts {
+            let bare_host = host.strip_prefix("www.").unwrap_or(host.as_str());
+            let bare_pat = clean_pat.strip_prefix("www.").unwrap_or(clean_pat);
+            if bare_host == bare_pat || bare_host.ends_with(&format!(".{bare_pat}")) {
+                return true;
+            }
+        }
+    }
+    false
 }

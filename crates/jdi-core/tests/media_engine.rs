@@ -71,6 +71,7 @@ fn test_yt_dlp_args_never_expose_raw_cookies_and_ephemeral_cookie_file_cleans_up
         cookie_file: Some(cookie_file.path().to_path_buf()),
         referer: Some("https://www.youtube.com/".to_string()),
         user_agent: None,
+        ..Default::default()
     });
 
     // Raw cookie secret MUST NOT appear anywhere in CLI arguments!

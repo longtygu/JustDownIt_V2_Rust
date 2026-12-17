@@ -284,6 +284,76 @@ fn test_settings_numeric_inputs_allow_clearing_and_clamp_on_save() {
     assert_eq!(app.draft_max_conn_text, "32");
 }
 
+#[test]
+fn test_v031_domain_pp_rules_converter_shrink_sponsorblock_and_mcp_snippet() {
+    use jdi_core::media::converter::{MediaProbeSummary, ShrinkPreset, ShrinkVerdict};
+    use jdi_core::media::sponsorblock::SponsorBlockMode;
+
+    let mut app = JustDownItApp::new_headless(PortableSettings::default());
+
+    // 1. Domain-scoped Post-Processing Rule add, toggle, remove
+    let _ = app.update(Message::SettingsPpRuleDomainChanged(
+        "youtube.com, *.tiktok.com".into(),
+    ));
+    let _ = app.update(Message::SettingsPpRuleExtsChanged(".webm".into()));
+    let _ = app.update(Message::SettingsPpRuleFormatChanged("mp4".into()));
+    let _ = app.update(Message::SettingsAddPpRule);
+    assert_eq!(app.draft_settings.custom_post_process_rules.len(), 1);
+    let rule_id = app.draft_settings.custom_post_process_rules[0].id.clone();
+    assert_eq!(
+        app.draft_settings.custom_post_process_rules[0].domain_pattern,
+        "youtube.com, *.tiktok.com"
+    );
+    assert!(app.draft_settings.custom_post_process_rules[0].is_enabled);
+
+    let _ = app.update(Message::SettingsTogglePpRule(rule_id.clone()));
+    assert!(!app.draft_settings.custom_post_process_rules[0].is_enabled);
+    let _ = app.update(Message::SettingsRemovePpRule(rule_id));
+    assert!(app.draft_settings.custom_post_process_rules.is_empty());
+
+    // 2. Converter Shrink-to-Size mode & live ShrinkPlan recomputation
+    let _ = app.update(Message::ConverterProbed(Ok(MediaProbeSummary {
+        file_path: "clip.mkv".into(),
+        file_size_bytes: 50 * 1024 * 1024,
+        duration_secs: Some(60.0),
+        video_codec: Some("h264".into()),
+        resolution: Some("1920x1080".into()),
+        width: Some(1920),
+        height: Some(1080),
+        fps: Some(30.0),
+        audio_codec: Some("aac".into()),
+        audio_bitrate_kbps: Some(192),
+        audio_sample_rate_hz: Some(48000),
+        has_video: true,
+        has_audio: true,
+    })));
+    let _ = app.update(Message::ConverterToggleShrinkMode(true));
+    let _ = app.update(Message::ConverterShrinkPresetChanged(
+        ShrinkPreset::Discord10Mb,
+    ));
+    assert_eq!(
+        app.converter_form.shrink_plan.as_ref().unwrap().verdict,
+        ShrinkVerdict::Ok
+    );
+
+    // 3. Media Audio format + SponsorBlock mode
+    let _ = app.update(Message::MediaAudioOnlyToggled(true));
+    let _ = app.update(Message::MediaAudioFormatChanged("flac".into()));
+    let _ = app.update(Message::MediaSponsorBlockChanged(
+        SponsorBlockMode::MarkChapters,
+    ));
+    assert!(app.media_form.audio_only);
+    assert_eq!(app.media_form.audio_extract_format, "flac");
+    assert_eq!(
+        app.media_form.sponsorblock_mode,
+        SponsorBlockMode::MarkChapters
+    );
+
+    // 4. Stdio MCP JSON snippet is valid JSON with `args: ["mcp"]`
+    let snippet: serde_json::Value = serde_json::from_str(&app.mcp_stdio_config_snippet()).unwrap();
+    assert_eq!(snippet["mcpServers"]["justdownit"]["args"][0], "mcp");
+}
+
 #[tokio::test]
 async fn test_desktop_backend_initializes_and_shuts_down_cleanly() {
     let dir = tempfile::tempdir().unwrap();

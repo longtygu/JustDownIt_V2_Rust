@@ -474,7 +474,7 @@ fn tab_post_processing(app: &JustDownItApp) -> Element<'_, Message> {
     let p = app.palette;
     let s = &app.draft_settings;
 
-    container(
+    let base_card = container(
         column![
             text("Post-Download Automation & Security")
                 .size(15)
@@ -483,24 +483,110 @@ fn tab_post_processing(app: &JustDownItApp) -> Element<'_, Message> {
                 "Auto-extract archives (.zip, .7z, .tar.gz, .rar) with Zip-Slip & Zip-Bomb guard",
                 s.auto_extract_archives
             )
+            .style(move |_, st| p.checkbox_style(st))
             .on_toggle(Message::SettingsToggleAutoExtract),
             checkbox(
                 "Scan completed downloads with OS antivirus (Defender / ClamAV)",
                 s.scan_with_windows_defender
             )
+            .style(move |_, st| p.checkbox_style(st))
             .on_toggle(Message::SettingsToggleVirusScan),
             checkbox(
                 "Auto-convert downloaded media with FFmpeg",
                 s.auto_convert_media
             )
+            .style(move |_, st| p.checkbox_style(st))
             .on_toggle(Message::SettingsToggleAutoConvert),
         ]
-        .spacing(12),
+        .spacing(10),
     )
     .padding(14)
     .width(Length::Fill)
-    .style(move |_| p.card_container())
-    .into()
+    .style(move |_| p.card_container());
+
+    let mut rules_col = Column::new().spacing(6);
+    if s.custom_post_process_rules.is_empty() {
+        rules_col = rules_col.push(
+            text("No custom domain rules configured yet. Example: domain 'youtube.com, tiktok.com' -> convert .webm to .mp4.")
+                .size(11.5)
+                .color(p.text_muted),
+        );
+    } else {
+        for rule in &s.custom_post_process_rules {
+            let id_toggle = rule.id.clone();
+            let id_remove = rule.id.clone();
+            rules_col = rules_col.push(
+                container(
+                    row![
+                        checkbox("", rule.is_enabled)
+                            .style(move |_, st| p.checkbox_style(st))
+                            .on_toggle(move |_| Message::SettingsTogglePpRule(id_toggle.clone())),
+                        column![
+                            text(&rule.name).size(12).color(p.text_primary),
+                            text(rule.summary_text()).size(11).color(p.text_secondary),
+                        ]
+                        .spacing(2)
+                        .width(Length::Fill),
+                        button(text("Delete").size(11))
+                            .padding([4, 9])
+                            .style(move |_, st| p.colored_button(p.danger, st))
+                            .on_press(Message::SettingsRemovePpRule(id_remove)),
+                    ]
+                    .spacing(8)
+                    .align_y(Vertical::Center),
+                )
+                .padding([6, 10])
+                .width(Length::Fill)
+                .style(move |_| p.inner_card_container()),
+            );
+        }
+    }
+
+    let domain_rules_card = container(
+        column![
+            text("Domain-Scoped Custom Post-Processing Rules (v0.3.1)")
+                .size(14.5)
+                .color(p.text_primary),
+            row![
+                text_input("Rule name (optional)", &app.pp_rule_draft_name)
+                    .on_input(Message::SettingsPpRuleNameChanged)
+                    .width(Length::FillPortion(2))
+                    .padding([5, 8])
+                    .style(move |_, st| p.text_input_style(st)),
+                text_input(
+                    "Domain (e.g. youtube.com, *.tiktok.com)",
+                    &app.pp_rule_draft_domain
+                )
+                .on_input(Message::SettingsPpRuleDomainChanged)
+                .width(Length::FillPortion(3))
+                .padding([5, 8])
+                .style(move |_, st| p.text_input_style(st)),
+                text_input("Exts (.webm,.mkv)", &app.pp_rule_draft_exts)
+                    .on_input(Message::SettingsPpRuleExtsChanged)
+                    .width(Length::Fixed(110.0))
+                    .padding([5, 8])
+                    .style(move |_, st| p.text_input_style(st)),
+                text_input("To (mp4/mp3)", &app.pp_rule_draft_format)
+                    .on_input(Message::SettingsPpRuleFormatChanged)
+                    .width(Length::Fixed(84.0))
+                    .padding([5, 8])
+                    .style(move |_, st| p.text_input_style(st)),
+                button(text("+ Add").size(12))
+                    .padding([5, 12])
+                    .style(move |_, st| p.primary_button(st))
+                    .on_press(Message::SettingsAddPpRule),
+            ]
+            .spacing(6)
+            .align_y(Vertical::Center),
+            rules_col,
+        ]
+        .spacing(10),
+    )
+    .padding(14)
+    .width(Length::Fill)
+    .style(move |_| p.card_container());
+
+    column![base_card, domain_rules_card].spacing(12).into()
 }
 
 fn tab_integrations(app: &JustDownItApp) -> Element<'_, Message> {
@@ -570,10 +656,36 @@ fn tab_integrations(app: &JustDownItApp) -> Element<'_, Message> {
             checkbox("Enable Aria2 JSON-RPC (/jsonrpc)", s.enable_aria2_rpc)
                 .on_toggle(Message::SettingsToggleAria2),
             checkbox(
-                "Enable Model Context Protocol Server (/mcp)",
+                "Enable Model Context Protocol Server (HTTP /mcp + Local Stdio MCP & CLI)",
                 s.enable_mcp_server
             )
+            .style(move |_, st| p.checkbox_style(st))
             .on_toggle(Message::SettingsToggleMcp),
+            container(
+                column![
+                    row![
+                        text("AI Agents (Stdio MCP) & Scriptable CLI (Zero Open Ports)")
+                            .size(12.5)
+                            .color(p.text_primary),
+                        horizontal_space(),
+                        button(text("Copy MCP JSON Config").size(11))
+                            .padding([4, 10])
+                            .style(move |_, st| p.secondary_button(false, st))
+                            .on_press(Message::SettingsCopyMcpSnippet),
+                    ]
+                    .align_y(Vertical::Center),
+                    text(format!(
+                        "Helper binary: {}   |   CLI: jdi-native-host add <url> --wait | list | pause --all | limit 2M",
+                        app.native_host_binary_path().display()
+                    ))
+                    .size(11)
+                    .color(p.text_secondary),
+                ]
+                .spacing(4),
+            )
+            .padding(10)
+            .width(Length::Fill)
+            .style(move |_| p.inner_card_container()),
         ]
         .spacing(9),
     )

@@ -154,10 +154,15 @@ jobs:
           path: dist/*.dmg
 
   publish:
-    name: Generate SHA256SUMS & Publish GitHub Release
+    name: Attest Provenance, SHA256SUMS & Publish GitHub Release
     needs: [build-win-x64, build-linux-x64, build-macos]
     runs-on: ubuntu-22.04
     if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
     steps:
       - name: Download all platform artifacts
         uses: actions/download-artifact@v4
@@ -171,6 +176,11 @@ jobs:
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: Attest Build Provenance (Sigstore)
+        uses: actions/attest@v4
+        with:
+          subject-path: release-bundle/*
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -180,8 +190,12 @@ jobs:
             ## JustDownIt V2 — Cross-Platform Pure Rust Release
 
             ### Security & Verification
-            - All release artifacts are verified via **`SHA256SUMS.txt`**.
-            - **Windows**: Unsigned open-source build. If SmartScreen prompts, verify the SHA-256 hash against `SHA256SUMS.txt`, then click **More info → Run anyway**.
+            - Every release artifact is signed with a **Sigstore Build Provenance Attestation** and listed in **`SHA256SUMS.txt`**.
+            - Verify cryptographic build provenance with GitHub CLI:
+              ```bash
+              gh attestation verify <downloaded-file> -R longtygu/JustDownIt_V2_Rust
+              ```
+            - **Windows**: Unsigned open-source build. Verify with `gh attestation verify` or `SHA256SUMS.txt`, then click **More info → Run anyway** if SmartScreen prompts.
             - **macOS**: Ad-hoc signed (`codesign --sign -`). After dragging `JustDownIt V2.app` to `/Applications`, clear the download quarantine flag if Gatekeeper warns:
               ```bash
               xattr -dr com.apple.quarantine "/Applications/JustDownIt V2.app"

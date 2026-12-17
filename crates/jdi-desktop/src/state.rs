@@ -5,17 +5,20 @@ use std::time::Duration;
 
 use iced::{window, Element, Size, Subscription, Task, Theme};
 use jdi_core::automation::batch_expander::BatchUrlExpander;
-use jdi_core::automation::post_processor::PostProcessOptions;
 use jdi_core::automation::queue_manager::QueueCompletedEvent;
 use jdi_core::eco::clipboard::ClipboardUrlParser;
 use jdi_core::engine::preview_server::HttpPartPreviewServer;
 use jdi_core::engine::remote_zip::RemoteZipEntry;
+use jdi_core::media::converter::{
+    plan_shrink, MediaConvertRequest, MediaProbeSummary, ShrinkPlan, ShrinkPreset,
+};
 use jdi_core::media::parser::MediaInfo;
+use jdi_core::media::sponsorblock::SponsorBlockMode;
 use jdi_core::models::{
-    AuthType, CategoryRule, CategoryRuleType, ChunkSnapshot, DownloadItem, DownloadLogEntry,
-    DownloadPerformanceMode, DownloadProgressSnapshot, DownloadProtocol, DownloadQueue,
-    DownloadRequest, DownloadStatus, HashAlgorithmType, PortableSettings, PostCompletionAction,
-    ProxyConfig, ProxyType,
+    AuthType, CategoryRule, CategoryRuleType, ChunkSnapshot, CustomPostProcessRule, DownloadItem,
+    DownloadLogEntry, DownloadPerformanceMode, DownloadProgressSnapshot, DownloadProtocol,
+    DownloadQueue, DownloadRequest, DownloadStatus, HashAlgorithmType, PortableSettings,
+    PostCompletionAction, PostProcessActionType, ProxyConfig, ProxyType,
 };
 use jdi_core::torrent::engine::{TorrentFileFilter, TorrentMetadata};
 use jdi_core::traits::{CategoryRuleRepository, DownloadRepository, QueueRepository};
@@ -180,21 +183,58 @@ pub struct MediaDownloadForm {
     pub save_dir: String,
     pub format_id: String,
     pub audio_only: bool,
+    pub audio_extract_format: String,
+    pub sponsorblock_mode: SponsorBlockMode,
     pub cookies: String,
     pub referer: String,
     pub user_agent: String,
     pub probing: bool,
     pub info: Option<MediaInfo>,
+    pub active_download_id: Option<String>,
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct MediaConverterForm {
     pub files: Vec<String>,
+    pub mode_shrink: bool,
     pub target_format: String,
+    pub video_codec: String,
+    pub crf_text: String,
+    pub max_height_text: String,
+    pub audio_bitrate_text: String,
+    pub trim_start: String,
+    pub trim_end: String,
     pub overwrite_original: bool,
+    pub shrink_preset: ShrinkPreset,
+    pub shrink_custom_mb_text: String,
+    pub probe_summary: Option<MediaProbeSummary>,
+    pub shrink_plan: Option<ShrinkPlan>,
     pub running: bool,
     pub status: String,
+}
+
+impl Default for MediaConverterForm {
+    fn default() -> Self {
+        Self {
+            files: Vec::new(),
+            mode_shrink: false,
+            target_format: "mp4".to_string(),
+            video_codec: "auto".to_string(),
+            crf_text: "23".to_string(),
+            max_height_text: String::new(),
+            audio_bitrate_text: "192".to_string(),
+            trim_start: String::new(),
+            trim_end: String::new(),
+            overwrite_original: false,
+            shrink_preset: ShrinkPreset::Discord10Mb,
+            shrink_custom_mb_text: "10".to_string(),
+            probe_summary: None,
+            shrink_plan: None,
+            running: false,
+            status: String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -383,15 +423,29 @@ pub enum Message {
     MediaSaveDirChanged(String),
     MediaFormatChanged(String),
     MediaAudioOnlyToggled(bool),
+    MediaAudioFormatChanged(String),
+    MediaSponsorBlockChanged(SponsorBlockMode),
+    MediaMinimizeToMain,
     MediaProbe,
     MediaProbed(std::result::Result<MediaInfo, String>),
     MediaSubmit,
 
-    // Media Converter Window
+    // Media Converter & Shrink-to-Size Window
     ConverterPickFiles,
     ConverterFilesPicked(Vec<String>),
+    ConverterClearFiles,
+    ConverterToggleShrinkMode(bool),
     ConverterFormatChanged(String),
+    ConverterVideoCodecChanged(String),
+    ConverterCrfChanged(String),
+    ConverterMaxHeightChanged(String),
+    ConverterAudioBitrateChanged(String),
+    ConverterTrimStartChanged(String),
+    ConverterTrimEndChanged(String),
     ConverterOverwriteToggled(bool),
+    ConverterShrinkPresetChanged(ShrinkPreset),
+    ConverterShrinkCustomMbChanged(String),
+    ConverterProbed(std::result::Result<MediaProbeSummary, String>),
     ConverterRun,
     ConverterFinished(std::result::Result<String, String>),
 
@@ -478,6 +532,14 @@ pub enum Message {
     SettingsToggleAutoExtract(bool),
     SettingsToggleVirusScan(bool),
     SettingsToggleAutoConvert(bool),
+    SettingsPpRuleNameChanged(String),
+    SettingsPpRuleDomainChanged(String),
+    SettingsPpRuleExtsChanged(String),
+    SettingsPpRuleFormatChanged(String),
+    SettingsAddPpRule,
+    SettingsTogglePpRule(String),
+    SettingsRemovePpRule(String),
+    SettingsCopyMcpSnippet,
     SettingsToggleRemoteWeb(bool),
     SettingsRemoteWebPortChanged(String),
     SettingsGenerateApiKey,
@@ -559,6 +621,12 @@ pub struct JustDownItApp {
     pub draft_ram_cap_text: String,
     pub draft_remote_port_text: String,
 
+    // Draft fields for Domain-Scoped Custom Post-Processing Rules (v0.3.1)
+    pub pp_rule_draft_name: String,
+    pub pp_rule_draft_domain: String,
+    pub pp_rule_draft_exts: String,
+    pub pp_rule_draft_format: String,
+
     // Dialog & Secondary Window states
     pub settings_tab: SettingsTab,
     pub theme_category_filter: ThemeCategoryFilter,
@@ -623,6 +691,10 @@ impl JustDownItApp {
             draft_global_limit_text: (settings.global_speed_limit_bps / 1024).to_string(),
             draft_ram_cap_text: settings.max_write_buffer_ram_mb.to_string(),
             draft_remote_port_text: settings.remote_web_api_port.to_string(),
+            pp_rule_draft_name: String::new(),
+            pp_rule_draft_domain: String::new(),
+            pp_rule_draft_exts: ".webm,.mkv".to_string(),
+            pp_rule_draft_format: "mp4".to_string(),
             settings_tab: SettingsTab::General,
             theme_category_filter: ThemeCategoryFilter::All,
             add_form: AddDownloadForm {
@@ -641,12 +713,10 @@ impl JustDownItApp {
             media_form: MediaDownloadForm {
                 save_dir: settings.default_download_directory.clone(),
                 format_id: "bestvideo+bestaudio/best".to_string(),
+                audio_extract_format: "mp3".to_string(),
                 ..Default::default()
             },
-            converter_form: MediaConverterForm {
-                target_format: "mp4".to_string(),
-                ..Default::default()
-            },
+            converter_form: MediaConverterForm::default(),
             torrent_form: TorrentSelectionForm {
                 save_dir: settings.default_download_directory.clone(),
                 filter: Some(TorrentFileFilter::All),
@@ -753,11 +823,18 @@ impl JustDownItApp {
             draft_global_limit_text,
             draft_ram_cap_text,
             draft_remote_port_text,
+            pp_rule_draft_name: String::new(),
+            pp_rule_draft_domain: String::new(),
+            pp_rule_draft_exts: ".webm,.mkv".to_string(),
+            pp_rule_draft_format: "mp4".to_string(),
             settings_tab: SettingsTab::General,
             theme_category_filter: ThemeCategoryFilter::All,
             add_form: AddDownloadForm::default(),
             batch_form: BatchDownloadForm::default(),
-            media_form: MediaDownloadForm::default(),
+            media_form: MediaDownloadForm {
+                audio_extract_format: "mp3".to_string(),
+                ..Default::default()
+            },
             converter_form: MediaConverterForm::default(),
             torrent_form: TorrentSelectionForm::default(),
             browser_popup: None,
@@ -2078,7 +2155,23 @@ impl JustDownItApp {
                 } else {
                     "bestvideo+bestaudio/best".to_string()
                 };
+                if v && self.media_form.audio_extract_format.trim().is_empty() {
+                    self.media_form.audio_extract_format = "mp3".to_string();
+                }
                 Task::none()
+            }
+            Message::MediaAudioFormatChanged(fmt) => {
+                self.media_form.audio_extract_format = fmt;
+                Task::none()
+            }
+            Message::MediaSponsorBlockChanged(mode) => {
+                self.media_form.sponsorblock_mode = mode;
+                Task::none()
+            }
+            Message::MediaMinimizeToMain => {
+                let close_media = self.close_window_kind(&WindowKind::MediaDownload);
+                let focus_main = self.open_or_focus_window(WindowKind::Main);
+                Task::batch([close_media, focus_main])
             }
             Message::MediaProbe => {
                 let Some(b) = self.backend.clone() else {
@@ -2111,11 +2204,48 @@ impl JustDownItApp {
                 let Some(b) = self.backend.clone() else {
                     return Task::none();
                 };
-                let url = self.media_form.url.trim().to_string();
+                let mut url = self.media_form.url.trim().to_string();
                 if url.is_empty() {
                     return Task::none();
                 }
-                let format_id = self.media_form.format_id.clone();
+                let mut headers = HashMap::new();
+                if let Some(info) = &self.media_form.info {
+                    if let Some(resolved_url) = &info.resolved_stream_url {
+                        url = resolved_url.clone();
+                    }
+                    if let Some(resolved_ref) = &info.resolved_referer {
+                        headers.insert("Referer".to_string(), resolved_ref.clone());
+                    }
+                }
+                if !self.media_form.referer.trim().is_empty() {
+                    headers.insert(
+                        "Referer".to_string(),
+                        self.media_form.referer.trim().to_string(),
+                    );
+                }
+                if !self.media_form.user_agent.trim().is_empty() {
+                    headers.insert(
+                        "User-Agent".to_string(),
+                        self.media_form.user_agent.trim().to_string(),
+                    );
+                }
+
+                // Pack v0.3.1 audio extraction + SponsorBlock directives cleanly for YtDlpMediaEngine.
+                let mut format_directive = self.media_form.format_id.trim().to_string();
+                if self.media_form.audio_only {
+                    let af = if self.media_form.audio_extract_format.trim().is_empty() {
+                        "mp3"
+                    } else {
+                        self.media_form.audio_extract_format.trim()
+                    };
+                    format_directive.push_str(&format!("|audio={af}"));
+                }
+                match self.media_form.sponsorblock_mode {
+                    SponsorBlockMode::MarkChapters => format_directive.push_str("|sb=mark"),
+                    SponsorBlockMode::Remove => format_directive.push_str("|sb=remove"),
+                    SponsorBlockMode::Off => {}
+                }
+
                 let req = DownloadRequest {
                     url,
                     save_directory: if self.media_form.save_dir.trim().is_empty() {
@@ -2128,6 +2258,7 @@ impl JustDownItApp {
                     } else {
                         "Video".to_string()
                     }),
+                    headers,
                     cookies: (!self.media_form.cookies.is_empty())
                         .then(|| self.media_form.cookies.clone()),
                     auto_start: false,
@@ -2138,7 +2269,7 @@ impl JustDownItApp {
                     async move {
                         let mut item = b.engine.enqueue(req).await.map_err(|e| e.to_string())?;
                         item.protocol = DownloadProtocol::Media;
-                        item.media_format_id = Some(format_id);
+                        item.media_format_id = Some(format_directive);
                         b.download_repo
                             .upsert(&item)
                             .await
@@ -2151,13 +2282,14 @@ impl JustDownItApp {
                 Task::batch([close_task, run_task])
             }
 
-            // Media Converter Window handlers
+            // Media Converter & Shrink-to-Size Window handlers
             Message::ConverterPickFiles => {
                 if let Some(files) = rfd::FileDialog::new()
                     .add_filter(
                         "Media",
                         &[
                             "mp4", "mkv", "webm", "avi", "mov", "mp3", "wav", "flac", "m4a",
+                            "opus", "ogg",
                         ],
                     )
                     .pick_files()
@@ -2171,15 +2303,91 @@ impl JustDownItApp {
                 Task::none()
             }
             Message::ConverterFilesPicked(paths) => {
+                let first_new = paths.first().cloned();
                 self.converter_form.files.extend(paths);
+                if let (Some(b), Some(first)) = (self.backend.clone(), first_new) {
+                    return Task::perform(
+                        async move {
+                            b.media_converter
+                                .probe_file(std::path::Path::new(&first))
+                                .await
+                                .map_err(|e| e.to_string())
+                        },
+                        Message::ConverterProbed,
+                    );
+                }
+                Task::none()
+            }
+            Message::ConverterClearFiles => {
+                self.converter_form.files.clear();
+                self.converter_form.probe_summary = None;
+                self.converter_form.shrink_plan = None;
+                self.converter_form.status.clear();
+                Task::none()
+            }
+            Message::ConverterToggleShrinkMode(shrink) => {
+                self.converter_form.mode_shrink = shrink;
+                self.recompute_converter_shrink_plan();
                 Task::none()
             }
             Message::ConverterFormatChanged(f) => {
                 self.converter_form.target_format = f;
                 Task::none()
             }
+            Message::ConverterVideoCodecChanged(c) => {
+                self.converter_form.video_codec = c;
+                Task::none()
+            }
+            Message::ConverterCrfChanged(v) => {
+                self.converter_form.crf_text = v;
+                Task::none()
+            }
+            Message::ConverterMaxHeightChanged(v) => {
+                self.converter_form.max_height_text = v;
+                Task::none()
+            }
+            Message::ConverterAudioBitrateChanged(v) => {
+                self.converter_form.audio_bitrate_text = v;
+                Task::none()
+            }
+            Message::ConverterTrimStartChanged(v) => {
+                self.converter_form.trim_start = v;
+                Task::none()
+            }
+            Message::ConverterTrimEndChanged(v) => {
+                self.converter_form.trim_end = v;
+                Task::none()
+            }
             Message::ConverterOverwriteToggled(v) => {
                 self.converter_form.overwrite_original = v;
+                Task::none()
+            }
+            Message::ConverterShrinkPresetChanged(preset) => {
+                self.converter_form.shrink_preset = preset;
+                if let ShrinkPreset::CustomMb(mb) = preset {
+                    self.converter_form.shrink_custom_mb_text = mb.to_string();
+                }
+                self.recompute_converter_shrink_plan();
+                Task::none()
+            }
+            Message::ConverterShrinkCustomMbChanged(v) => {
+                self.converter_form.shrink_custom_mb_text = v.clone();
+                if let Ok(mb) = v.trim().parse::<u64>() {
+                    self.converter_form.shrink_preset = ShrinkPreset::CustomMb(mb.max(1));
+                    self.recompute_converter_shrink_plan();
+                }
+                Task::none()
+            }
+            Message::ConverterProbed(res) => {
+                match res {
+                    Ok(summary) => {
+                        self.converter_form.probe_summary = Some(summary);
+                        self.recompute_converter_shrink_plan();
+                    }
+                    Err(e) => {
+                        self.converter_form.status = format!("Probe info: {e}");
+                    }
+                }
                 Task::none()
             }
             Message::ConverterRun => {
@@ -2190,79 +2398,97 @@ impl JustDownItApp {
                 if files.is_empty() {
                     return Task::none();
                 }
+                let shrink_mode = self.converter_form.mode_shrink;
+                let target_bytes = self.converter_form.shrink_preset.target_bytes();
                 let fmt = self.converter_form.target_format.clone();
+                let vcodec = self.converter_form.video_codec.clone();
+                let crf = self
+                    .converter_form
+                    .crf_text
+                    .trim()
+                    .parse::<u8>()
+                    .unwrap_or(23);
+                let max_height = self
+                    .converter_form
+                    .max_height_text
+                    .trim()
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|&h| h >= 144);
+                let audio_kbps = self
+                    .converter_form
+                    .audio_bitrate_text
+                    .trim()
+                    .parse::<u32>()
+                    .unwrap_or(192);
+                let trim_start = (!self.converter_form.trim_start.trim().is_empty())
+                    .then(|| self.converter_form.trim_start.trim().to_string());
+                let trim_end = (!self.converter_form.trim_end.trim().is_empty())
+                    .then(|| self.converter_form.trim_end.trim().to_string());
                 let overwrite = self.converter_form.overwrite_original;
                 self.converter_form.running = true;
-                self.converter_form.status = "Converting with FFmpeg...".into();
+                self.converter_form.status = if shrink_mode {
+                    format!(
+                        "Shrinking {} file(s) under {} MB (2-pass FFmpeg)...",
+                        files.len(),
+                        target_bytes / (1024 * 1024)
+                    )
+                } else {
+                    format!("Converting {} file(s) to .{fmt}...", files.len())
+                };
                 Task::perform(
                     async move {
                         let mut ok_count = 0usize;
+                        let mut last_err = None;
                         for f in &files {
-                            let item = DownloadItem {
-                                id: "conv".into(),
-                                url: String::new(),
-                                original_url: String::new(),
-                                filename: PathBuf::from(f)
-                                    .file_name()
-                                    .and_then(|n| n.to_str())
-                                    .unwrap_or("media")
-                                    .to_string(),
-                                save_directory: PathBuf::from(f)
-                                    .parent()
-                                    .map(|p| p.to_string_lossy().into_owned())
-                                    .unwrap_or_default(),
-                                final_path: f.clone(),
-                                temp_path: String::new(),
-                                protocol: DownloadProtocol::Media,
-                                status: DownloadStatus::Completed,
-                                category: "Video".into(),
-                                queue_id: "main".into(),
-                                total_bytes: 0,
-                                downloaded_bytes: 0,
-                                supports_ranges: false,
-                                etag: None,
-                                last_modified: None,
-                                mime_type: None,
-                                headers_json: None,
-                                cookies_json: None,
-                                auth_type: AuthType::None,
-                                auth_payload: None,
-                                proxy_json: None,
-                                max_connections: 1,
-                                speed_limit_bps: 0,
-                                expected_hash_algo: None,
-                                expected_hash_value: None,
-                                actual_hash_value: None,
-                                hash_verified: None,
-                                media_format_id: None,
-                                torrent_info_hash: None,
-                                torrent_selected_files_json: None,
-                                share_ratio_limit: None,
-                                upload_limit_bps: 0,
-                                mirror_urls_json: None,
-                                sequential_mode: false,
-                                error_message: None,
-                                retry_count: 0,
-                                created_at: chrono::Utc::now(),
-                                started_at: None,
-                                completed_at: None,
-                                updated_at: chrono::Utc::now(),
+                            let res = if shrink_mode {
+                                b.media_converter
+                                    .shrink_file(
+                                        std::path::Path::new(f),
+                                        None,
+                                        target_bytes,
+                                        |_| {},
+                                    )
+                                    .await
+                                    .map(|(p, _)| p)
+                            } else {
+                                let req = MediaConvertRequest {
+                                    input_path: f.clone(),
+                                    output_directory: String::new(),
+                                    target_format: fmt.clone(),
+                                    overwrite_original: overwrite,
+                                    video_codec: vcodec.clone(),
+                                    crf,
+                                    preset: "medium".to_string(),
+                                    max_height,
+                                    audio_bitrate_kbps: audio_kbps,
+                                    trim_start: trim_start.clone(),
+                                    trim_end: trim_end.clone(),
+                                };
+                                b.media_converter.convert_file(&req, |_| {}).await
                             };
-                            let opts = PostProcessOptions {
-                                auto_convert_media: true,
-                                auto_convert_video_format: Some(fmt.clone()),
-                                auto_convert_audio_format: Some(fmt.clone()),
-                                auto_convert_overwrite_original: overwrite,
-                                ..Default::default()
-                            };
-                            if b.post_processor.execute(&item, &opts).await.is_ok() {
-                                ok_count += 1;
+                            match res {
+                                Ok(_) => ok_count += 1,
+                                Err(e) => last_err = Some(e.to_string()),
                             }
                         }
-                        Ok(format!(
-                            "Converted {ok_count}/{} file(s) to .{fmt}",
-                            files.len()
-                        ))
+                        if ok_count == 0 {
+                            if let Some(err) = last_err {
+                                return Err(err);
+                            }
+                        }
+                        if shrink_mode {
+                            Ok(format!(
+                                "Shrunk {ok_count}/{} file(s) under {} MB",
+                                files.len(),
+                                target_bytes / (1024 * 1024)
+                            ))
+                        } else {
+                            Ok(format!(
+                                "Converted {ok_count}/{} file(s) to .{fmt}",
+                                files.len()
+                            ))
+                        }
                     },
                     Message::ConverterFinished,
                 )
@@ -2869,6 +3095,88 @@ impl JustDownItApp {
                 self.draft_settings.auto_convert_media = v;
                 Task::none()
             }
+            Message::SettingsPpRuleNameChanged(v) => {
+                self.pp_rule_draft_name = v;
+                Task::none()
+            }
+            Message::SettingsPpRuleDomainChanged(v) => {
+                self.pp_rule_draft_domain = v;
+                Task::none()
+            }
+            Message::SettingsPpRuleExtsChanged(v) => {
+                self.pp_rule_draft_exts = v;
+                Task::none()
+            }
+            Message::SettingsPpRuleFormatChanged(v) => {
+                self.pp_rule_draft_format = v;
+                Task::none()
+            }
+            Message::SettingsAddPpRule => {
+                let target_fmt = self
+                    .pp_rule_draft_format
+                    .trim()
+                    .trim_start_matches('.')
+                    .to_ascii_lowercase();
+                if target_fmt.is_empty() {
+                    return Task::none();
+                }
+                let name = if self.pp_rule_draft_name.trim().is_empty() {
+                    if self.pp_rule_draft_domain.trim().is_empty() {
+                        format!("Convert -> .{target_fmt}")
+                    } else {
+                        format!("{} -> .{target_fmt}", self.pp_rule_draft_domain.trim())
+                    }
+                } else {
+                    self.pp_rule_draft_name.trim().to_string()
+                };
+                let exts = if self.pp_rule_draft_exts.trim().is_empty() {
+                    "*".to_string()
+                } else {
+                    self.pp_rule_draft_exts.trim().to_string()
+                };
+                self.draft_settings
+                    .custom_post_process_rules
+                    .push(CustomPostProcessRule {
+                        name,
+                        domain_pattern: self.pp_rule_draft_domain.trim().to_string(),
+                        source_extensions: exts,
+                        action_type: PostProcessActionType::ConvertMedia,
+                        target_format: target_fmt,
+                        ..Default::default()
+                    });
+                self.pp_rule_draft_name.clear();
+                self.pp_rule_draft_domain.clear();
+                Task::none()
+            }
+            Message::SettingsTogglePpRule(id) => {
+                if let Some(r) = self
+                    .draft_settings
+                    .custom_post_process_rules
+                    .iter_mut()
+                    .find(|r| r.id == id)
+                {
+                    r.is_enabled = !r.is_enabled;
+                }
+                Task::none()
+            }
+            Message::SettingsRemovePpRule(id) => {
+                self.draft_settings
+                    .custom_post_process_rules
+                    .retain(|r| r.id != id);
+                Task::none()
+            }
+            Message::SettingsCopyMcpSnippet => {
+                let snippet = self.mcp_stdio_config_snippet();
+                if self.clipboard.is_none() {
+                    self.clipboard = arboard::Clipboard::new().ok();
+                }
+                if let Some(cb) = self.clipboard.as_mut() {
+                    let _ = cb.set_text(snippet);
+                    self.status_banner =
+                        Some("Copied Stdio MCP config JSON to clipboard".to_string());
+                }
+                Task::none()
+            }
             Message::SettingsToggleRemoteWeb(v) => {
                 self.draft_settings.remote_web_api_enabled = v;
                 if v && self.draft_settings.remote_web_api_key.trim().is_empty() {
@@ -3130,6 +3438,36 @@ impl JustDownItApp {
                 Task::none()
             }
         }
+    }
+
+    pub fn recompute_converter_shrink_plan(&mut self) {
+        if let Some(summary) = &self.converter_form.probe_summary {
+            let target = self.converter_form.shrink_preset.target_bytes();
+            self.converter_form.shrink_plan = Some(plan_shrink(summary, target));
+        } else {
+            self.converter_form.shrink_plan = None;
+        }
+    }
+
+    pub fn native_host_binary_path(&self) -> PathBuf {
+        #[cfg(windows)]
+        let name = "jdi-native-host.exe";
+        #[cfg(not(windows))]
+        let name = "jdi-native-host";
+        self.boot.paths.install_dir().join(name)
+    }
+
+    pub fn mcp_stdio_config_snippet(&self) -> String {
+        let host = self.native_host_binary_path();
+        serde_json::to_string_pretty(&serde_json::json!({
+            "mcpServers": {
+                "justdownit": {
+                    "command": host.to_string_lossy(),
+                    "args": ["mcp"]
+                }
+            }
+        }))
+        .unwrap_or_default()
     }
 
     pub fn filtered_presets(&self) -> Vec<&'static crate::theme::ThemePresetDefinition> {

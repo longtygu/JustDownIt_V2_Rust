@@ -15,13 +15,16 @@
   - **64-byte Resume Overlap Verification**, `ETag`/`Last-Modified` validation, and expired-URL **Refresh Address** without losing downloaded chunks.
   - **Remote ZIP Explorer**: inspect and extract single files from massive remote `.zip` archives over HTTP Range requests with CRC-32 & Zip-Bomb protection.
   - **Live Media Preview**: authenticated loopback `HttpPartPreviewServer` with full RFC 9110 suffix range (`bytes=-N`) streaming for watching `.part` videos while downloading.
-- **Full Protocol & Automation Suite**:
-  - **HTTP/HTTPS**, **FTP/FTPS** (strict `rustls` TLS — zero plaintext downgrade), **SFTP** (`russh`), **BitTorrent / Magnet** (`librqbit`), **Media** (`yt-dlp` + `ffmpeg` with ephemeral `0600` zeroized cookie files), opt-in **TLS Impersonation**, and opt-in **Debrid** (RealDebrid, AllDebrid, Premiumize, TorBox).
-  - **Post-Processing**: safe archive extraction (`.zip`, `.7z`, `.tar.gz`, `.rar` with Zip-Slip & Zip-Bomb guards), OS antivirus scanning (Defender / ClamAV), FFmpeg media conversion, and custom rules.
+- **Full Protocol, Media & Automation Suite**:
+  - **HTTP/HTTPS** (with bounded HEAD/Range timeouts & one-shot relay bypass for Send Anywhere), **FTP/FTPS** (strict `rustls` TLS — zero plaintext downgrade), **SFTP** (`russh`), **BitTorrent / Magnet / local `.torrent`** (`librqbit`), opt-in **TLS Impersonation**, and opt-in **Debrid** (RealDebrid, AllDebrid, Premiumize, TorBox).
+  - **Universal Media Suite**: `yt-dlp` + `ffmpeg` (ephemeral `0600` zeroized cookie files, native audio extraction `mp3`/`flac`/`m4a`/`opus`/`ogg`/`wav`, HLS HTTP 400 resilience, privacy-preserving **SponsorBlock** `SHA-256[:4]` hash-prefix support, and **Embedded Media Stream Resolver** for generic HLS/DASH/JSON-LD/iframe pages).
+  - **FFmpeg Media Converter & Shrink-to-Size**: full metadata probe, codec/CRF/resolution/trim controls, plus **2-pass Target-Size Compression** (Discord 10 MB, WhatsApp 16 MB, Email 25 MB, or custom MB) with pre-flight quality grading.
+  - **Post-Processing & Windows Security**: safe archive extraction (`.zip`, `.7z`, `.tar.gz`, `.rar` with Zip-Slip & Zip-Bomb guards), Windows **Mark-of-the-Web (`:Zone.Identifier` ADS)** tagging, OS antivirus scanning (Defender / ClamAV), and **Domain-Scoped Custom Post-Processing Rules**.
   - **Queues, Overnight Scheduler, 5-Mode Eco/Power Policy** (`Eco`, `Balance`, `Turbo`, `24/7`, `Auto`), **Wildcard Batch Expander**, and **Clipboard Monitor**.
-- **Browser Extension, Native Host & Remote APIs (`jdi-native-host`, `jdi-web`)**:
-  - Ultra-light standalone `jdi-native-host` binary (~330 KB, `#![forbid(unsafe_code)]`) bridging MV3 Chrome/Edge/Brave/Vivaldi/Cốc Cốc/Firefox extensions to local OS IPC (Windows Owner-SID Named Pipe / Unix `0600` Domain Socket).
-  - Opt-in **LAN Remote Web UI**, live WebSocket telemetry, **Aria2 JSON-RPC** (`/jsonrpc`), and **Model Context Protocol (MCP)** server (`/mcp`) protected by constant-time SHA-256 API keys & per-IP rate limiting.
+- **Browser Extension, Native Host, Stdio MCP & CLI (`jdi-native-host`, `jdi-web`)**:
+  - Ultra-light standalone `jdi-native-host` binary (~370 KB, `#![forbid(unsafe_code)]`) bridging MV3 Chrome/Edge/Brave/Vivaldi/Cốc Cốc/Firefox extensions (universal video & audio sniffing engine) to local OS IPC (Windows Owner-SID Named Pipe / Unix `0600` Domain Socket).
+  - **Zero-Port AI Agent Stdio MCP & Scriptable CLI**: run `jdi-native-host mcp` (for Claude Desktop, Cursor, VS Code, Windsurf) or `jdi-native-host add/list/wait/pause/resume/limit/stats/open` directly over local IPC with zero open TCP ports (opt-in via Settings → Integrations).
+  - Opt-in **LAN Remote Web UI**, live WebSocket telemetry, **Aria2 JSON-RPC** (`/jsonrpc`), and HTTP **MCP** (`/mcp`) protected by constant-time SHA-256 API keys & per-IP rate limiting.
 - **Pure-Rust Multi-Window GUI (`jdi-desktop`)**:
   - Built on `iced::daemon` defaulting to deterministic **CPU `tiny-skia`** rendering (zero GPU driver crashes) with an opt-in **`wgpu` GPU toggle** in Settings.
   - **25 Built-In Themes** (15 authentic OS skins including Win11, Win10, WinXP, Win7 Aero, Win8 Metro, Win98 Classic, macOS Aqua/Graphite, Apple Liquid Glass, GNOME Adwaita, KDE Breeze, Ubuntu Yaru, Kali XFCE + 10 developer styles) + JSON/Base16/pywal importer.
@@ -70,8 +73,9 @@ cargo build --release -p jdi-desktop -p jdi-native-host
 | **Linux x64** | `./packaging/linux/package-linux.sh 1.0.0` | `JustDownIt-V2-v1.0.0-linux-x64.deb`, `.tar.gz`, `.AppImage` |
 | **macOS arm64 / x64** | `./packaging/macos/package-macos.sh 1.0.0 arm64` | `JustDownIt-V2-v1.0.0-macos-arm64.dmg`, `JustDownIt-V2-v1.0.0-macos-x64.dmg` |
 
-### Verifying Checksums
-Download `SHA256SUMS.txt` alongside your release artifact and verify:
+### Verifying Checksums & Sigstore Provenance
+Every GitHub Release includes both **`SHA256SUMS.txt`** and a cryptographic **Sigstore Build Provenance Attestation**:
+- **Cryptographic Provenance (GitHub CLI)**: `gh attestation verify <file> -R longtygu/JustDownIt_V2_Rust`
 - **Windows PowerShell**: `Get-FileHash .\JustDownIt-V2-v1.0.0-win-x64-portable.zip -Algorithm SHA256`
 - **macOS / Linux**: `sha256sum -c SHA256SUMS.txt --ignore-missing`
 
@@ -82,6 +86,7 @@ xattr -dr com.apple.quarantine "/Applications/JustDownIt V2.app"
 
 ---
 
-## License
+## License & Acknowledgements
 
 Licensed under the [MIT License](LICENSE).
+Selected architectural patterns (Windows `Zone.Identifier` ADS tagging, Stdio MCP/CLI native-host ergonomics, 2-pass target-size media shrinking, SponsorBlock hash-prefix lookup, and Sigstore build provenance attestations) were inspired by the MIT-licensed [Prism Download Manager](https://github.com/FortoGraphy/prism-download-manager).

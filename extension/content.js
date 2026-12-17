@@ -55,15 +55,15 @@
     }
   }
 
-  function collectVideosDeep(root = document, out = [], depth = 0) {
+  function collectMediaDeep(root = document, out = [], depth = 0) {
     if (!root || depth > 8) return out;
     try {
-      for (const v of root.querySelectorAll("video")) {
-        out.push(v);
+      for (const m of root.querySelectorAll("video, bwp-video, audio")) {
+        out.push(m);
       }
       for (const el of root.querySelectorAll("*")) {
         if (el.shadowRoot && el.tagName !== "JDI-VIDEO-OVERLAY") {
-          collectVideosDeep(el.shadowRoot, out, depth + 1);
+          collectMediaDeep(el.shadowRoot, out, depth + 1);
         }
       }
     } catch {
@@ -72,50 +72,161 @@
     return out;
   }
 
+  function classifyMediaUrl(candidate, tagName = "") {
+    const lower = (candidate || "").toLowerCase();
+    if (/\.m3u8(\?|$)/i.test(lower)) return { type: "hls", mime: "application/vnd.apple.mpegurl" };
+    if (/\.mpd(\?|$)/i.test(lower)) return { type: "dash", mime: "application/dash+xml" };
+    if (/\.(mp3|m4a|flac|aac|ogg|oga|opus|wav|weba)(\?|$)/i.test(lower) || tagName === "AUDIO") {
+      return { type: "audio", mime: "audio/mpeg" };
+    }
+    return { type: "video", mime: "video/mp4" };
+  }
+
+  function collectJsonLdMediaUrls() {
+    const urls = [];
+    try {
+      const scripts = document.querySelectorAll('script[type="application/ld+json"]');
+      for (const s of scripts) {
+        const text = s.textContent || "";
+        if (!text || text.length > 200_000) continue;
+        const matches = text.matchAll(/"(?:contentUrl|embedUrl)"\s*:\s*"(https?:\\\/\\\/[^"]+|https?:\/\/[^"]+)"/gi);
+        for (const m of matches) {
+          const raw = (m[1] || "").replace(/\\\//g, "/");
+          if (/\.(m3u8|mpd|mp4|webm|mp3|m4a|flac|ogg|opus|wav|aac)(\?|$)/i.test(raw)) {
+            urls.push(raw);
+          }
+        }
+      }
+    } catch {
+      // Ignore malformed JSON-LD.
+    }
+    return urls;
+  }
+
+  function collectPerformanceMediaUrls() {
+    const urls = [];
+    try {
+      const entries = performance.getEntriesByType?.("resource") || [];
+      for (const entry of entries) {
+        const u = entry?.name || "";
+        if (!/^https?:\/\//i.test(u)) continue;
+        if (/(?:1s_blank|blank|empty|spacer)\.mp4(\?|$)/i.test(u)) continue;
+        if (/\.(m3u8|mpd|mp4|m4v|webm|mp3|m4a|flac|ogg|oga|opus|wav|aac)(\?|$)/i.test(u)) {
+          if (!/(?:seg[-_]?\d+|chunk[-_]?\d+|frag[-_]?\d+)\.(?:aac|m4s|ts)(\?|$)/i.test(u)) {
+            urls.push(u);
+          }
+        }
+      }
+    } catch {
+      // Ignore restricted performance API.
+    }
+    return urls.slice(-12);
+  }
+
   function collectPageMediaMetadata() {
     const pageUrl = window.location.href;
     const host = window.location.hostname.toLowerCase();
     const ytId = extractYouTubeVideoId(pageUrl);
 
-    const ytTitleEl = document.querySelector("h1.ytd-watch-metadata yt-formatted-string, ytd-watch-metadata h1");
+    const ytTitleEl = document.querySelector(
+      "h1.ytd-watch-metadata yt-formatted-string, ytd-watch-metadata h1, h1.video-title, h1.video_title, h1.soundTitle__title span, .zm-song-info .song-title"
+    );
     const rawTitle =
       (ytTitleEl && ytTitleEl.textContent && ytTitleEl.textContent.trim()) ||
       getMetaContent('meta[property="og:title"]') ||
       getMetaContent('meta[name="twitter:title"]') ||
       document.title ||
       "";
-    const title = rawTitle.replace(/\s*-\s*YouTube$/i, "").trim();
+    const title = rawTitle
+      .replace(/(?:\s*-\s*YouTube|_哔哩哔哩_bilibili|\s*[-_|]\s*(?:爱奇艺|iQIYI|优酷|Youku|腾讯视频|WeTV|芒果TV|SoundCloud|Zing MP3|NhacCuaTui))$/i, "")
+      .trim();
 
-    const videos = collectVideosDeep();
+    const mediaEls = collectMediaDeep();
+    const videos = mediaEls.filter((m) => m.tagName !== "AUDIO");
+    const audios = mediaEls.filter((m) => m.tagName === "AUDIO");
     let poster = "";
     let duration = "";
     const directSources = [];
 
-    for (const v of videos) {
-      if (!poster && v.poster && /^https?:\/\//i.test(v.poster)) {
-        poster = v.poster;
+    const pushDirectSource = (candidate, quality = "", tagName = "") => {
+      if (
+        !/^https?:\/\//i.test(candidate) ||
+        /(?:1s_blank|blank|empty|spacer)\.mp4(\?|$)/i.test(candidate) ||
+        directSources.some((d) => d.url === candidate)
+      ) {
+        return;
       }
-      if (!duration && v.duration && Number.isFinite(v.duration) && v.duration > 1) {
-        duration = formatDuration(v.duration);
+      const kind = classifyMediaUrl(candidate, tagName);
+      directSources.push({
+        url: candidate,
+        type: kind.type,
+        quality,
+        mime: kind.mime
+      });
+    };
+
+    for (const m of mediaEls) {
+      if (!poster && m.poster && /^https?:\/\//i.test(m.poster)) {
+        poster = m.poster;
+      }
+      if (!duration && m.duration && Number.isFinite(m.duration) && m.duration > 1) {
+        duration = formatDuration(m.duration);
       }
 
       const candidates = [];
-      if (v.currentSrc) candidates.push(v.currentSrc);
-      if (v.src) candidates.push(v.src);
-      for (const srcEl of v.querySelectorAll("source")) {
+      if (m.currentSrc) candidates.push(m.currentSrc);
+      if (m.src) candidates.push(m.src);
+      for (const srcEl of m.querySelectorAll("source")) {
         if (srcEl.src) candidates.push(srcEl.src);
       }
 
+      const quality = m.videoHeight ? `${m.videoHeight}p` : (m.tagName === "AUDIO" ? "Audio" : "");
       for (const candidate of candidates) {
-        if (/^https?:\/\//i.test(candidate) && !directSources.some((d) => d.url === candidate)) {
-          const quality = v.videoHeight ? `${v.videoHeight}p` : "";
-          directSources.push({
-            url: candidate,
-            quality,
-            mime: "video/mp4"
-          });
+        pushDirectSource(candidate, quality, m.tagName);
+      }
+    }
+
+    // Detect embedded HLS/DASH/Audio/Video attributes on streaming pages & audio players
+    try {
+      const serverEls = document.querySelectorAll(
+        '.streaming-server[data-link], [data-type="m3u8"][data-link], [data-type="mpd"][data-link], [data-link*=".m3u8"], [data-m3u8], [data-src*=".m3u8"], [data-audio], [data-mp3], [data-src*=".mp3"], [data-src*=".m4a"], [data-file*=".mp3"], [data-file*=".mp4"], [data-file*=".m3u8"]'
+      );
+      for (const el of serverEls) {
+        const raw =
+          el.getAttribute("data-link") ||
+          el.getAttribute("data-m3u8") ||
+          el.getAttribute("data-audio") ||
+          el.getAttribute("data-mp3") ||
+          el.getAttribute("data-file") ||
+          el.getAttribute("data-src") ||
+          "";
+        if (!raw) continue;
+        let abs = "";
+        try {
+          abs = new URL(raw.trim(), window.location.href).href;
+        } catch {
+          continue;
+        }
+        const dt = (el.getAttribute("data-type") || "").toLowerCase();
+        const isMediaAttr =
+          dt === "m3u8" ||
+          dt === "mpd" ||
+          /\.(m3u8|mpd|mp4|webm|mp3|m4a|flac|ogg|opus|wav|aac)(\?|$)/i.test(abs);
+        if (isMediaAttr) {
+          const label = el.textContent?.trim()?.slice(0, 24) || "";
+          pushDirectSource(abs, label);
         }
       }
+    } catch {
+      // Ignore DOM query errors.
+    }
+
+    // Also inspect Schema.org JSON-LD (VideoObject / AudioObject) & PerformanceResourceTiming for JS-loaded streams
+    for (const u of collectJsonLdMediaUrls()) {
+      pushDirectSource(u, "Schema");
+    }
+    for (const u of collectPerformanceMediaUrls()) {
+      pushDirectSource(u);
     }
 
     let thumbnail =
@@ -164,10 +275,35 @@
       }
     }
 
-    const isKnownVideoPage =
+    // Canonicalize Bilibili (?p=N preserved, tracking params stripped) and Douyin modal_id URLs
+    try {
+      const parsedCur = new URL(resolvedPageUrl);
+      if (/(?:^|\.)bilibili\.com$/i.test(host) && /\/video\/(?:BV[0-9A-Za-z]+|av\d+)/i.test(parsedCur.pathname)) {
+        const part = parsedCur.searchParams.get("p");
+        parsedCur.search = part && /^\d+$/.test(part) ? `?p=${part}` : "";
+        parsedCur.hash = "";
+        resolvedPageUrl = parsedCur.toString();
+      } else if (/(?:^|\.)douyin\.com$/i.test(host)) {
+        const modalId = parsedCur.searchParams.get("modal_id");
+        if (modalId && /^\d{15,22}$/.test(modalId)) {
+          resolvedPageUrl = `https://www.douyin.com/video/${modalId}`;
+        }
+      }
+    } catch {
+      // Keep original URL.
+    }
+
+    const isAudioPlatform =
+      /(?:^|\.)(?:soundcloud\.com|zingmp3\.vn|nhaccuatui\.com|bandcamp\.com|mixcloud\.com|audiomack\.com|chiasenhac\.vn|music\.163\.com|y\.qq\.com|podcasts\.apple\.com)$/i.test(host) &&
+      !/\/video-clip\//i.test(resolvedPageUrl);
+
+    const isDedicatedPlatformPage =
       Boolean(ytId) ||
-      /(vimeo\.com\/\d+|tiktok\.com\/.*\/video\/\d+|facebook\.com\/.*\/(videos|reel|watch)|fb\.watch|instagram\.com\/(reel|p|tv)\/|x\.com\/.*\/status\/|twitter\.com\/.*\/status\/|reddit\.com\/r\/.*\/comments\/|bilibili\.com\/video|dailymotion\.com\/video|twitch\.tv\/videos|kick\.com\/|rumble\.com\/|streamable\.com\/|douyin\.com\/)/i.test(resolvedPageUrl) ||
-      (!isTikTokFeedPage && videos.length > 0);
+      /(vimeo\.com\/\d+|tiktok\.com\/.*\/video\/\d+|facebook\.com\/.*\/(videos|reel|watch)|fb\.watch|instagram\.com\/(reel|p|tv)\/|x\.com\/.*\/status\/|twitter\.com\/.*\/status\/|reddit\.com\/r\/.*\/comments\/|bilibili\.com\/(?:video|bangumi\/play|cheese\/play|list)\/|bilibili\.tv\/.*\/(?:video|play)\/|b23\.tv\/|iqiyi\.com\/(?:v|w|a)_|iq\.com\/(?:play|album)\/|youku\.com\/(?:v_show\/id_|mid_video\/id_|video\?vid=)|v\.qq\.com\/x\/(?:cover|page)\/|wetv\.vip\/.*\/play\/|mgtv\.com\/b\/|acfun\.cn\/(?:v\/ac|bangumi\/aa)|sohu\.com\/v\/|viki\.com\/videos\/|nicovideo\.jp\/watch\/|dailymotion\.com\/video|twitch\.tv\/videos|kick\.com\/|rumble\.com\/|streamable\.com\/|douyin\.com\/video\/|xiaohongshu\.com\/(?:explore|discovery\/item)\/|soundcloud\.com\/[^/?#]+\/[^/?#]+|zingmp3\.vn\/(?:bai-hat|album|playlist|video-clip)\/|nhaccuatui\.com\/(?:bai-hat|playlist|video)\/|bandcamp\.com\/(?:track|album)\/|mixcloud\.com\/[^/?#]+\/[^/?#]+|audiomack\.com\/[^/?#]+\/(?:song|album)\/|music\.163\.com\/.*(?:song|mv)|y\.qq\.com\/n\/ryqq\/(?:songDetail|mv)|podcasts\.apple\.com\/.*\/podcast\/)/i.test(resolvedPageUrl);
+
+    const isKnownVideoPage =
+      isDedicatedPlatformPage ||
+      (!isTikTokFeedPage && (videos.length > 0 || audios.length > 0 || directSources.length > 0));
 
     return {
       pageUrl: resolvedPageUrl,
@@ -176,6 +312,8 @@
       thumbnail,
       duration,
       isKnownVideoPage,
+      isDedicatedPlatformPage,
+      isAudioPlatform,
       isYouTube: Boolean(ytId),
       directSources
     };

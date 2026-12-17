@@ -190,7 +190,10 @@ impl GitHubAppUpdater {
             )));
         }
         let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
-        if !TRUSTED_GITHUB_HOSTS.contains(&host.as_str()) {
+        let trusted = TRUSTED_GITHUB_HOSTS.contains(&host.as_str())
+            || host.ends_with(".github.com")
+            || host.ends_with(".githubusercontent.com");
+        if !trusted {
             return Err(CoreError::Security(format!(
                 "refusing untrusted update host '{host}'"
             )));
@@ -412,6 +415,73 @@ impl GitHubAppUpdater {
         }
         Ok(dest)
     }
+}
+
+/// Extracts a downloaded update ZIP archive with strict Zip-Slip, entry-count (5,000),
+/// and uncompressed byte-size (2 GiB) caps matching v0.2.8+ hardening.
+pub fn extract_update_zip_safely(zip_path: &Path, destination_dir: &Path) -> Result<()> {
+    const MAX_ENTRIES: usize = 5_000;
+    const MAX_TOTAL_UNCOMPRESSED: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
+
+    std::fs::create_dir_all(destination_dir)?;
+    let canonical_root = std::fs::canonicalize(destination_dir)?;
+    let file = std::fs::File::open(zip_path)?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|e| CoreError::Internal(format!("invalid update zip archive: {e}")))?;
+
+    if archive.len() > MAX_ENTRIES {
+        return Err(CoreError::Security(format!(
+            "update archive contains too many entries ({})",
+            archive.len()
+        )));
+    }
+
+    let mut total_bytes = 0u64;
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| CoreError::Internal(format!("failed to read zip entry {i}: {e}")))?;
+        let raw_name = entry.name().replace('\\', "/");
+        if raw_name.is_empty() || raw_name.starts_with('/') || raw_name.contains("..") {
+            return Err(CoreError::Security(format!(
+                "unsafe path in update archive: '{raw_name}'"
+            )));
+        }
+        let Some(rel_path) = entry.enclosed_name() else {
+            return Err(CoreError::Security(format!(
+                "zip-slip traversal blocked in update archive: '{raw_name}'"
+            )));
+        };
+        let target_path = canonical_root.join(rel_path);
+        if !target_path.starts_with(&canonical_root) {
+            return Err(CoreError::Security(format!(
+                "zip-slip target escaped destination root: '{raw_name}'"
+            )));
+        }
+        if entry.is_dir() {
+            std::fs::create_dir_all(&target_path)?;
+            continue;
+        }
+        if let Some(parent) = target_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut out = std::fs::File::create(&target_path)?;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = std::io::Read::read(&mut entry, &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            total_bytes = total_bytes.saturating_add(n as u64);
+            if total_bytes > MAX_TOTAL_UNCOMPRESSED {
+                return Err(CoreError::Security(
+                    "update archive exceeds 2 GiB uncompressed safety cap".into(),
+                ));
+            }
+            std::io::Write::write_all(&mut out, &buf[..n])?;
+        }
+    }
+    Ok(())
 }
 
 fn normalize_version(raw: &str) -> String {

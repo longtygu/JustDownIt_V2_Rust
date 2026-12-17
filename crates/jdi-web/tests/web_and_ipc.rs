@@ -96,6 +96,32 @@ async fn test_local_ipc_and_loopback_http_bridge_enforce_strict_origin_host_and_
     assert_eq!(wake_ack["ok"], true);
     assert!(show_main_rx.try_recv().is_ok());
 
+    // Local IPC control commands (`ctl_stats`) succeed when `enable_mcp_server` is true...
+    let mut ctl_client = LocalIpcClient::connect(&endpoint).await.unwrap();
+    write_frame(&mut ctl_client, r#"{"type":"ctl_stats","requestId":"st1"}"#)
+        .await
+        .unwrap();
+    let ctl_resp: Value =
+        serde_json::from_str(&read_frame(&mut ctl_client).await.unwrap().unwrap()).unwrap();
+    assert_eq!(ctl_resp["ok"], true);
+    assert!(ctl_resp["stats"]["totalDownloads"].is_number());
+
+    // ...but `ctl_*` commands MUST be rejected on the loopback HTTP browser bridge!
+    let http_ctl_blocked = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{port}/ipc"))
+        .header(
+            "Origin",
+            "chrome-extension://lomdfpfjmjbepcoifmjbanlmkdojcgjh",
+        )
+        .body(r#"{"type":"ctl_stats","requestId":"st2"}"#)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(http_ctl_blocked["ok"], false);
+
     // 2. Strict Origin & Host allowlist checks (C1).
     assert!(!is_allowed_extension_origin(None));
     assert!(!is_allowed_extension_origin(Some("")));

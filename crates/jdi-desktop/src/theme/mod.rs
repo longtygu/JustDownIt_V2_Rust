@@ -1,6 +1,6 @@
 pub mod importer;
 
-use iced::widget::{button, container, progress_bar, scrollable, text_input};
+use iced::widget::{button, checkbox, container, progress_bar, scrollable, text_input};
 use iced::{Background, Border, Color, Shadow, Theme, Vector};
 use jdi_core::models::PortableSettings;
 
@@ -357,6 +357,44 @@ impl AppearancePalette {
                 width: 0.0,
                 radius: (self.button_radius * 0.5).max(0.0).into(),
             },
+        }
+    }
+
+    pub fn checkbox_style(&self, status: checkbox::Status) -> checkbox::Style {
+        let (is_checked, is_hovered) = match status {
+            checkbox::Status::Active { is_checked } => (is_checked, false),
+            checkbox::Status::Hovered { is_checked } => (is_checked, true),
+            checkbox::Status::Disabled { is_checked } => (is_checked, false),
+        };
+        let bg = if is_checked {
+            if is_hovered {
+                mix(self.accent, Color::WHITE, 0.14)
+            } else {
+                self.accent
+            }
+        } else if is_hovered {
+            mix(self.card_inner, self.accent, 0.18)
+        } else {
+            self.card_inner
+        };
+        let icon_color = if is_color_dark(self.accent) {
+            Color::WHITE
+        } else {
+            Color::from_rgb8(0x11, 0x18, 0x27)
+        };
+        checkbox::Style {
+            background: Background::Color(bg),
+            icon_color,
+            border: Border {
+                color: if is_checked || is_hovered {
+                    self.accent
+                } else {
+                    self.card_border
+                },
+                width: 1.5,
+                radius: (self.button_radius * 0.5).clamp(2.0, 6.0).into(),
+            },
+            text_color: Some(self.text_primary),
         }
     }
 

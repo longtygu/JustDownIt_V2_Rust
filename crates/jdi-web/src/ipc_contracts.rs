@@ -32,6 +32,16 @@ pub struct IpcEnvelope {
     pub stream_url: Option<String>,
     pub stream_type: Option<String>,
     pub format_preset: Option<String>,
+    // Local IPC CLI / Stdio-MCP control fields (rejected on HTTP loopback bridge)
+    pub id: Option<String>,
+    pub ids: Option<Vec<String>>,
+    pub status: Option<String>,
+    pub search: Option<String>,
+    pub limit: Option<usize>,
+    pub save_directory: Option<String>,
+    pub queue_id: Option<String>,
+    pub auto_start: Option<bool>,
+    pub bytes_per_sec: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

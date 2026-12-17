@@ -12,8 +12,9 @@ use axum::routing::{options, post};
 use axum::Router;
 use jdi_core::automation::categorization::CategorizationService;
 use jdi_core::engine::download_engine::DownloadEngine;
-use jdi_core::models::{DownloadRequest, PortableSettings};
+use jdi_core::models::{DownloadRequest, DownloadStatus, PortableSettings};
 use jdi_core::text::sanitize_filename;
+use jdi_core::traits::QueueRepository;
 use jdi_core::{CoreError, Result};
 use jdi_platform::ipc::{read_frame, write_frame, LocalIpcListener, MAX_FRAME_BYTES};
 use parking_lot::RwLock;
@@ -38,6 +39,7 @@ const IPC_CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(5);
 struct IpcProcessor {
     engine: Arc<DownloadEngine>,
     categorizer: Arc<CategorizationService>,
+    queue_repo: RwLock<Option<Arc<dyn QueueRepository>>>,
     settings: RwLock<PortableSettings>,
     allowed_extension_ids: RwLock<Vec<String>>,
     media_sniffed_tx: broadcast::Sender<SniffedMediaIpcPayload>,
@@ -47,7 +49,7 @@ struct IpcProcessor {
 }
 
 impl IpcProcessor {
-    async fn process_message(&self, request_json: &str) -> String {
+    async fn process_message(&self, request_json: &str, from_local_ipc: bool) -> String {
         let envelope: IpcEnvelope = match serde_json::from_str(request_json) {
             Ok(env) => env,
             Err(e) => {
@@ -314,9 +316,321 @@ impl IpcProcessor {
                 .unwrap_or_default()
             }
 
+            // Local OS IPC control commands for `jdi-native-host mcp` & CLI (never accepted over HTTP).
+            "ctl_list" | "ctl_get" | "ctl_add" | "ctl_pause" | "ctl_resume" | "ctl_remove"
+            | "ctl_queues" | "ctl_limit" | "ctl_stats" => {
+                if !from_local_ipc {
+                    return error_ack(
+                        envelope.request_id,
+                        "Control commands are only permitted over Local OS IPC.",
+                    );
+                }
+                if !settings.enable_mcp_server {
+                    return error_ack(
+                        envelope.request_id,
+                        "MCP & CLI control is disabled. Enable it in JustDownIt V2 -> Settings -> Integrations -> MCP Server.",
+                    );
+                }
+                self.handle_local_control(envelope, settings).await
+            }
+
             other => error_ack(envelope.request_id, &format!("Unknown type '{other}'.")),
         }
     }
+
+    async fn handle_local_control(&self, env: IpcEnvelope, settings: PortableSettings) -> String {
+        let req_id = env.request_id.clone();
+        match env.msg_type.as_str() {
+            "ctl_list" => {
+                let mut items = self.engine.repo().get_all().await.unwrap_or_default();
+                let snaps: HashMap<String, _> = self
+                    .engine
+                    .active_snapshots()
+                    .into_iter()
+                    .map(|s| (s.download_id.clone(), s))
+                    .collect();
+
+                if let Some(status_filter) = env
+                    .status
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+                {
+                    let sf = status_filter.to_ascii_lowercase();
+                    items.retain(|d| match sf.as_str() {
+                        "active" => matches!(
+                            d.status,
+                            DownloadStatus::Downloading
+                                | DownloadStatus::Probing
+                                | DownloadStatus::Verifying
+                                | DownloadStatus::PostProcessing
+                        ),
+                        "unfinished" => !matches!(d.status, DownloadStatus::Completed),
+                        "finished" | "completed" => d.status == DownloadStatus::Completed,
+                        "paused" => d.status == DownloadStatus::Paused,
+                        "queued" => d.status == DownloadStatus::Queued,
+                        "failed" => {
+                            matches!(d.status, DownloadStatus::Failed | DownloadStatus::Canceled)
+                        }
+                        "seeding" => d.status == DownloadStatus::Seeding,
+                        _ => true,
+                    });
+                }
+                if let Some(q) = env
+                    .search
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let ql = q.to_ascii_lowercase();
+                    items.retain(|d| {
+                        d.filename.to_ascii_lowercase().contains(&ql)
+                            || d.url.to_ascii_lowercase().contains(&ql)
+                            || d.category.to_ascii_lowercase().contains(&ql)
+                    });
+                }
+                let cap = env.limit.unwrap_or(50).clamp(1, 500);
+                let out: Vec<serde_json::Value> = items
+                    .into_iter()
+                    .take(cap)
+                    .map(|d| {
+                        let snap = snaps.get(&d.id);
+                        json!({
+                            "id": d.id,
+                            "filename": d.filename,
+                            "url": d.url,
+                            "status": format!("{:?}", d.status),
+                            "category": d.category,
+                            "queueId": d.queue_id,
+                            "totalBytes": d.total_bytes,
+                            "downloadedBytes": snap.map_or(d.downloaded_bytes, |s| s.downloaded_bytes),
+                            "speedBps": snap.map_or(0.0, |s| s.speed_bytes_per_second),
+                            "finalPath": d.final_path,
+                            "error": d.error_message,
+                        })
+                    })
+                    .collect();
+                json!({ "type": "ctl_result", "requestId": req_id, "ok": true, "downloads": out })
+                    .to_string()
+            }
+
+            "ctl_get" => {
+                let Some(id) = env.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                    return error_ack(req_id, "Missing download id.");
+                };
+                match self.engine.repo().get_by_id(id).await {
+                    Ok(Some(d)) => {
+                        let snap = self
+                            .engine
+                            .active_snapshots()
+                            .into_iter()
+                            .find(|s| s.download_id == d.id);
+                        json!({
+                            "type": "ctl_result",
+                            "requestId": req_id,
+                            "ok": true,
+                            "download": {
+                                "id": d.id,
+                                "filename": d.filename,
+                                "url": d.url,
+                                "status": format!("{:?}", d.status),
+                                "category": d.category,
+                                "queueId": d.queue_id,
+                                "totalBytes": d.total_bytes,
+                                "downloadedBytes": snap.as_ref().map_or(d.downloaded_bytes, |s| s.downloaded_bytes),
+                                "speedBps": snap.as_ref().map_or(0.0, |s| s.speed_bytes_per_second),
+                                "etaSeconds": snap.and_then(|s| s.estimated_remaining).map(|dur| dur.as_secs()),
+                                "finalPath": d.final_path,
+                                "error": d.error_message,
+                            }
+                        })
+                        .to_string()
+                    }
+                    Ok(None) => error_ack(req_id, &format!("Download '{id}' not found.")),
+                    Err(e) => error_ack(req_id, &e.to_string()),
+                }
+            }
+
+            "ctl_add" => {
+                let Some(raw_url) = env.url.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                else {
+                    return error_ack(req_id, "Missing download URL.");
+                };
+                let filename = env
+                    .filename
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(sanitize_filename);
+                let default_root = Path::new(&settings.default_download_directory);
+                let hint = filename.clone().unwrap_or_else(|| {
+                    Url::parse(raw_url)
+                        .ok()
+                        .and_then(|u| {
+                            u.path_segments()?
+                                .rfind(|s| !s.is_empty())
+                                .map(ToOwned::to_owned)
+                        })
+                        .unwrap_or_default()
+                });
+                let resolved = self
+                    .categorizer
+                    .resolve(&hint, raw_url, default_root)
+                    .await
+                    .ok();
+                let save_directory = env
+                    .save_directory
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .or_else(|| resolved.as_ref().map(|r| r.target_directory.clone()))
+                    .unwrap_or_else(|| settings.default_download_directory.clone());
+
+                match self
+                    .engine
+                    .enqueue(DownloadRequest {
+                        url: raw_url.to_string(),
+                        filename,
+                        save_directory,
+                        category: resolved.map(|r| r.category_name),
+                        queue_id: env.queue_id.filter(|q| !q.trim().is_empty()),
+                        max_connections: Some(settings.default_max_connections),
+                        auto_start: env.auto_start.unwrap_or(true),
+                        ..Default::default()
+                    })
+                    .await
+                {
+                    Ok(item) => json!({
+                        "type": "ctl_result",
+                        "requestId": req_id,
+                        "ok": true,
+                        "downloadId": item.id,
+                        "filename": item.filename,
+                        "finalPath": item.final_path,
+                    })
+                    .to_string(),
+                    Err(e) => error_ack(req_id, &e.to_string()),
+                }
+            }
+
+            "ctl_pause" => {
+                let ids = collect_target_ids(&env, &self.engine, true).await;
+                let mut count = 0usize;
+                for id in ids {
+                    if self.engine.pause(&id).await.is_ok() {
+                        count += 1;
+                    }
+                }
+                json!({ "type": "ctl_result", "requestId": req_id, "ok": true, "affected": count })
+                    .to_string()
+            }
+
+            "ctl_resume" => {
+                let ids = collect_target_ids(&env, &self.engine, false).await;
+                let mut count = 0usize;
+                for id in ids {
+                    if self.engine.resume(&id).await.is_ok() {
+                        count += 1;
+                    }
+                }
+                json!({ "type": "ctl_result", "requestId": req_id, "ok": true, "affected": count })
+                    .to_string()
+            }
+
+            "ctl_remove" => {
+                // Safety guarantee: MCP/CLI remove NEVER deletes downloaded files on disk.
+                let ids = env.ids.unwrap_or_else(|| env.id.into_iter().collect());
+                let mut count = 0usize;
+                for id in ids {
+                    let _ = self.engine.cancel(&id, false).await;
+                    if self.engine.repo().delete(&id).await.is_ok() {
+                        count += 1;
+                    }
+                }
+                json!({ "type": "ctl_result", "requestId": req_id, "ok": true, "affected": count })
+                    .to_string()
+            }
+
+            "ctl_queues" => {
+                let q_repo = self.queue_repo.read().clone();
+                let queues = match q_repo {
+                    Some(qr) => qr.get_all().await.unwrap_or_default(),
+                    None => Vec::new(),
+                };
+                json!({ "type": "ctl_result", "requestId": req_id, "ok": true, "queues": queues })
+                    .to_string()
+            }
+
+            "ctl_limit" => {
+                let bps = env.bytes_per_sec.unwrap_or(0);
+                self.engine.set_global_speed_limit_bps(bps);
+                self.settings.write().global_speed_limit_bps = bps as i64;
+                json!({ "type": "ctl_result", "requestId": req_id, "ok": true, "bytesPerSec": bps })
+                    .to_string()
+            }
+
+            "ctl_stats" => {
+                let items = self.engine.repo().get_all().await.unwrap_or_default();
+                let snaps = self.engine.active_snapshots();
+                let total_bytes: i64 = items.iter().map(|d| d.downloaded_bytes.max(0)).sum();
+                let completed = items
+                    .iter()
+                    .filter(|d| d.status == DownloadStatus::Completed)
+                    .count();
+                let agg_speed: f64 = snaps.iter().map(|s| s.speed_bytes_per_second).sum();
+                json!({
+                    "type": "ctl_result",
+                    "requestId": req_id,
+                    "ok": true,
+                    "stats": {
+                        "totalDownloads": items.len(),
+                        "completedDownloads": completed,
+                        "activeDownloads": snaps.len(),
+                        "totalDownloadedBytes": total_bytes,
+                        "aggregateSpeedBps": agg_speed,
+                        "globalSpeedLimitBps": settings.global_speed_limit_bps,
+                    }
+                })
+                .to_string()
+            }
+
+            _ => error_ack(req_id, "Unsupported control action."),
+        }
+    }
+}
+
+async fn collect_target_ids(
+    env: &IpcEnvelope,
+    engine: &Arc<DownloadEngine>,
+    for_pause: bool,
+) -> Vec<String> {
+    if let Some(ids) = &env.ids {
+        if !ids.is_empty() {
+            return ids.clone();
+        }
+    }
+    if let Some(id) = env.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return vec![id.to_string()];
+    }
+    engine
+        .repo()
+        .get_all()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|d| {
+            if for_pause {
+                matches!(
+                    d.status,
+                    DownloadStatus::Downloading | DownloadStatus::Probing | DownloadStatus::Queued
+                )
+            } else {
+                matches!(d.status, DownloadStatus::Paused | DownloadStatus::Queued)
+            }
+        })
+        .map(|d| d.id)
+        .collect()
 }
 
 fn error_ack(request_id: Option<String>, msg: &str) -> String {
@@ -378,6 +692,7 @@ impl LocalIpcBridgeServer {
             processor: Arc::new(IpcProcessor {
                 engine,
                 categorizer,
+                queue_repo: RwLock::new(None),
                 settings: RwLock::new(settings),
                 allowed_extension_ids: RwLock::new(vec![
                     DEFAULT_DETERMINISTIC_EXTENSION_ID.to_string()
@@ -393,6 +708,10 @@ impl LocalIpcBridgeServer {
 
     pub fn update_settings(&self, settings: PortableSettings) {
         *self.processor.settings.write() = settings;
+    }
+
+    pub fn set_queue_repo(&self, queue_repo: Arc<dyn QueueRepository>) {
+        *self.processor.queue_repo.write() = Some(queue_repo);
     }
 
     /// Updates the authorized Chromium/Edge extension ID allowlist for the loopback HTTP bridge
@@ -470,7 +789,7 @@ impl LocalIpcBridgeServer {
                                     if let Ok(Ok(Some(req_json))) =
                                         tokio::time::timeout(IPC_CLIENT_IO_TIMEOUT, read_frame(&mut stream)).await
                                     {
-                                        let resp = proc_c.process_message(&req_json).await;
+                                        let resp = proc_c.process_message(&req_json, true).await;
                                         let _ = tokio::time::timeout(
                                             IPC_CLIENT_IO_TIMEOUT,
                                             write_frame(&mut stream, &resp),
@@ -555,7 +874,7 @@ impl LocalIpcBridgeServer {
         if json_str.len() > MAX_FRAME_BYTES {
             return Err(CoreError::InvalidArgument("IPC payload too large".into()));
         }
-        Ok(self.processor.process_message(json_str).await)
+        Ok(self.processor.process_message(json_str, true).await)
     }
 }
 
@@ -704,6 +1023,6 @@ async fn handle_http_ipc(
             .into_response();
     };
 
-    let response_json = processor.process_message(text).await;
+    let response_json = processor.process_message(text, false).await;
     (StatusCode::OK, resp_headers, response_json).into_response()
 }

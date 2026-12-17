@@ -1,14 +1,17 @@
 use iced::alignment::Vertical;
 use iced::widget::{
-    button, checkbox, column, container, horizontal_space, progress_bar, row, scrollable, text,
-    text_input, Column,
+    button, canvas, checkbox, column, container, horizontal_space, progress_bar, row, scrollable,
+    text, text_input, Column,
 };
 use iced::{window, Element, Length};
+use jdi_core::media::converter::ShrinkPreset;
+use jdi_core::media::sponsorblock::SponsorBlockMode;
 use jdi_core::models::{CategoryRuleType, PostCompletionAction};
 use jdi_core::torrent::engine::{filter_torrent_files, TorrentFileFilter};
 
 use crate::format::{format_bytes, format_size_pair, format_speed, status_label};
 use crate::state::{JustDownItApp, Message, WindowKind};
+use crate::widgets::speed_graph::SpeedGraphProgram;
 use crate::widgets::titlebar::themed_titlebar;
 
 pub fn view<'a>(
@@ -338,6 +341,86 @@ fn view_media_download(app: &JustDownItApp, window_id: window::Id) -> Element<'_
         );
     }
 
+    let mut controls_col = column![row![
+        text_input("Format ID (e.g. bestvideo+bestaudio/best)", &f.format_id)
+            .on_input(Message::MediaFormatChanged)
+            .padding([6, 8])
+            .width(Length::Fill)
+            .style(move |_, st| p.text_input_style(st)),
+        checkbox("Audio Only", f.audio_only)
+            .style(move |_, st| p.checkbox_style(st))
+            .on_toggle(Message::MediaAudioOnlyToggled),
+    ]
+    .spacing(10)
+    .align_y(Vertical::Center),]
+    .spacing(6);
+
+    if f.audio_only {
+        let mut af_row = row![text("Audio Format:").size(11.5).color(p.text_secondary)]
+            .spacing(5)
+            .align_y(Vertical::Center);
+        for af in ["mp3", "m4a", "flac", "opus", "ogg", "wav"] {
+            let active = f.audio_extract_format.eq_ignore_ascii_case(af);
+            af_row = af_row.push(
+                button(text(af.to_uppercase()).size(10.5))
+                    .padding([3, 8])
+                    .style(move |_, st| p.secondary_button(active, st))
+                    .on_press(Message::MediaAudioFormatChanged(af.to_string())),
+            );
+        }
+        controls_col = controls_col.push(af_row);
+    }
+
+    let sb_row = row![
+            text("SponsorBlock:").size(11.5).color(p.text_secondary),
+            button(text(SponsorBlockMode::Off.label()).size(10.5))
+                .padding([3, 8])
+                .style(move |_, st| p
+                    .secondary_button(f.sponsorblock_mode == SponsorBlockMode::Off, st))
+                .on_press(Message::MediaSponsorBlockChanged(SponsorBlockMode::Off)),
+            button(text(SponsorBlockMode::MarkChapters.label()).size(10.5))
+                .padding([3, 8])
+                .style(move |_, st| {
+                    p.secondary_button(f.sponsorblock_mode == SponsorBlockMode::MarkChapters, st)
+                })
+                .on_press(Message::MediaSponsorBlockChanged(
+                    SponsorBlockMode::MarkChapters,
+                )),
+            button(text(SponsorBlockMode::Remove.label()).size(10.5))
+                .padding([3, 8])
+                .style(move |_, st| {
+                    p.secondary_button(f.sponsorblock_mode == SponsorBlockMode::Remove, st)
+                })
+                .on_press(Message::MediaSponsorBlockChanged(SponsorBlockMode::Remove)),
+        ]
+    .spacing(6)
+    .align_y(Vertical::Center);
+    controls_col = controls_col.push(sb_row);
+
+    let live_speed_card = container(
+        column![
+            row![
+                text("Live Media Speed").size(11).color(p.text_secondary),
+                horizontal_space(),
+                text(format_speed(app.aggregate_speed_bps))
+                    .size(11.5)
+                    .color(p.accent),
+            ],
+            canvas(SpeedGraphProgram {
+                samples: app.speed_history.iter().copied().collect(),
+                stroke_color: p.accent,
+                grid_color: p.card_border,
+                bg_color: p.card_inner,
+            })
+            .width(Length::Fill)
+            .height(Length::Fixed(42.0)),
+        ]
+        .spacing(4),
+    )
+    .padding(8)
+    .width(Length::Fill)
+    .style(move |_| p.inner_card_container());
+
     column![
         row![
             text_input("https://www.youtube.com/watch?v=...", &f.url)
@@ -351,16 +434,7 @@ fn view_media_download(app: &JustDownItApp, window_id: window::Id) -> Element<'_
                 .on_press(Message::MediaProbe),
         ]
         .spacing(8),
-        row![
-            text_input("Format ID (e.g. bestvideo+bestaudio/best)", &f.format_id)
-                .on_input(Message::MediaFormatChanged)
-                .padding([6, 8])
-                .width(Length::Fill)
-                .style(move |_, st| p.text_input_style(st)),
-            checkbox("Audio Only", f.audio_only).on_toggle(Message::MediaAudioOnlyToggled),
-        ]
-        .spacing(10)
-        .align_y(Vertical::Center),
+        controls_col,
         text_input("Save Directory", &f.save_dir)
             .on_input(Message::MediaSaveDirChanged)
             .padding([6, 8])
@@ -374,7 +448,12 @@ fn view_media_download(app: &JustDownItApp, window_id: window::Id) -> Element<'_
         .width(Length::Fill)
         .height(Length::Fill)
         .style(move |_| p.card_container()),
+        live_speed_card,
         row![
+            button(text("Minimize to Main").size(11.5))
+                .padding([7, 12])
+                .style(move |_, st| p.secondary_button(false, st))
+                .on_press(Message::MediaMinimizeToMain),
             horizontal_space(),
             button(text("Cancel").size(12))
                 .padding([7, 14])
@@ -387,7 +466,7 @@ fn view_media_download(app: &JustDownItApp, window_id: window::Id) -> Element<'_
         ]
         .spacing(8),
     ]
-    .spacing(10)
+    .spacing(8)
     .into()
 }
 
@@ -400,19 +479,167 @@ fn view_media_converter(app: &JustDownItApp, window_id: window::Id) -> Element<'
         list = list.push(text(path).size(11.5).color(p.text_secondary));
     }
 
-    let fmts = ["mp4", "mkv", "webm", "mp3", "m4a", "flac", "wav"];
-    let mut fmt_row = row![text("Target Format:").size(12).color(p.text_secondary)]
+    let mode_row = row![
+        button(text("Convert Format (FFmpeg)").size(11.5))
+            .padding([5, 12])
+            .style(move |_, st| p.secondary_button(!f.mode_shrink, st))
+            .on_press(Message::ConverterToggleShrinkMode(false)),
+        button(text("Shrink to Target Size (2-Pass)").size(11.5))
+            .padding([5, 12])
+            .style(move |_, st| p.secondary_button(f.mode_shrink, st))
+            .on_press(Message::ConverterToggleShrinkMode(true)),
+        horizontal_space(),
+        button(text("Clear").size(11))
+            .padding([4, 10])
+            .style(move |_, st| p.secondary_button(false, st))
+            .on_press(Message::ConverterClearFiles),
+    ]
+    .spacing(8)
+    .align_y(Vertical::Center);
+
+    let probe_banner: Element<'_, Message> = if let Some(pr) = &f.probe_summary {
+        container(
+            text(format!(
+                "Probe: {} · {} · Video: {} {} · Audio: {} {}kbps",
+                format_bytes(pr.file_size_bytes as i64),
+                pr.duration_secs
+                    .map(|d| format!("{d:.1}s"))
+                    .unwrap_or_else(|| "?s".into()),
+                pr.video_codec.as_deref().unwrap_or("none"),
+                pr.resolution.as_deref().unwrap_or(""),
+                pr.audio_codec.as_deref().unwrap_or("none"),
+                pr.audio_bitrate_kbps.unwrap_or(0),
+            ))
+            .size(11)
+            .color(p.text_secondary),
+        )
+        .padding([6, 10])
+        .width(Length::Fill)
+        .style(move |_| p.inner_card_container())
+        .into()
+    } else {
+        text("Pick video/audio files to inspect metadata and convert or shrink.")
+            .size(11)
+            .color(p.text_muted)
+            .into()
+    };
+
+    let mode_controls: Element<'_, Message> = if f.mode_shrink {
+        let preset_row = row![
+            text("Target Limit:").size(12).color(p.text_secondary),
+            button(text("Discord 10 MB").size(11))
+                .padding([4, 9])
+                .style(move |_, st| {
+                    p.secondary_button(f.shrink_preset == ShrinkPreset::Discord10Mb, st)
+                })
+                .on_press(Message::ConverterShrinkPresetChanged(
+                    ShrinkPreset::Discord10Mb,
+                )),
+            button(text("WhatsApp 16 MB").size(11))
+                .padding([4, 9])
+                .style(move |_, st| {
+                    p.secondary_button(f.shrink_preset == ShrinkPreset::WhatsApp16Mb, st)
+                })
+                .on_press(Message::ConverterShrinkPresetChanged(
+                    ShrinkPreset::WhatsApp16Mb,
+                )),
+            button(text("Email 25 MB").size(11))
+                .padding([4, 9])
+                .style(move |_, st| {
+                    p.secondary_button(f.shrink_preset == ShrinkPreset::Email25Mb, st)
+                })
+                .on_press(Message::ConverterShrinkPresetChanged(
+                    ShrinkPreset::Email25Mb,
+                )),
+            text("Custom MB:").size(11.5).color(p.text_secondary),
+            text_input("10", &f.shrink_custom_mb_text)
+                .on_input(Message::ConverterShrinkCustomMbChanged)
+                .width(Length::Fixed(64.0))
+                .padding([4, 6])
+                .style(move |_, st| p.text_input_style(st)),
+        ]
         .spacing(6)
         .align_y(Vertical::Center);
-    for fmt in fmts {
-        let active = f.target_format.eq_ignore_ascii_case(fmt);
-        fmt_row = fmt_row.push(
-            button(text(fmt.to_uppercase()).size(11))
-                .padding([4, 9])
-                .style(move |_, st| p.secondary_button(active, st))
-                .on_press(Message::ConverterFormatChanged(fmt.to_string())),
-        );
-    }
+
+        let plan_text = f
+            .shrink_plan
+            .as_ref()
+            .map(|pl| format!("Shrink Plan: {}", pl.summary))
+            .unwrap_or_else(|| {
+                "Select a file to compute 2-pass target bitrate & quality grade.".into()
+            });
+        column![preset_row, text(plan_text).size(11.5).color(p.accent),]
+            .spacing(6)
+            .into()
+    } else {
+        let fmts = [
+            "mp4", "mkv", "webm", "gif", "mp3", "m4a", "flac", "opus", "wav",
+        ];
+        let mut fmt_row = row![text("Format:").size(11.5).color(p.text_secondary)]
+            .spacing(5)
+            .align_y(Vertical::Center);
+        for fmt in fmts {
+            let active = f.target_format.eq_ignore_ascii_case(fmt);
+            fmt_row = fmt_row.push(
+                button(text(fmt.to_uppercase()).size(10.5))
+                    .padding([4, 7])
+                    .style(move |_, st| p.secondary_button(active, st))
+                    .on_press(Message::ConverterFormatChanged(fmt.to_string())),
+            );
+        }
+
+        let adv_row = row![
+            text("Codec:").size(11).color(p.text_secondary),
+            text_input("auto/copy/libx264", &f.video_codec)
+                .on_input(Message::ConverterVideoCodecChanged)
+                .width(Length::Fixed(100.0))
+                .padding([4, 6])
+                .style(move |_, st| p.text_input_style(st)),
+            text("CRF:").size(11).color(p.text_secondary),
+            text_input("23", &f.crf_text)
+                .on_input(Message::ConverterCrfChanged)
+                .width(Length::Fixed(44.0))
+                .padding([4, 6])
+                .style(move |_, st| p.text_input_style(st)),
+            text("Max H:").size(11).color(p.text_secondary),
+            text_input("1080", &f.max_height_text)
+                .on_input(Message::ConverterMaxHeightChanged)
+                .width(Length::Fixed(56.0))
+                .padding([4, 6])
+                .style(move |_, st| p.text_input_style(st)),
+            text("Audio kbps:").size(11).color(p.text_secondary),
+            text_input("192", &f.audio_bitrate_text)
+                .on_input(Message::ConverterAudioBitrateChanged)
+                .width(Length::Fixed(50.0))
+                .padding([4, 6])
+                .style(move |_, st| p.text_input_style(st)),
+        ]
+        .spacing(6)
+        .align_y(Vertical::Center);
+
+        let trim_row = row![
+            text("Trim Start:").size(11).color(p.text_secondary),
+            text_input("00:00:00", &f.trim_start)
+                .on_input(Message::ConverterTrimStartChanged)
+                .width(Length::Fixed(90.0))
+                .padding([4, 6])
+                .style(move |_, st| p.text_input_style(st)),
+            text("Trim End:").size(11).color(p.text_secondary),
+            text_input("00:01:30", &f.trim_end)
+                .on_input(Message::ConverterTrimEndChanged)
+                .width(Length::Fixed(90.0))
+                .padding([4, 6])
+                .style(move |_, st| p.text_input_style(st)),
+            horizontal_space(),
+            checkbox("Replace original", f.overwrite_original)
+                .style(move |_, st| p.checkbox_style(st))
+                .on_toggle(Message::ConverterOverwriteToggled),
+        ]
+        .spacing(6)
+        .align_y(Vertical::Center);
+
+        column![fmt_row, adv_row, trim_row].spacing(6).into()
+    };
 
     column![
         row![
@@ -423,19 +650,18 @@ fn view_media_converter(app: &JustDownItApp, window_id: window::Id) -> Element<'
             text(format!("{} file(s) queued", f.files.len()))
                 .size(12)
                 .color(p.text_secondary),
-            horizontal_space(),
-            checkbox("Replace original", f.overwrite_original)
-                .on_toggle(Message::ConverterOverwriteToggled),
         ]
         .spacing(10)
         .align_y(Vertical::Center),
-        fmt_row,
+        mode_row,
+        probe_banner,
+        mode_controls,
         container(
             scrollable(list)
                 .height(Length::Fill)
                 .style(move |_, st| p.scrollable_style(st))
         )
-        .padding(10)
+        .padding(8)
         .width(Length::Fill)
         .height(Length::Fill)
         .style(move |_| p.card_container()),
@@ -448,7 +674,9 @@ fn view_media_converter(app: &JustDownItApp, window_id: window::Id) -> Element<'
                 .on_press(Message::WindowCloseRequested(window_id)),
             button(
                 text(if f.running {
-                    "Converting..."
+                    "Processing..."
+                } else if f.mode_shrink {
+                    "Shrink Now"
                 } else {
                     "Convert Now"
                 })
@@ -460,7 +688,7 @@ fn view_media_converter(app: &JustDownItApp, window_id: window::Id) -> Element<'
         ]
         .spacing(8),
     ]
-    .spacing(10)
+    .spacing(8)
     .into()
 }
 

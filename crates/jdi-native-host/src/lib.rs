@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+pub mod cli;
+pub mod mcp_stdio;
+
 use std::io::{self, ErrorKind, Read, Write};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};

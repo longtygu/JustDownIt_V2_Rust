@@ -110,6 +110,15 @@ impl DownloadEngine {
         self.settings.read().max_concurrent_downloads.max(1) as usize
     }
 
+    pub fn repo(&self) -> &Arc<dyn DownloadRepository> {
+        &self.repo
+    }
+
+    pub fn set_global_speed_limit_bps(&self, bps: u64) {
+        self.limiter.set_global_limit(bps);
+        self.settings.write().global_speed_limit_bps = bps as i64;
+    }
+
     pub fn update_settings(&self, new_settings: PortableSettings) {
         self.limiter
             .set_global_limit(new_settings.global_speed_limit_bps.max(0) as u64);
@@ -1264,6 +1273,26 @@ impl DownloadEngine {
         item: &mut DownloadItem,
         settings: &PortableSettings,
     ) -> Result<()> {
+        // Tag downloaded file(s) with Windows Mark-of-the-Web (`:Zone.Identifier` ADS) before
+        // post-processing or user execution so SmartScreen / Protected View stay active.
+        if !item.final_path.trim().is_empty() {
+            let referer = item
+                .headers_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<HashMap<String, String>>(raw).ok())
+                .and_then(|map| {
+                    map.into_iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("referer"))
+                        .map(|(_, v)| v)
+                });
+            let final_path = PathBuf::from(&item.final_path);
+            let source_url = item.url.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::engine::zone::mark_all(&final_path, &source_url, referer.as_deref());
+            })
+            .await;
+        }
+
         let maybe_pp = self.post_processor.read().clone();
         if let Some(pp) = maybe_pp {
             let needs_pp = settings.auto_extract_archives
