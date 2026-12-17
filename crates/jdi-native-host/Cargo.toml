@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+publish = false
 
 [dependencies]
 # Intentionally minimal (no jdi-core / tokio / reqwest) to keep binary < 2 MB and startup < 5 ms.
