@@ -3,6 +3,7 @@
 </p>
 
 <h1 align="center">JustDownIt V2 (Pure Rust - TEST VERSION)</h1>
+<h1 align="center">Note: This is a pre-release version; some features and details are not yet complete.</h1>
 
 <p align="center">
   <b>High-Speed Cross-Platform Download Manager — Windows · Linux · macOS</b><br>
