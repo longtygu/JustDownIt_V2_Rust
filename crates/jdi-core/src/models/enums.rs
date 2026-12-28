@@ -178,6 +178,12 @@ v027_enum! {
     }
 }
 
+impl std::fmt::Display for PostProcessActionType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PowerSource {
     Ac,

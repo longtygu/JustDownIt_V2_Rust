@@ -7,20 +7,20 @@ pub fn format_bytes(bytes: i64) -> String {
     if bytes < 0 {
         return "—".to_string();
     }
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = KIB * 1024.0;
-    const GIB: f64 = MIB * 1024.0;
-    const TIB: f64 = GIB * 1024.0;
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    const TB: f64 = GB * 1024.0;
 
     let v = bytes as f64;
-    if v >= TIB {
-        format!("{:.2} TiB", v / TIB)
-    } else if v >= GIB {
-        format!("{:.2} GiB", v / GIB)
-    } else if v >= MIB {
-        format!("{:.2} MiB", v / MIB)
-    } else if v >= KIB {
-        format!("{:.1} KiB", v / KIB)
+    if v >= TB {
+        format!("{:.2} TB", v / TB)
+    } else if v >= GB {
+        format!("{:.2} GB", v / GB)
+    } else if v >= MB {
+        format!("{:.2} MB", v / MB)
+    } else if v >= KB {
+        format!("{:.1} KB", v / KB)
     } else {
         format!("{bytes} B")
     }

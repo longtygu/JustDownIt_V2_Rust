@@ -1,11 +1,12 @@
 use iced::alignment::Vertical;
 use iced::font::Weight;
 use iced::widget::{
-    button, checkbox, column, container, horizontal_space, image, pick_list, progress_bar, row,
-    scrollable, slider, text, text_input, Column, Row, Rule,
+    button, column, container, horizontal_space, image, pick_list, progress_bar, row, scrollable,
+    slider, text_input, Column, Row, Rule,
 };
 use iced::{window, Background, Border, Color, ContentFit, Element, Length, Padding, Shadow};
 use jdi_core::media::updater::{ManagedToolId, ToolCompatibility, ToolTransferStage};
+use jdi_core::models::{DownloadPerformanceMode, PostProcessActionType};
 
 use crate::format::format_bytes;
 use crate::i18n::Language;
@@ -13,15 +14,18 @@ use crate::state::{
     JustDownItApp, LegalDocTab, Message, SettingsTab, ThemeCategoryFilter, WindowKind,
 };
 use crate::theme::{
-    ease_out_expo, ease_out_quint, mono_font, parse_hex, try_parse_hex, ui_bold, ui_medium,
-    ui_regular, ui_semibold, with_alpha, AppearancePalette, AppearancePaletteBuilder,
-    GlassMaterial, OsChromeStyle, BUILT_IN_PRESETS, FONT_MD, FONT_PRESETS, FONT_SM, FONT_SUBTITLE,
-    FONT_XS,
+    ease_out_quint, mode_signature_color, mono_font, parse_hex, try_parse_hex, ui_bold, ui_medium,
+    ui_regular, ui_semibold, ui_shaping, ui_text as text, with_alpha, AppearancePalette,
+    AppearancePaletteBuilder, GlassMaterial, OsChromeStyle, BUILT_IN_PRESETS, FONT_MD,
+    FONT_PRESETS, FONT_SM, FONT_SUBTITLE, FONT_XS,
 };
 use crate::widgets::brand::app_icon_handle;
 use crate::widgets::icons::{icon, IconKind};
 use crate::widgets::speed_graph::grid_speed_graph;
 use crate::widgets::titlebar::themed_titlebar;
+use crate::widgets::toggle::{
+    help_badge, themed_radio_row, themed_toggle, themed_toggle_help, themed_toggle_label,
+};
 
 fn card_heading<'a>(
     p: AppearancePalette,
@@ -228,80 +232,83 @@ fn tab_general(app: &JustDownItApp) -> Element<'_, Message> {
     let s = &app.draft_settings;
     let loc = &app.loc;
 
-    container(
+    let behavior_card = container(
         column![
             card_heading(p, IconKind::Sliders, loc.tr("Settings_General_Title")),
             h_divider(p),
-            checkbox(loc.tr("Settings_General_MiniWidget"), s.enable_mini_widget)
-                .size(18)
-                .text_size(13.0)
-                .spacing(10)
-                .style(move |_, st| p.checkbox_style(st))
-                .on_toggle(Message::SettingsToggleMiniWidget),
-            checkbox(loc.tr("Settings_General_DropZone"), s.enable_drop_zone)
-                .size(18)
-                .text_size(13.0)
-                .spacing(10)
-                .style(move |_, st| p.checkbox_style(st))
-                .on_toggle(Message::SettingsToggleDropZone),
-            checkbox(
+            themed_toggle_help(
+                p,
+                loc.tr("Settings_General_MiniWidget"),
+                Some(loc.tr("Help_MiniWidget")),
+                s.enable_mini_widget,
+                Message::SettingsToggleMiniWidget,
+            ),
+            themed_toggle_help(
+                p,
+                loc.tr("Settings_General_DropZone"),
+                Some(loc.tr("Help_DropZone")),
+                s.enable_drop_zone,
+                Message::SettingsToggleDropZone,
+            ),
+            themed_toggle_help(
+                p,
                 loc.tr("Settings_General_PromptBrowser"),
-                s.prompt_on_browser_download
-            )
-            .size(18)
-            .text_size(13.0)
-            .spacing(10)
-            .style(move |_, st| p.checkbox_style(st))
-            .on_toggle(Message::SettingsTogglePromptBrowser),
-            checkbox(
+                Some(loc.tr("Help_PromptBrowser")),
+                s.prompt_on_browser_download,
+                Message::SettingsTogglePromptBrowser,
+            ),
+            themed_toggle_help(
+                p,
                 loc.tr("Settings_General_Clipboard"),
-                s.enable_clipboard_monitor
-            )
-            .size(18)
-            .text_size(13.0)
-            .spacing(10)
-            .style(move |_, st| p.checkbox_style(st))
-            .on_toggle(Message::SettingsToggleClipboard),
-            checkbox(
+                Some(loc.tr("Help_Clipboard")),
+                s.enable_clipboard_monitor,
+                Message::SettingsToggleClipboard,
+            ),
+            themed_toggle_help(
+                p,
                 loc.tr("Settings_General_Toasts"),
-                s.enable_toast_notifications
-            )
-            .size(18)
-            .text_size(13.0)
-            .spacing(10)
-            .style(move |_, st| p.checkbox_style(st))
-            .on_toggle(Message::SettingsToggleToasts),
-            checkbox(
+                Some(loc.tr("Help_Toasts")),
+                s.enable_toast_notifications,
+                Message::SettingsToggleToasts,
+            ),
+            themed_toggle_help(
+                p,
                 loc.tr("Settings_General_MinimizeTray"),
-                s.minimize_to_tray_on_close
-            )
-            .size(18)
-            .text_size(13.0)
-            .spacing(10)
-            .style(move |_, st| p.checkbox_style(st))
-            .on_toggle(Message::SettingsToggleMinimizeTray),
-            checkbox(loc.tr("Settings_General_Autostart"), s.start_with_windows)
-                .size(18)
-                .text_size(13.0)
-                .spacing(10)
-                .style(move |_, st| p.checkbox_style(st))
-                .on_toggle(Message::SettingsToggleAutostart),
-            checkbox(
+                Some(loc.tr("Help_MinimizeTray")),
+                s.minimize_to_tray_on_close,
+                Message::SettingsToggleMinimizeTray,
+            ),
+            themed_toggle_help(
+                p,
+                loc.tr("Settings_General_Autostart"),
+                Some(loc.tr("Help_Autostart")),
+                s.start_with_windows,
+                Message::SettingsToggleAutostart,
+            ),
+            themed_toggle_help(
+                p,
                 loc.tr("Settings_General_AutoUpdate"),
-                s.auto_check_for_updates
-            )
-            .size(18)
-            .text_size(13.0)
-            .spacing(10)
-            .style(move |_, st| p.checkbox_style(st))
-            .on_toggle(Message::SettingsToggleAutoUpdates),
+                Some(loc.tr("Help_AutoUpdate")),
+                s.auto_check_for_updates,
+                Message::SettingsToggleAutoUpdates,
+            ),
+        ]
+        .spacing(12),
+    )
+    .padding(p.card_padding)
+    .width(Length::Fill)
+    .style(move |_| p.card_container());
+
+    let anim_card = container(
+        column![
+            card_heading(p, IconKind::Sparkle, loc.tr("Settings_General_AnimTitle")),
             h_divider(p),
-            checkbox(loc.tr("Settings_General_Animations"), s.enable_animations)
-                .size(18)
-                .text_size(13.0)
-                .spacing(10)
-                .style(move |_, st| p.checkbox_style(st))
-                .on_toggle(Message::SettingsToggleAnimations),
+            themed_toggle_label(
+                p,
+                loc.tr("Settings_General_Animations"),
+                s.enable_animations,
+                Message::SettingsToggleAnimations,
+            ),
             row![
                 text(loc.tr("Settings_General_ModeToastDuration"))
                     .font(ui_medium())
@@ -338,10 +345,11 @@ fn tab_general(app: &JustDownItApp) -> Element<'_, Message> {
         ]
         .spacing(12),
     )
-    .padding(16)
+    .padding(p.card_padding)
     .width(Length::Fill)
-    .style(move |_| p.card_container())
-    .into()
+    .style(move |_| p.card_container());
+
+    column![behavior_card, anim_card].spacing(14).into()
 }
 
 fn tab_appearance(app: &JustDownItApp) -> Element<'_, Message> {
@@ -364,7 +372,8 @@ fn tab_appearance(app: &JustDownItApp) -> Element<'_, Message> {
                 Some(Language::from_code(&s.language)),
                 Message::SettingsSelectLanguage
             )
-            .font(iced::Font::DEFAULT)
+            .font(ui_regular())
+            .text_shaping(iced::widget::text::Shaping::Advanced)
             .padding([7, 12])
             .text_size(FONT_MD)
             .width(Length::Fixed(250.0))
@@ -384,12 +393,12 @@ fn tab_appearance(app: &JustDownItApp) -> Element<'_, Message> {
                 .size(13.0)
                 .color(p.text_primary),
             horizontal_space(),
-            checkbox(loc.tr("Settings_Renderer_Gpu"), s.enable_gpu_acceleration)
-                .size(17)
-                .text_size(12.0)
-                .spacing(8)
-                .style(move |_, st| p.checkbox_style(st))
-                .on_toggle(Message::SettingsToggleGpu),
+            themed_toggle_label(
+                p,
+                loc.tr("Settings_Renderer_Gpu"),
+                s.enable_gpu_acceleration,
+                Message::SettingsToggleGpu,
+            ),
         ]
         .spacing(12)
         .align_y(Vertical::Center),
@@ -1151,6 +1160,7 @@ fn tab_appearance(app: &JustDownItApp) -> Element<'_, Message> {
                     Message::SettingsSelectFont
                 )
                 .font(ui_regular())
+                .text_shaping(ui_shaping())
                 .placeholder("Arial")
                 .padding([6, 10])
                 .text_size(FONT_SM)
@@ -1617,16 +1627,102 @@ fn tab_downloads(app: &JustDownItApp) -> Element<'_, Message> {
     let s = &app.draft_settings;
     let loc = &app.loc;
 
-    container(
+    let stepper_box = |val: &str,
+                       on_input: fn(String) -> Message,
+                       on_dec: Message,
+                       on_inc: Message,
+                       width: f32|
+     -> Element<'_, Message> {
+        row![
+            text_input("", val)
+                .on_input(on_input)
+                .font(mono_font(Weight::Normal))
+                .padding([7, 10])
+                .size(FONT_MD)
+                .width(Length::Fixed(width))
+                .style(move |_, st| p.text_input_style(st)),
+            button(text("-").font(ui_bold()).size(13.0))
+                .padding([6, 10])
+                .style(move |_, st| p.secondary_button(false, st))
+                .on_press(on_dec),
+            button(text("+").font(ui_bold()).size(13.0))
+                .padding([6, 10])
+                .style(move |_, st| p.secondary_button(false, st))
+                .on_press(on_inc),
+        ]
+        .spacing(4)
+        .align_y(Vertical::Center)
+        .into()
+    };
+
+    // Card 1: Default Save Folder & Connections (exact V1 Screenshot 2 top card)
+    let mut per_type_col = Column::new().spacing(8).push(
+        row![
+            column![
+                text(loc.tr("Settings_Dl_PerTypeToggle"))
+                    .font(ui_semibold())
+                    .size(p.sz(FONT_MD))
+                    .color(p.text_primary),
+                text(loc.tr("Settings_Dl_PerTypeDesc"))
+                    .size(11.5)
+                    .color(p.text_secondary),
+            ]
+            .spacing(3)
+            .width(Length::Fill),
+            themed_toggle(
+                p,
+                s.enable_per_type_default_folders,
+                Message::SettingsTogglePerTypeFolders,
+            ),
+        ]
+        .spacing(12)
+        .align_y(Vertical::Center),
+    );
+
+    if s.enable_per_type_default_folders {
+        let slots: [(u8, &str, &str); 6] = [
+            (0, loc.tr("Filter_Video"), &s.default_video_folder),
+            (1, loc.tr("Filter_Audio"), &s.default_audio_folder),
+            (2, loc.tr("Filter_Documents"), &s.default_documents_folder),
+            (3, loc.tr("Filter_Archives"), &s.default_archives_folder),
+            (4, loc.tr("Filter_Programs"), &s.default_programs_folder),
+            (5, loc.tr("Filter_General"), &s.default_other_folder),
+        ];
+        per_type_col = per_type_col.push(h_divider(p));
+        for (slot, lbl, val) in slots {
+            per_type_col = per_type_col.push(
+                row![
+                    text(lbl)
+                        .font(ui_medium())
+                        .size(FONT_SM)
+                        .color(p.text_secondary)
+                        .width(Length::Fixed(120.0)),
+                    text_input(&s.default_download_directory, val)
+                        .on_input(move |v| Message::SettingsPerTypeFolderChanged(slot, v))
+                        .padding([6, 9])
+                        .size(FONT_SM)
+                        .width(Length::Fill)
+                        .style(move |_, st| p.text_input_style(st)),
+                    button(text(loc.tr("Common_Browse")).font(ui_medium()).size(11.5))
+                        .padding([6, 11])
+                        .style(move |_, st| p.secondary_button(false, st))
+                        .on_press(Message::SettingsBrowsePerTypeFolder(slot)),
+                ]
+                .spacing(8)
+                .align_y(Vertical::Center),
+            );
+        }
+    }
+
+    let folder_conn_card = container(
         column![
             card_heading(p, IconKind::Download, loc.tr("Settings_Dl_Title")),
             h_divider(p),
+            text(loc.tr("Settings_Dl_SaveDir"))
+                .font(ui_medium())
+                .size(FONT_SM)
+                .color(p.text_secondary),
             row![
-                text(loc.tr("Settings_Dl_SaveDir"))
-                    .font(ui_medium())
-                    .size(FONT_MD)
-                    .color(p.text_secondary)
-                    .width(Length::Fixed(230.0)),
                 text_input("Download directory", &s.default_download_directory)
                     .on_input(Message::SettingsDownloadDirChanged)
                     .padding([7, 10])
@@ -1644,72 +1740,395 @@ fn tab_downloads(app: &JustDownItApp) -> Element<'_, Message> {
             ]
             .spacing(10)
             .align_y(Vertical::Center),
+            container(per_type_col)
+                .padding([10, 12])
+                .width(Length::Fill)
+                .style(move |_| p.inner_card_container()),
             row![
-                text(loc.tr("Settings_Dl_MaxConn"))
-                    .font(ui_medium())
-                    .size(FONT_MD)
-                    .color(p.text_secondary)
-                    .width(Length::Fixed(260.0)),
-                text_input("16", &app.draft_max_conn_text)
-                    .on_input(Message::SettingsMaxConnChanged)
-                    .width(Length::Fixed(110.0))
-                    .padding([7, 10])
-                    .size(FONT_MD)
-                    .style(move |_, st| p.text_input_style(st)),
+                column![
+                    row![
+                        text(loc.tr("Settings_Dl_MaxConn"))
+                            .font(ui_medium())
+                            .size(FONT_SM)
+                            .color(p.text_secondary),
+                        help_badge(p, loc.tr("Help_MaxConn")),
+                    ]
+                    .spacing(6)
+                    .align_y(Vertical::Center),
+                    stepper_box(
+                        &app.draft_max_conn_text,
+                        Message::SettingsMaxConnChanged,
+                        Message::SettingsStepMaxConn(-2),
+                        Message::SettingsStepMaxConn(2),
+                        110.0,
+                    ),
+                ]
+                .spacing(6)
+                .width(Length::FillPortion(1)),
+                column![
+                    row![
+                        text(loc.tr("Settings_Dl_SpeedLimit"))
+                            .font(ui_medium())
+                            .size(FONT_SM)
+                            .color(p.text_secondary),
+                        help_badge(p, loc.tr("Help_SpeedLimit")),
+                    ]
+                    .spacing(6)
+                    .align_y(Vertical::Center),
+                    stepper_box(
+                        &app.draft_global_limit_text,
+                        Message::SettingsGlobalLimitChanged,
+                        Message::SettingsStepGlobalLimit(-512),
+                        Message::SettingsStepGlobalLimit(512),
+                        120.0,
+                    ),
+                ]
+                .spacing(6)
+                .width(Length::FillPortion(1)),
+                column![
+                    text(loc.tr("Settings_Dl_MaxConcurrent"))
+                        .font(ui_medium())
+                        .size(FONT_SM)
+                        .color(p.text_secondary),
+                    text_input("3", &app.draft_max_concurrent_text)
+                        .on_input(Message::SettingsMaxConcurrentChanged)
+                        .font(mono_font(Weight::Normal))
+                        .width(Length::Fixed(92.0))
+                        .padding([7, 10])
+                        .size(FONT_MD)
+                        .style(move |_, st| p.text_input_style(st)),
+                ]
+                .spacing(6),
             ]
-            .spacing(10)
+            .spacing(14)
+            .align_y(Vertical::Bottom),
+        ]
+        .spacing(12),
+    )
+    .padding(p.card_padding)
+    .width(Length::Fill)
+    .style(move |_| p.card_container());
+
+    // Card 2: Turbo Acceleration, Stability & 5 Operating Modes (exact V1 Screenshot 2 middle card)
+    let modes = [
+        (
+            DownloadPerformanceMode::Eco,
+            loc.tr("Perf_Eco"),
+            IconKind::Leaf,
+            loc.tr("Mode_Eco_Desc"),
+        ),
+        (
+            DownloadPerformanceMode::Balance,
+            loc.tr("Perf_Balance"),
+            IconKind::Sliders,
+            loc.tr("Mode_Balance_Desc"),
+        ),
+        (
+            DownloadPerformanceMode::Turbo,
+            loc.tr("Perf_Turbo"),
+            IconKind::Bolt,
+            loc.tr("Mode_Turbo_Desc"),
+        ),
+        (
+            DownloadPerformanceMode::Heavy24x7,
+            loc.tr("Perf_Heavy"),
+            IconKind::Clock,
+            loc.tr("Mode_Heavy_Desc"),
+        ),
+        (
+            DownloadPerformanceMode::Auto,
+            loc.tr("Perf_Auto"),
+            IconKind::Sparkle,
+            loc.tr("Mode_Auto_Desc"),
+        ),
+    ];
+
+    let mut mode_bar = Row::new().spacing(4).align_y(Vertical::Center);
+    let mut active_mode_desc = loc.tr("Mode_Auto_Desc");
+    for (m, label, kind, desc) in modes {
+        let selected = s.performance_mode == m;
+        if selected {
+            active_mode_desc = desc;
+        }
+        let sig_color = mode_signature_color(m);
+        let fg = if selected {
+            Color::WHITE
+        } else {
+            p.text_secondary
+        };
+        mode_bar = mode_bar.push(
+            button(
+                row![
+                    icon(kind, 12.5, fg),
+                    text(label).font(ui_semibold()).size(12.0).color(fg),
+                ]
+                .spacing(5)
+                .align_y(Vertical::Center),
+            )
+            .padding([6, 13])
+            .style(move |_, st| p.segmented_pill_button(selected, sig_color, 10.0, st))
+            .on_press(Message::SettingsSetDraftPerformanceMode(m)),
+        );
+    }
+
+    let turbo_card = container(
+        column![
+            card_heading(p, IconKind::Bolt, loc.tr("Settings_Dl_TurboCardTitle")),
+            h_divider(p),
+            row![
+                text(loc.tr("Settings_Dl_PerfModeLabel"))
+                    .font(ui_semibold())
+                    .size(FONT_SM)
+                    .color(p.text_primary),
+                help_badge(p, loc.tr("Help_PerfMode")),
+            ]
+            .spacing(6)
+            .align_y(Vertical::Center),
+            container(mode_bar)
+                .padding(4)
+                .style(move |_| p.segmented_track_container(12.0)),
+            text(active_mode_desc).size(11.5).color(p.text_secondary),
+            themed_toggle_help(
+                p,
+                loc.tr("Settings_Dl_PreventSleep"),
+                Some(loc.tr("Help_PreventSleep")),
+                s.prevent_sleep_while_downloading,
+                Message::SettingsTogglePreventSleep,
+            ),
+            themed_toggle_help(
+                p,
+                loc.tr("Settings_Dl_AutoTurbo"),
+                Some(loc.tr("Help_AutoTurbo")),
+                s.enable_turbo_auto_scaling,
+                Message::SettingsToggleAutoTurbo,
+            ),
+            themed_toggle_help(
+                p,
+                loc.tr("Settings_Dl_AutoReconnect"),
+                Some(loc.tr("Help_AutoReconnect")),
+                s.auto_reconnect_on_network_drop,
+                Message::SettingsToggleAutoReconnect,
+            ),
+            themed_toggle_help(
+                p,
+                loc.tr("Settings_Dl_LowImpact"),
+                Some(loc.tr("Help_LowImpact")),
+                s.low_impact_performance_mode,
+                Message::SettingsToggleLowImpact,
+            ),
+            h_divider(p),
+            row![
+                text(loc.tr("Settings_Dl_MinFreeDisk"))
+                    .font(ui_medium())
+                    .size(FONT_SM)
+                    .color(p.text_primary),
+                help_badge(p, loc.tr("Help_MinFreeDisk")),
+                horizontal_space(),
+                stepper_box(
+                    &app.draft_min_free_disk_text,
+                    Message::SettingsMinFreeDiskChanged,
+                    Message::SettingsStepMinFreeDisk(-128),
+                    Message::SettingsStepMinFreeDisk(128),
+                    100.0,
+                ),
+            ]
+            .spacing(8)
             .align_y(Vertical::Center),
             row![
-                text(loc.tr("Settings_Dl_MaxConcurrent"))
+                text(loc.tr("Settings_Dl_ReadTimeout"))
                     .font(ui_medium())
-                    .size(FONT_MD)
-                    .color(p.text_secondary)
-                    .width(Length::Fixed(260.0)),
-                text_input("3", &app.draft_max_concurrent_text)
-                    .on_input(Message::SettingsMaxConcurrentChanged)
-                    .width(Length::Fixed(110.0))
-                    .padding([7, 10])
-                    .size(FONT_MD)
-                    .style(move |_, st| p.text_input_style(st)),
+                    .size(FONT_SM)
+                    .color(p.text_primary),
+                help_badge(p, loc.tr("Help_ReadTimeout")),
+                horizontal_space(),
+                stepper_box(
+                    &app.draft_read_timeout_text,
+                    Message::SettingsReadTimeoutChanged,
+                    Message::SettingsStepReadTimeout(-5),
+                    Message::SettingsStepReadTimeout(5),
+                    100.0,
+                ),
             ]
-            .spacing(10)
+            .spacing(8)
             .align_y(Vertical::Center),
-            row![
-                text(loc.tr("Settings_Dl_SpeedLimit"))
-                    .font(ui_medium())
-                    .size(FONT_MD)
-                    .color(p.text_secondary)
-                    .width(Length::Fixed(260.0)),
-                text_input("0", &app.draft_global_limit_text)
-                    .on_input(Message::SettingsGlobalLimitChanged)
-                    .width(Length::Fixed(130.0))
-                    .padding([7, 10])
-                    .size(FONT_MD)
-                    .style(move |_, st| p.text_input_style(st)),
-            ]
-            .spacing(10)
-            .align_y(Vertical::Center),
+        ]
+        .spacing(11),
+    )
+    .padding(p.card_padding)
+    .width(Length::Fill)
+    .style(move |_| p.card_container());
+
+    // Card 3: Reliability Core, RAM Buffer & Host Resolvers (exact V1 Screenshot 2 bottom card)
+    let reliability_card = container(
+        column![
+            card_heading(
+                p,
+                IconKind::CheckCircle,
+                loc.tr("Settings_Dl_CoreCardTitle")
+            ),
+            h_divider(p),
+            themed_toggle_help(
+                p,
+                loc.tr("Settings_Dl_ResumeOverlap"),
+                Some(loc.tr("Help_ResumeOverlap")),
+                s.enable_resume_overlap_verification,
+                Message::SettingsToggleResumeOverlap,
+            ),
+            themed_toggle_help(
+                p,
+                loc.tr("Settings_Dl_HostResolvers"),
+                Some(loc.tr("Help_HostResolvers")),
+                s.enable_host_resolvers,
+                Message::SettingsToggleHostResolvers,
+            ),
+            themed_toggle_help(
+                p,
+                loc.tr("Settings_Dl_HttpPreview"),
+                Some(loc.tr("Help_HttpPreview")),
+                s.enable_http_sequential_preview,
+                Message::SettingsToggleHttpPreview,
+            ),
+            h_divider(p),
             row![
                 text(loc.tr("Settings_Dl_RamCap"))
                     .font(ui_medium())
-                    .size(FONT_MD)
-                    .color(p.text_secondary)
-                    .width(Length::Fixed(260.0)),
-                text_input("128", &app.draft_ram_cap_text)
-                    .on_input(Message::SettingsRamCapChanged)
-                    .width(Length::Fixed(110.0))
-                    .padding([7, 10])
-                    .size(FONT_MD)
-                    .style(move |_, st| p.text_input_style(st)),
+                    .size(FONT_SM)
+                    .color(p.text_primary),
+                horizontal_space(),
+                stepper_box(
+                    &app.draft_ram_cap_text,
+                    Message::SettingsRamCapChanged,
+                    Message::SettingsStepRamCap(-32),
+                    Message::SettingsStepRamCap(32),
+                    100.0,
+                ),
             ]
-            .spacing(10)
+            .spacing(8)
             .align_y(Vertical::Center),
         ]
-        .spacing(14),
+        .spacing(11),
     )
-    .padding(16)
+    .padding(p.card_padding)
     .width(Length::Fill)
-    .style(move |_| p.card_container())
+    .style(move |_| p.card_container());
+
+    // Card 4: Per-Site Rules (Domain Overrides)
+    let mut site_rules_col = Column::new().spacing(6);
+    if s.site_rules.is_empty() {
+        site_rules_col = site_rules_col.push(
+            text(loc.tr("Settings_Dl_SiteRulesEmpty"))
+                .size(FONT_SM)
+                .color(p.text_muted),
+        );
+    } else {
+        for rule in &s.site_rules {
+            let id_toggle = rule.id.clone();
+            let id_del = rule.id.clone();
+            let summary = format!(
+                "Conns: {}  |  Limit: {}  |  Seq: {}  |  TLS: {}",
+                rule.max_connections
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "Default".into()),
+                rule.speed_limit_bps
+                    .map(|b| format!("{} KB/s", b / 1024))
+                    .unwrap_or_else(|| "Unlimited".into()),
+                if rule.sequential_mode { "ON" } else { "OFF" },
+                if rule.use_tls_impersonation {
+                    "ON"
+                } else {
+                    "OFF"
+                },
+            );
+            site_rules_col = site_rules_col.push(
+                container(
+                    row![
+                        themed_toggle(p, rule.is_enabled, move |_| {
+                            Message::SettingsToggleSiteRule(id_toggle.clone())
+                        }),
+                        column![
+                            text(&rule.domain_pattern)
+                                .font(ui_semibold())
+                                .size(FONT_SM)
+                                .color(p.text_primary),
+                            text(summary).size(FONT_XS).color(p.text_secondary),
+                        ]
+                        .spacing(2)
+                        .width(Length::Fill),
+                        button(text(loc.tr("Common_Delete")).font(ui_semibold()).size(11.0))
+                            .padding([5, 10])
+                            .style(move |_, st| p.colored_button(p.danger, st))
+                            .on_press(Message::SettingsRemoveSiteRule(id_del)),
+                    ]
+                    .spacing(10)
+                    .align_y(Vertical::Center),
+                )
+                .padding([8, 12])
+                .width(Length::Fill)
+                .style(move |_| p.inner_card_container()),
+            );
+        }
+    }
+
+    let site_rules_card = container(
+        column![
+            card_heading(p, IconKind::Tag, loc.tr("Settings_Dl_SiteRulesTitle")),
+            h_divider(p),
+            row![
+                text_input(
+                    loc.tr("Settings_Dl_SiteRulesHint"),
+                    &app.site_rule_draft_domain
+                )
+                .on_input(Message::SettingsSiteRuleDomainChanged)
+                .padding([6, 9])
+                .size(FONT_SM)
+                .width(Length::FillPortion(3))
+                .style(move |_, st| p.text_input_style(st)),
+                text_input("Conns (1-48)", &app.site_rule_draft_max_conn)
+                    .on_input(Message::SettingsSiteRuleMaxConnChanged)
+                    .padding([6, 9])
+                    .size(FONT_SM)
+                    .width(Length::Fixed(104.0))
+                    .style(move |_, st| p.text_input_style(st)),
+                text_input("KB/s", &app.site_rule_draft_speed_kbps)
+                    .on_input(Message::SettingsSiteRuleSpeedLimitChanged)
+                    .padding([6, 9])
+                    .size(FONT_SM)
+                    .width(Length::Fixed(86.0))
+                    .style(move |_, st| p.text_input_style(st)),
+                themed_toggle_label(
+                    p,
+                    loc.tr("Settings_Dl_SiteSeq"),
+                    app.site_rule_draft_seq,
+                    Message::SettingsSiteRuleSeqToggled,
+                ),
+                themed_toggle_label(
+                    p,
+                    loc.tr("Settings_Dl_SiteTls"),
+                    app.site_rule_draft_tls,
+                    Message::SettingsSiteRuleTlsToggled,
+                ),
+                button(text(loc.tr("Common_Add")).font(ui_semibold()).size(FONT_SM))
+                    .padding([6, 14])
+                    .style(move |_, st| p.primary_button(st))
+                    .on_press(Message::SettingsAddSiteRule),
+            ]
+            .spacing(8)
+            .align_y(Vertical::Center),
+            site_rules_col,
+        ]
+        .spacing(10),
+    )
+    .padding(p.card_padding)
+    .width(Length::Fill)
+    .style(move |_| p.card_container());
+
+    column![
+        folder_conn_card,
+        turbo_card,
+        reliability_card,
+        site_rules_card
+    ]
+    .spacing(14)
     .into()
 }
 
@@ -1718,37 +2137,249 @@ fn tab_post_processing(app: &JustDownItApp) -> Element<'_, Message> {
     let s = &app.draft_settings;
     let loc = &app.loc;
 
+    // Card 1: Post-Processing Automation (exact V1 Screenshot 3 top card)
+    let auto_move_val = s.auto_move_completed_directory.as_deref().unwrap_or("");
     let base_card = container(
         column![
             card_heading(p, IconKind::Sparkle, loc.tr("Settings_Pp_Title")),
             h_divider(p),
-            checkbox(loc.tr("Settings_Pp_AutoExtract"), s.auto_extract_archives)
-                .size(18)
-                .text_size(13.0)
-                .spacing(10)
-                .style(move |_, st| p.checkbox_style(st))
-                .on_toggle(Message::SettingsToggleAutoExtract),
-            checkbox(
+            themed_toggle_help(
+                p,
+                loc.tr("Settings_Pp_AutoExtract"),
+                Some(loc.tr("Help_AutoExtract")),
+                s.auto_extract_archives,
+                Message::SettingsToggleAutoExtract,
+            ),
+            themed_toggle_help(
+                p,
                 loc.tr("Settings_Pp_VirusScan"),
-                s.scan_with_windows_defender
-            )
-            .size(18)
-            .text_size(13.0)
+                Some(loc.tr("Help_VirusScan")),
+                s.scan_with_windows_defender,
+                Message::SettingsToggleVirusScan,
+            ),
+            row![
+                text(loc.tr("Settings_Pp_AutoMoveLabel"))
+                    .font(ui_medium())
+                    .size(FONT_SM)
+                    .color(p.text_primary),
+                help_badge(p, loc.tr("Help_AutoMove")),
+            ]
+            .spacing(6)
+            .align_y(Vertical::Center),
+            row![
+                text_input(loc.tr("Settings_Pp_AutoMovePlaceholder"), auto_move_val)
+                    .on_input(Message::SettingsAutoMoveDirChanged)
+                    .padding([7, 10])
+                    .size(FONT_SM)
+                    .width(Length::Fill)
+                    .style(move |_, st| p.text_input_style(st)),
+                button(
+                    text(loc.tr("Common_Browse"))
+                        .font(ui_medium())
+                        .size(FONT_SM)
+                )
+                .padding([7, 14])
+                .style(move |_, st| p.secondary_button(false, st))
+                .on_press(Message::SettingsBrowseAutoMoveDir),
+            ]
             .spacing(10)
-            .style(move |_, st| p.checkbox_style(st))
-            .on_toggle(Message::SettingsToggleVirusScan),
-            checkbox(loc.tr("Settings_Pp_AutoConvert"), s.auto_convert_media)
-                .size(18)
-                .text_size(13.0)
-                .spacing(10)
-                .style(move |_, st| p.checkbox_style(st))
-                .on_toggle(Message::SettingsToggleAutoConvert),
+            .align_y(Vertical::Center),
         ]
-        .spacing(12),
+        .spacing(11),
     )
-    .padding(16)
+    .padding(p.card_padding)
     .width(Length::Fill)
     .style(move |_| p.card_container());
+
+    // Card 2: Auto Convert (exact V1 Screenshot 3 middle card)
+    let video_fmts: Vec<String> = ["mp4", "mkv", "webm", "mov", "avi"]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    let audio_fmts: Vec<String> = ["mp3", "flac", "m4a", "opus", "wav", "ogg"]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+
+    let mut convert_col = column![
+        row![
+            card_heading(
+                p,
+                IconKind::Film,
+                loc.tr("Settings_Pp_AutoConvertCardTitle")
+            ),
+            help_badge(p, loc.tr("Help_AutoConvert")),
+        ]
+        .spacing(6)
+        .align_y(Vertical::Center),
+        themed_toggle_label(
+            p,
+            loc.tr("Settings_Pp_AutoConvert"),
+            s.auto_convert_media,
+            Message::SettingsToggleAutoConvert,
+        ),
+    ]
+    .spacing(10);
+
+    if s.auto_convert_media {
+        convert_col = convert_col.push(h_divider(p)).push(
+            row![
+                text(loc.tr("Settings_Pp_VideoFmt"))
+                    .font(ui_medium())
+                    .size(FONT_SM)
+                    .color(p.text_secondary),
+                pick_list(
+                    video_fmts,
+                    Some(s.auto_convert_video_format.clone()),
+                    Message::SettingsAutoConvertVideoFmtChanged,
+                )
+                .font(ui_regular())
+                .text_shaping(ui_shaping())
+                .padding([6, 10])
+                .text_size(FONT_SM)
+                .width(Length::Fixed(110.0))
+                .style(move |_, st| p.pick_list_style(st))
+                .menu_style(move |_| p.pick_list_menu_style()),
+                horizontal_space().width(Length::Fixed(12.0)),
+                text(loc.tr("Settings_Pp_AudioFmt"))
+                    .font(ui_medium())
+                    .size(FONT_SM)
+                    .color(p.text_secondary),
+                pick_list(
+                    audio_fmts,
+                    Some(s.auto_convert_audio_format.clone()),
+                    Message::SettingsAutoConvertAudioFmtChanged,
+                )
+                .font(ui_regular())
+                .text_shaping(ui_shaping())
+                .padding([6, 10])
+                .text_size(FONT_SM)
+                .width(Length::Fixed(110.0))
+                .style(move |_, st| p.pick_list_style(st))
+                .menu_style(move |_| p.pick_list_menu_style()),
+                horizontal_space(),
+                themed_toggle_label(
+                    p,
+                    loc.tr("Settings_Pp_OverwriteOriginal"),
+                    s.auto_convert_overwrite_original,
+                    Message::SettingsAutoConvertOverwriteToggled,
+                ),
+            ]
+            .spacing(8)
+            .align_y(Vertical::Center),
+        );
+    }
+
+    let auto_convert_card = container(convert_col)
+        .padding(p.card_padding)
+        .width(Length::Fill)
+        .style(move |_| p.card_container());
+
+    // Card 3: Custom Post-Processing Rules with 6 Quick Templates + Full Form (exact V1 Screenshot 3 bottom card)
+    let tpl_btn = |idx: u8, label: &'static str| -> Element<'_, Message> {
+        button(text(label).font(ui_medium()).size(11.5))
+            .padding([5, 10])
+            .style(move |_, st| p.secondary_button(false, st))
+            .on_press(Message::SettingsPpApplyTemplate(idx))
+            .into()
+    };
+
+    let actions_list = vec![
+        PostProcessActionType::ConvertMedia,
+        PostProcessActionType::MoveToDirectory,
+        PostProcessActionType::ExtractArchive,
+        PostProcessActionType::RunCommand,
+    ];
+    let target_fmts: Vec<String> = ["mp4", "mp3", "mkv", "webm", "m4a", "flac", "wav", "opus"]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+
+    let action_detail_row: Element<'_, Message> = match app.pp_rule_draft_action {
+        PostProcessActionType::ConvertMedia => row![
+            column![
+                text(loc.tr("Settings_Pp_FieldTargetFmt"))
+                    .font(ui_medium())
+                    .size(FONT_XS)
+                    .color(p.text_secondary),
+                pick_list(
+                    target_fmts,
+                    Some(app.pp_rule_draft_format.clone()),
+                    Message::SettingsPpRuleFormatChanged,
+                )
+                .font(ui_regular())
+                .text_shaping(ui_shaping())
+                .padding([7, 10])
+                .text_size(FONT_SM)
+                .width(Length::Fixed(160.0))
+                .style(move |_, st| p.pick_list_style(st))
+                .menu_style(move |_| p.pick_list_menu_style()),
+            ]
+            .spacing(4),
+            column![
+                themed_radio_row(
+                    p,
+                    loc.tr("Settings_Pp_KeepCopy"),
+                    !app.pp_rule_draft_overwrite,
+                    Message::SettingsPpRuleOverwriteChanged(false),
+                ),
+                themed_radio_row(
+                    p,
+                    loc.tr("Settings_Pp_Overwrite"),
+                    app.pp_rule_draft_overwrite,
+                    Message::SettingsPpRuleOverwriteChanged(true),
+                ),
+            ]
+            .spacing(6),
+        ]
+        .spacing(16)
+        .align_y(Vertical::Center)
+        .into(),
+        PostProcessActionType::MoveToDirectory | PostProcessActionType::ExtractArchive => column![
+            text(loc.tr("Settings_Pp_FieldTargetDir"))
+                .font(ui_medium())
+                .size(FONT_XS)
+                .color(p.text_secondary),
+            row![
+                text_input("Target folder path...", &app.pp_rule_draft_target_dir)
+                    .on_input(Message::SettingsPpRuleTargetDirChanged)
+                    .padding([7, 10])
+                    .size(FONT_SM)
+                    .width(Length::Fill)
+                    .style(move |_, st| p.text_input_style(st)),
+                button(
+                    text(loc.tr("Common_Browse"))
+                        .font(ui_medium())
+                        .size(FONT_SM)
+                )
+                .padding([7, 13])
+                .style(move |_, st| p.secondary_button(false, st))
+                .on_press(Message::SettingsPpRuleBrowseTargetDir),
+            ]
+            .spacing(8)
+            .align_y(Vertical::Center),
+        ]
+        .spacing(4)
+        .into(),
+        PostProcessActionType::RunCommand => column![
+            text(loc.tr("Settings_Pp_FieldCmd"))
+                .font(ui_medium())
+                .size(FONT_XS)
+                .color(p.text_secondary),
+            text_input(
+                "e.g. powershell -File hook.ps1 \"{file}\"",
+                &app.pp_rule_draft_command
+            )
+            .on_input(Message::SettingsPpRuleCommandChanged)
+            .font(mono_font(Weight::Normal))
+            .padding([7, 10])
+            .size(FONT_SM)
+            .width(Length::Fill)
+            .style(move |_, st| p.text_input_style(st)),
+        ]
+        .spacing(4)
+        .into(),
+    };
 
     let mut rules_col = Column::new().spacing(6);
     if s.custom_post_process_rules.is_empty() {
@@ -1760,25 +2391,38 @@ fn tab_post_processing(app: &JustDownItApp) -> Element<'_, Message> {
     } else {
         for rule in &s.custom_post_process_rules {
             let id_toggle = rule.id.clone();
+            let id_edit = rule.id.clone();
             let id_remove = rule.id.clone();
+            let is_editing = app.pp_rule_editing_id.as_deref() == Some(rule.id.as_str());
             rules_col = rules_col.push(
                 container(
                     row![
-                        checkbox("", rule.is_enabled)
-                            .size(17)
-                            .style(move |_, st| p.checkbox_style(st))
-                            .on_toggle(move |_| Message::SettingsTogglePpRule(id_toggle.clone())),
-                        column![
-                            text(&rule.name)
-                                .font(ui_semibold())
-                                .size(FONT_SM)
-                                .color(p.text_primary),
-                            text(rule.summary_text())
-                                .size(FONT_XS)
-                                .color(p.text_secondary),
-                        ]
-                        .spacing(2)
-                        .width(Length::Fill),
+                        themed_toggle(p, rule.is_enabled, move |_| {
+                            Message::SettingsTogglePpRule(id_toggle.clone())
+                        }),
+                        button(
+                            column![
+                                text(&rule.name).font(ui_semibold()).size(FONT_SM).color(
+                                    if is_editing {
+                                        p.accent_vivid
+                                    } else {
+                                        p.text_primary
+                                    }
+                                ),
+                                text(rule.summary_text())
+                                    .size(FONT_XS)
+                                    .color(p.text_secondary),
+                            ]
+                            .spacing(2)
+                            .width(Length::Fill),
+                        )
+                        .width(Length::Fill)
+                        .padding(0)
+                        .style(|_, _| button::Style {
+                            background: None,
+                            ..Default::default()
+                        })
+                        .on_press(Message::SettingsPpRuleEdit(id_edit)),
                         button(text(loc.tr("Common_Delete")).font(ui_semibold()).size(11.0))
                             .padding([5, 10])
                             .style(move |_, st| p.colored_button(p.danger, st))
@@ -1796,51 +2440,144 @@ fn tab_post_processing(app: &JustDownItApp) -> Element<'_, Message> {
 
     let domain_rules_card = container(
         column![
-            card_heading(p, IconKind::Tag, loc.tr("Settings_Pp_RulesTitle")),
             row![
-                text_input("Rule name (optional)", &app.pp_rule_draft_name)
-                    .on_input(Message::SettingsPpRuleNameChanged)
-                    .width(Length::FillPortion(2))
-                    .padding([6, 9])
-                    .size(FONT_SM)
-                    .style(move |_, st| p.text_input_style(st)),
-                text_input(
-                    "Domain (e.g. youtube.com, *.tiktok.com)",
-                    &app.pp_rule_draft_domain
-                )
-                .on_input(Message::SettingsPpRuleDomainChanged)
-                .width(Length::FillPortion(3))
-                .padding([6, 9])
-                .size(FONT_SM)
-                .style(move |_, st| p.text_input_style(st)),
-                text_input("Exts (.webm,.mkv)", &app.pp_rule_draft_exts)
-                    .on_input(Message::SettingsPpRuleExtsChanged)
-                    .width(Length::Fixed(116.0))
-                    .padding([6, 9])
-                    .size(FONT_SM)
-                    .style(move |_, st| p.text_input_style(st)),
-                text_input("To (mp4/mp3)", &app.pp_rule_draft_format)
-                    .on_input(Message::SettingsPpRuleFormatChanged)
-                    .width(Length::Fixed(88.0))
-                    .padding([6, 9])
-                    .size(FONT_SM)
-                    .style(move |_, st| p.text_input_style(st)),
-                button(text(loc.tr("Common_Add")).font(ui_semibold()).size(FONT_SM))
-                    .padding([6, 14])
-                    .style(move |_, st| p.primary_button(st))
-                    .on_press(Message::SettingsAddPpRule),
+                card_heading(p, IconKind::Sparkle, loc.tr("Settings_Pp_RulesTitle")),
+                help_badge(p, loc.tr("Help_PpRules")),
             ]
-            .spacing(8)
+            .spacing(6)
             .align_y(Vertical::Center),
+            text(loc.tr("Settings_Pp_RulesSub"))
+                .size(11.5)
+                .color(p.text_secondary),
+            text(loc.tr("Settings_Pp_QuickTemplates"))
+                .font(ui_semibold())
+                .size(11.5)
+                .color(p.text_muted),
+            row![
+                tpl_btn(0, "+ SoundCloud / Spotify MP4 -> MP3"),
+                tpl_btn(1, "+ MKV/WebM -> MP4"),
+                tpl_btn(2, "+ M4A/Opus -> MP3"),
+                tpl_btn(3, "+ Move by Ext"),
+            ]
+            .spacing(6),
+            row![
+                tpl_btn(4, "+ Extract to Folder"),
+                tpl_btn(5, "+ Run Command / Script"),
+            ]
+            .spacing(6),
+            container(
+                column![
+                    row![
+                        column![
+                            text(loc.tr("Settings_Pp_FieldName"))
+                                .font(ui_medium())
+                                .size(FONT_XS)
+                                .color(p.text_secondary),
+                            text_input("e.g. Convert MKV -> MP4", &app.pp_rule_draft_name)
+                                .on_input(Message::SettingsPpRuleNameChanged)
+                                .padding([7, 10])
+                                .size(FONT_SM)
+                                .style(move |_, st| p.text_input_style(st)),
+                        ]
+                        .spacing(4)
+                        .width(Length::FillPortion(3)),
+                        column![
+                            text(loc.tr("Settings_Pp_FieldAction"))
+                                .font(ui_medium())
+                                .size(FONT_XS)
+                                .color(p.text_secondary),
+                            pick_list(
+                                actions_list,
+                                Some(app.pp_rule_draft_action),
+                                Message::SettingsPpRuleActionChanged,
+                            )
+                            .font(ui_regular())
+                            .text_shaping(ui_shaping())
+                            .padding([7, 10])
+                            .text_size(FONT_SM)
+                            .width(Length::Fill)
+                            .style(move |_, st| p.pick_list_style(st))
+                            .menu_style(move |_| p.pick_list_menu_style()),
+                        ]
+                        .spacing(4)
+                        .width(Length::FillPortion(2)),
+                        column![
+                            text(loc.tr("Settings_Pp_FieldExts"))
+                                .font(ui_medium())
+                                .size(FONT_XS)
+                                .color(p.text_secondary),
+                            text_input(".mkv, .webm", &app.pp_rule_draft_exts)
+                                .on_input(Message::SettingsPpRuleExtsChanged)
+                                .padding([7, 10])
+                                .size(FONT_SM)
+                                .style(move |_, st| p.text_input_style(st)),
+                        ]
+                        .spacing(4)
+                        .width(Length::FillPortion(2)),
+                    ]
+                    .spacing(10),
+                    column![
+                        text(loc.tr("Settings_Pp_FieldDomain"))
+                            .font(ui_medium())
+                            .size(FONT_XS)
+                            .color(p.text_secondary),
+                        text_input(
+                            "e.g. soundcloud.com, spotify.com, *.example.com (blank = all sites)",
+                            &app.pp_rule_draft_domain
+                        )
+                        .on_input(Message::SettingsPpRuleDomainChanged)
+                        .padding([7, 10])
+                        .size(FONT_SM)
+                        .width(Length::Fill)
+                        .style(move |_, st| p.text_input_style(st)),
+                    ]
+                    .spacing(4),
+                    action_detail_row,
+                    row![
+                        themed_toggle_label(
+                            p,
+                            loc.tr("Settings_Pp_EnableRule"),
+                            app.pp_rule_draft_enabled,
+                            Message::SettingsPpRuleEnabledChanged,
+                        ),
+                        horizontal_space(),
+                        button(
+                            text(loc.tr("Settings_Pp_BtnNew"))
+                                .font(ui_medium())
+                                .size(FONT_SM)
+                        )
+                        .padding([7, 14])
+                        .style(move |_, st| p.secondary_button(false, st))
+                        .on_press(Message::SettingsPpRuleNew),
+                        button(
+                            text(loc.tr("Settings_Pp_BtnSave"))
+                                .font(ui_semibold())
+                                .size(FONT_SM)
+                                .color(Color::WHITE)
+                        )
+                        .padding([7, 16])
+                        .style(move |_, st| p.colored_button(p.success, st))
+                        .on_press(Message::SettingsAddPpRule),
+                    ]
+                    .spacing(10)
+                    .align_y(Vertical::Center),
+                ]
+                .spacing(10),
+            )
+            .padding(14)
+            .width(Length::Fill)
+            .style(move |_| p.inner_card_container()),
             rules_col,
         ]
-        .spacing(12),
+        .spacing(10),
     )
-    .padding(16)
+    .padding(p.card_padding)
     .width(Length::Fill)
     .style(move |_| p.card_container());
 
-    column![base_card, domain_rules_card].spacing(14).into()
+    column![base_card, auto_convert_card, domain_rules_card]
+        .spacing(14)
+        .into()
 }
 
 fn tab_integrations(app: &JustDownItApp) -> Element<'_, Message> {
@@ -2062,15 +2799,12 @@ fn tab_integrations(app: &JustDownItApp) -> Element<'_, Message> {
         column![
             card_heading(p, IconKind::Tag, loc.tr("Browser_RulesTitle")),
             h_divider(p),
-            checkbox(
+            themed_toggle_label(
+                p,
                 loc.tr("Settings_General_PromptBrowser"),
-                s.prompt_on_browser_download
-            )
-            .size(18)
-            .text_size(p.sz(13.0))
-            .spacing(10)
-            .style(move |_, st| p.checkbox_style(st))
-            .on_toggle(Message::SettingsTogglePromptBrowser),
+                s.prompt_on_browser_download,
+                Message::SettingsTogglePromptBrowser,
+            ),
             row![
                 text(loc.tr("Browser_MinSizeMb"))
                     .font(ui_medium())
@@ -2126,12 +2860,12 @@ fn tab_integrations(app: &JustDownItApp) -> Element<'_, Message> {
     let web_card = container(
         column![
             card_heading(p, IconKind::Terminal, loc.tr("Settings_Int_WebTitle")),
-            checkbox(loc.tr("Settings_Int_WebEnable"), s.remote_web_api_enabled)
-                .size(18)
-                .text_size(13.0)
-                .spacing(10)
-                .style(move |_, st| p.checkbox_style(st))
-                .on_toggle(Message::SettingsToggleRemoteWeb),
+            themed_toggle_label(
+                p,
+                loc.tr("Settings_Int_WebEnable"),
+                s.remote_web_api_enabled,
+                Message::SettingsToggleRemoteWeb,
+            ),
             row![
                 text("Port:")
                     .font(ui_medium())
@@ -2164,18 +2898,18 @@ fn tab_integrations(app: &JustDownItApp) -> Element<'_, Message> {
             .font(mono_font(Weight::Normal))
             .size(11.5)
             .color(p.text_muted),
-            checkbox(loc.tr("Settings_Int_Aria2"), s.enable_aria2_rpc)
-                .size(18)
-                .text_size(13.0)
-                .spacing(10)
-                .style(move |_, st| p.checkbox_style(st))
-                .on_toggle(Message::SettingsToggleAria2),
-            checkbox(loc.tr("Settings_Int_Mcp"), s.enable_mcp_server)
-                .size(18)
-                .text_size(13.0)
-                .spacing(10)
-                .style(move |_, st| p.checkbox_style(st))
-                .on_toggle(Message::SettingsToggleMcp),
+            themed_toggle_label(
+                p,
+                loc.tr("Settings_Int_Aria2"),
+                s.enable_aria2_rpc,
+                Message::SettingsToggleAria2,
+            ),
+            themed_toggle_label(
+                p,
+                loc.tr("Settings_Int_Mcp"),
+                s.enable_mcp_server,
+                Message::SettingsToggleMcp,
+            ),
             container(
                 column![
                     row![
@@ -2222,12 +2956,12 @@ fn tab_integrations(app: &JustDownItApp) -> Element<'_, Message> {
     let debrid_card = container(
         column![
             card_heading(p, IconKind::Bolt, loc.tr("Settings_Int_DebridTitle")),
-            checkbox(loc.tr("Settings_Int_DebridEnable"), s.enable_debrid)
-                .size(18)
-                .text_size(13.0)
-                .spacing(10)
-                .style(move |_, st| p.checkbox_style(st))
-                .on_toggle(Message::SettingsToggleDebrid),
+            themed_toggle_label(
+                p,
+                loc.tr("Settings_Int_DebridEnable"),
+                s.enable_debrid,
+                Message::SettingsToggleDebrid,
+            ),
             row![
                 text("Provider:")
                     .font(ui_medium())
@@ -2594,7 +3328,7 @@ fn tab_updates(app: &JustDownItApp) -> Element<'_, Message> {
             let samples = tr.speed_samples();
             let pct = tr.progress.percent.clamp(0.0, 100.0);
             let drawer_t = app.tool_drawer_anim_t.get(&tool_id).copied().unwrap_or(1.0);
-            let drawer_h = (132.0 * ease_out_expo(drawer_t)).max(1.0);
+            let drawer_h = (132.0 * drawer_t.clamp(0.0, 1.0)).max(1.0);
 
             let drawer_inner = container(
                 column![
@@ -2880,15 +3614,12 @@ fn tab_diagnostics(app: &JustDownItApp) -> Element<'_, Message> {
             .spacing(6)
             .align_y(Vertical::Center),
             h_divider(p),
-            checkbox(
+            themed_toggle_label(
+                p,
                 loc.tr("Settings_Diag_DetailedLog"),
                 app.draft_settings.enable_detailed_activity_log,
-            )
-            .on_toggle(Message::SettingsToggleDetailedLog)
-            .size(16.0)
-            .spacing(8)
-            .text_size(FONT_SM)
-            .style(move |_, st| p.checkbox_style(st)),
+                Message::SettingsToggleDetailedLog,
+            ),
             text(format!(
                 "{}  ({logs_dir})",
                 loc.tr("Settings_Diag_DetailedLogSub")

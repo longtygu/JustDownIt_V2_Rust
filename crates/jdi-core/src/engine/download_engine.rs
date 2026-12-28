@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -11,10 +11,11 @@ use uuid::Uuid;
 
 use crate::automation::post_processor::{PostProcessOptions, PostProcessor};
 use crate::automation::site_rules::SiteRulesService;
+use crate::eco::eco_power::{compute_policy, EcoPolicy, EcoPowerService, PowerProfile};
 use crate::engine::backpressure::DiskBackpressureController;
 use crate::engine::bandwidth::TokenBucketBandwidthLimiter;
 use crate::engine::hash_verifier::HashVerifier;
-use crate::engine::segment_coordinator::SegmentCoordinator;
+use crate::engine::segment_coordinator::{SegmentCoordinator, MIN_STEAL_THRESHOLD};
 use crate::engine::zero_merge_writer::ZeroMergeFileWriter;
 use crate::media::yt_dlp::YtDlpMediaEngine;
 use crate::models::{
@@ -42,6 +43,9 @@ struct ActiveTask {
     stream_downloaded: Arc<AtomicI64>,
     filename: Arc<RwLock<String>>,
     total_bytes: Arc<AtomicI64>,
+    dynamic_max_conns: Arc<AtomicUsize>,
+    requested_max_conns: usize,
+    sequential_mode: bool,
     started_at: Instant,
     initial_downloaded: i64,
     handle: tokio::task::JoinHandle<()>,
@@ -55,6 +59,7 @@ pub struct DownloadEngine {
     host_caps: Arc<HostCapTracker>,
     backpressure: Arc<DiskBackpressureController>,
     limiter: Arc<TokenBucketBandwidthLimiter>,
+    eco_power: RwLock<Option<Arc<EcoPowerService>>>,
     torrent_engine: RwLock<Option<Arc<TorrentEngine>>>,
     media_engine: RwLock<Option<Arc<YtDlpMediaEngine>>>,
     post_processor: RwLock<Option<Arc<PostProcessor>>>,
@@ -85,6 +90,7 @@ impl DownloadEngine {
             host_caps: Arc::new(HostCapTracker::new()),
             backpressure,
             limiter,
+            eco_power: RwLock::new(None),
             torrent_engine: RwLock::new(None),
             media_engine: RwLock::new(None),
             post_processor: RwLock::new(None),
@@ -92,6 +98,10 @@ impl DownloadEngine {
             snapshot_tx,
             lead_boost_notify: Arc::new(Notify::new()),
         }
+    }
+
+    pub fn set_eco_power(&self, eco: Arc<EcoPowerService>) {
+        *self.eco_power.write() = Some(eco);
     }
 
     pub fn set_torrent_engine(&self, engine: Arc<TorrentEngine>) {
@@ -106,8 +116,50 @@ impl DownloadEngine {
         *self.post_processor.write() = Some(pp);
     }
 
+    pub fn effective_policy_for(
+        &self,
+        requested_connections: usize,
+        file_total_bytes: i64,
+        queued_hint: usize,
+    ) -> EcoPolicy {
+        let clamped_req = requested_connections.clamp(1, 48);
+        if let Some(eco) = self.eco_power.read().as_ref() {
+            return eco.policy_for_download(clamped_req, file_total_bytes, queued_hint);
+        }
+        let settings = self.settings.read().clone();
+        let profile = match self.platform.power().power_source() {
+            PowerSource::Battery => PowerProfile::Battery,
+            _ => PowerProfile::Ac,
+        };
+        let fullscreen = self.platform.power().is_fullscreen_app_active();
+        let active = self.active_tasks.lock().len().max(1);
+        compute_policy(
+            &settings,
+            profile,
+            false,
+            active,
+            fullscreen,
+            clamped_req,
+            file_total_bytes,
+            queued_hint.max(active),
+        )
+    }
+
+    fn sync_eco_active_count(&self) {
+        let active = self.active_tasks.lock().len();
+        if let Some(eco) = self.eco_power.read().as_ref() {
+            eco.set_active_download_count(active);
+        }
+    }
+
     pub fn max_concurrent_downloads(&self) -> usize {
-        self.settings.read().max_concurrent_downloads.max(1) as usize
+        let settings = self.settings.read().clone();
+        let policy = self.effective_policy_for(
+            settings.default_max_connections.clamp(1, 48) as usize,
+            -1,
+            0,
+        );
+        policy.max_concurrent_files.max(1)
     }
 
     pub fn repo(&self) -> &Arc<dyn DownloadRepository> {
@@ -122,7 +174,43 @@ impl DownloadEngine {
     pub fn update_settings(&self, new_settings: PortableSettings) {
         self.limiter
             .set_global_limit(new_settings.global_speed_limit_bps.max(0) as u64);
+        if let Some(eco) = self.eco_power.read().as_ref() {
+            eco.update_settings(new_settings.clone());
+        }
         *self.settings.write() = new_settings;
+
+        // Live-scale active downloads immediately when performance mode or connection cap changes!
+        let active_meta: Vec<(Arc<AtomicUsize>, usize, i64, bool)> = {
+            let tasks = self.active_tasks.lock();
+            tasks
+                .values()
+                .map(|t| {
+                    (
+                        Arc::clone(&t.dynamic_max_conns),
+                        t.requested_max_conns,
+                        t.total_bytes.load(Ordering::Acquire),
+                        t.sequential_mode,
+                    )
+                })
+                .collect()
+        };
+        let active_count = active_meta.len().max(1);
+        for (dyn_max, req_conns, total_bytes, seq) in active_meta {
+            if seq {
+                dyn_max.store(1, Ordering::Release);
+            } else {
+                let policy = self.effective_policy_for(req_conns, total_bytes, active_count);
+                let max_useful = if total_bytes > 0 {
+                    (total_bytes / MIN_STEAL_THRESHOLD).max(1) as usize
+                } else {
+                    policy.max_connections
+                };
+                dyn_max.store(
+                    policy.max_connections.min(max_useful).max(1),
+                    Ordering::Release,
+                );
+            }
+        }
     }
 
     pub async fn initialize(&self) -> Result<()> {
@@ -406,6 +494,12 @@ impl DownloadEngine {
         let stream_downloaded = Arc::new(AtomicI64::new(item.downloaded_bytes.max(0)));
         let total_bytes_live = Arc::new(AtomicI64::new(item.total_bytes));
         let filename_live = Arc::new(RwLock::new(item.filename.clone()));
+        let requested_conns = item.max_connections.clamp(1, 48) as usize;
+        let dynamic_max_conns = Arc::new(AtomicUsize::new(if item.sequential_mode {
+            1
+        } else {
+            requested_conns
+        }));
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let start_gate = Arc::new(Notify::new());
 
@@ -421,6 +515,7 @@ impl DownloadEngine {
             let stream_bg = Arc::clone(&stream_downloaded);
             let total_bg = Arc::clone(&total_bytes_live);
             let fname_bg = Arc::clone(&filename_live);
+            let dyn_max_bg = Arc::clone(&dynamic_max_conns);
             let cancel_bg = Arc::clone(&cancel_flag);
             let gate_bg = Arc::clone(&start_gate);
 
@@ -428,11 +523,18 @@ impl DownloadEngine {
                 gate_bg.notified().await;
                 let result = engine
                     .execute_task(
-                        &dl_id, &coord_bg, &stream_bg, &total_bg, &fname_bg, &cancel_bg,
+                        &dl_id,
+                        &coord_bg,
+                        &stream_bg,
+                        &total_bg,
+                        &fname_bg,
+                        &dyn_max_bg,
+                        &cancel_bg,
                     )
                     .await;
 
                 engine.active_tasks.lock().remove(&dl_id);
+                engine.sync_eco_active_count();
                 engine.limiter.remove_download_limit(&dl_id);
                 engine.lead_boost_notify.notify_waiters();
 
@@ -472,6 +574,9 @@ impl DownloadEngine {
                     stream_downloaded,
                     filename: filename_live,
                     total_bytes: total_bytes_live,
+                    dynamic_max_conns,
+                    requested_max_conns: requested_conns,
+                    sequential_mode: item.sequential_mode,
                     started_at: Instant::now(),
                     initial_downloaded: item.downloaded_bytes,
                     handle,
@@ -479,6 +584,7 @@ impl DownloadEngine {
             );
         }
 
+        self.sync_eco_active_count();
         start_gate.notify_one();
         self.broadcast_snapshot();
         Ok(())
@@ -486,6 +592,7 @@ impl DownloadEngine {
 
     pub async fn pause(&self, download_id: &str) -> Result<()> {
         let task = self.active_tasks.lock().remove(download_id);
+        self.sync_eco_active_count();
         if let Some(t) = task {
             t.cancel_flag.store(true, Ordering::Release);
             let mut handle = t.handle;
@@ -536,6 +643,7 @@ impl DownloadEngine {
 
     pub async fn cancel(&self, download_id: &str, delete_files: bool) -> Result<()> {
         let task = self.active_tasks.lock().remove(download_id);
+        self.sync_eco_active_count();
         if let Some(t) = task {
             t.cancel_flag.store(true, Ordering::Release);
             let mut handle = t.handle;
@@ -609,6 +717,7 @@ impl DownloadEngine {
         let _ = self.snapshot_tx.send(snap);
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_task(
         self: &Arc<Self>,
         download_id: &str,
@@ -616,6 +725,7 @@ impl DownloadEngine {
         stream_downloaded: &Arc<AtomicI64>,
         total_bytes_live: &Arc<AtomicI64>,
         filename_live: &Arc<RwLock<String>>,
+        dynamic_max_conns: &Arc<AtomicUsize>,
         cancel_flag: &Arc<AtomicBool>,
     ) -> Result<()> {
         let mut item = self
@@ -688,11 +798,18 @@ impl DownloadEngine {
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok());
 
+        let active_now = { self.active_tasks.lock().len().max(1) };
+        let pre_policy = self.effective_policy_for(
+            item.max_connections.clamp(1, 48) as usize,
+            item.total_bytes,
+            active_now,
+        );
+
         let handler = Arc::new(HttpProtocolHandler::new(
             Arc::clone(&self.dns),
             Arc::clone(&self.host_caps),
             proxy.as_ref(),
-            Duration::from_secs(settings.read_timeout_seconds.max(5) as u64),
+            Duration::from_secs(pre_policy.read_timeout_secs.max(5)),
         )?);
 
         let original_url_parsed = url::Url::parse(&item.url).ok();
@@ -919,10 +1036,31 @@ impl DownloadEngine {
                 .set_download_limit(download_id, item.speed_limit_bps as u64);
         }
 
-        let flush_size = match self.platform.power().power_source() {
-            PowerSource::Battery => settings.buffer_flush_size_dc_bytes.max(65_536) as usize,
-            _ => settings.buffer_flush_size_ac_bytes.max(65_536) as usize,
-        };
+        let queued_count = self
+            .repo
+            .get_all()
+            .await
+            .map(|all| {
+                all.iter()
+                    .filter(|d| {
+                        matches!(
+                            d.status,
+                            DownloadStatus::Queued
+                                | DownloadStatus::Probing
+                                | DownloadStatus::Downloading
+                        )
+                    })
+                    .count()
+            })
+            .unwrap_or(1);
+
+        let mode_policy = self.effective_policy_for(
+            item.max_connections.clamp(1, 48) as usize,
+            item.total_bytes,
+            queued_count,
+        );
+
+        let flush_size = mode_policy.flush_buffer_bytes.max(65_536);
 
         let writer = Arc::new(ZeroMergeFileWriter::open(
             PathBuf::from(&item.temp_path),
@@ -933,18 +1071,77 @@ impl DownloadEngine {
         )?);
 
         if item.supports_ranges && item.total_bytes > 0 {
+            let max_useful = (item.total_bytes / MIN_STEAL_THRESHOLD).max(1) as usize;
+            let effective_max_conns = if item.sequential_mode {
+                1
+            } else {
+                mode_policy.max_connections.min(max_useful).max(1)
+            };
+            let initial_workers = if item.sequential_mode {
+                1
+            } else {
+                mode_policy.initial_workers.min(effective_max_conns).max(1)
+            };
+            dynamic_max_conns.store(effective_max_conns, Ordering::Release);
+
+            let _ = self
+                .repo
+                .append_log(
+                    download_id,
+                    "Info",
+                    &format!(
+                        "Segmented HTTP | Mode: {:?} (configured: {:?}) | Connections: {} (initial {}) | Buffer: {} KB | Retries: {}",
+                        mode_policy.effective_mode,
+                        settings.performance_mode,
+                        effective_max_conns,
+                        initial_workers,
+                        flush_size / 1024,
+                        mode_policy.max_retries
+                    ),
+                )
+                .await;
+            crate::ActivityLog::record(
+                "INFO",
+                "HTTP",
+                &format!(
+                    "Segmented start {} mode={:?} max_conns={} initial={} buffer_kb={}",
+                    download_id,
+                    mode_policy.effective_mode,
+                    effective_max_conns,
+                    initial_workers,
+                    flush_size / 1024
+                ),
+            );
+
             let active_coord = if is_resuming {
                 Arc::clone(coordinator)
             } else {
-                let init_chunks = vec![DownloadChunk {
-                    download_id: download_id.to_string(),
-                    chunk_index: 0,
-                    start_offset: 0,
-                    end_offset: item.total_bytes - 1,
-                    current_offset: 0,
-                    state: ChunkState::Pending,
-                    updated_at: Utc::now(),
-                }];
+                // Pre-split the file into `initial_workers` contiguous sub-ranges so every worker
+                // requests a genuine partial range (guaranteed HTTP 206) and opens independent
+                // parallel TCP connections immediately instead of waiting on serial slow-start.
+                let chunk_count = initial_workers.max(1);
+                let base_len = item.total_bytes / (chunk_count as i64);
+                let mut init_chunks = Vec::with_capacity(chunk_count);
+                let now = Utc::now();
+                for idx in 0..chunk_count {
+                    let start = (idx as i64) * base_len;
+                    let end = if idx + 1 == chunk_count {
+                        item.total_bytes - 1
+                    } else {
+                        ((idx as i64) + 1) * base_len - 1
+                    };
+                    if start <= end {
+                        init_chunks.push(DownloadChunk {
+                            download_id: download_id.to_string(),
+                            chunk_index: idx as i32,
+                            start_offset: start,
+                            end_offset: end,
+                            current_offset: start,
+                            state: ChunkState::Pending,
+                            updated_at: now,
+                        });
+                    }
+                }
                 self.repo.save_chunks(download_id, &init_chunks).await?;
                 let fresh = Arc::new(SegmentCoordinator::new(init_chunks));
                 if let Some(t) = self.active_tasks.lock().get_mut(download_id) {
@@ -984,12 +1181,6 @@ impl DownloadEngine {
                 }
             });
 
-            let max_conns = if item.sequential_mode {
-                1
-            } else {
-                item.max_connections.clamp(1, 48) as usize
-            };
-
             let mirror_urls: Vec<String> = item
                 .mirror_urls_json
                 .as_deref()
@@ -1012,13 +1203,15 @@ impl DownloadEngine {
             };
 
             let dl_res = handler
-                .download_segmented(
+                .download_segmented_with_options(
                     download_id.to_string(),
                     probe.final_url.clone(),
                     download_headers,
                     download_cookies,
                     mirror_pool,
-                    max_conns,
+                    Arc::clone(dynamic_max_conns),
+                    initial_workers,
+                    mode_policy.max_retries,
                     settings.enable_resume_overlap_verification,
                     Arc::clone(&active_coord),
                     Arc::clone(&writer),

@@ -108,9 +108,9 @@ pub fn active_font_family() -> &'static str {
 }
 
 fn normalize_weight_for_family(family_name: &str, weight: Weight) -> Weight {
-    // Classic 2-weight system faces (notably Arial on Windows/macOS) only provide Regular (400)
-    // and Bold (700). Mapping Medium -> Normal and Semibold -> Bold ensures cosmic-text always
-    // renders genuine Arial glyphs rather than silently falling back to Segoe UI Semibold.
+    // Classic 2-weight system faces (Arial, Tahoma, Malgun Gothic, Leelawadee UI, Yu Gothic UI, etc.)
+    // primarily ship Regular (400) and Bold (700) faces. Mapping Medium -> Normal and Semibold -> Bold
+    // ensures cosmic-text always matches the exact face cleanly rather than missing glyphs.
     let two_weight_face = matches!(
         family_name.to_ascii_lowercase().as_str(),
         "arial"
@@ -122,6 +122,11 @@ fn normalize_weight_for_family(family_name: &str, weight: Weight) -> Weight {
             | "consolas"
             | "courier new"
             | "calibri"
+            | "yu gothic ui"
+            | "malgun gothic"
+            | "leelawadee ui"
+            | "meiryo"
+            | "ms ui gothic"
     );
     if two_weight_face {
         match weight {
@@ -149,6 +154,7 @@ pub fn ui_font(weight: Weight) -> Font {
             | "inter"
             | "roboto"
             | "ubuntu"
+            | "sf pro"
     );
 
     // Automatically select a native full-glyph font for Japanese, Korean, and Thai when the
@@ -160,7 +166,7 @@ pub fn ui_font(weight: Weight) -> Font {
                 let win_face = match lang {
                     Language::Ja => "Yu Gothic UI",
                     Language::Ko => "Malgun Gothic",
-                    Language::Th => "Tahoma",
+                    Language::Th => "Leelawadee UI",
                     _ => name,
                 };
                 (win_face, Family::Name(win_face))
@@ -188,6 +194,48 @@ pub fn ui_font(weight: Weight) -> Font {
 
 pub fn ui_regular() -> Font {
     ui_font(Weight::Normal)
+}
+
+/// Returns true when the string contains complex scripts (Thai combining marks, CJK, Hangul,
+/// or symbols) that require HarfBuzz `Shaping::Advanced` + system font fallback in iced 0.13.
+pub fn needs_advanced_shaping(s: &str) -> bool {
+    if matches!(
+        active_language(),
+        Language::Ja | Language::Ko | Language::Th
+    ) {
+        return true;
+    }
+    s.chars().any(|c| {
+        let cp = c as u32;
+        // Thai (0x0E00..=0x0E7F), CJK/Hiragana/Katakana/Hangul/Emoji (>= 0x2E80),
+        // Arabic/Hebrew/Devanagari (0x0590..=0x0DFF)
+        (0x0590..=0x0E7F).contains(&cp) || cp >= 0x2E80
+    })
+}
+
+/// Returns the active `iced::widget::text::Shaping` strategy for pick_lists and dynamic widgets.
+pub fn ui_shaping() -> iced::widget::text::Shaping {
+    if matches!(
+        active_language(),
+        Language::Ja | Language::Ko | Language::Th
+    ) {
+        iced::widget::text::Shaping::Advanced
+    } else {
+        iced::widget::text::Shaping::Basic
+    }
+}
+
+/// Drop-in replacement for `iced::widget::text` that ALWAYS binds the active UI font (Arial or
+/// the native CJK/Thai face) and automatically enables HarfBuzz `Shaping::Advanced` for Japanese,
+/// Korean, Thai, and any CJK/complex-script filenames so zero tofu boxes or broken Thai marks occur.
+pub fn ui_text<'a>(content: impl iced::widget::text::IntoFragment<'a>) -> iced::widget::Text<'a> {
+    let frag = content.into_fragment();
+    let shaping = if needs_advanced_shaping(&frag) {
+        iced::widget::text::Shaping::Advanced
+    } else {
+        iced::widget::text::Shaping::Basic
+    };
+    iced::widget::text(frag).font(ui_regular()).shaping(shaping)
 }
 
 pub fn ease_out_cubic(t: f32) -> f32 {

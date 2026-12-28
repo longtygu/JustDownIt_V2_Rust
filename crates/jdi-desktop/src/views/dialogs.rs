@@ -3,8 +3,8 @@ use std::sync::OnceLock;
 use iced::alignment::Vertical;
 use iced::font::Weight;
 use iced::widget::{
-    button, checkbox, column, container, horizontal_space, image, progress_bar, row, scrollable,
-    text, text_input, Column, Rule,
+    button, column, container, horizontal_space, image, progress_bar, row, scrollable, text_input,
+    Column, Rule,
 };
 use iced::{window, Background, Border, Color, ContentFit, Element, Length, Padding, Shadow};
 use jdi_core::media::converter::ShrinkPreset;
@@ -20,12 +20,13 @@ use crate::format::{
 use crate::state::{JustDownItApp, LegalDocTab, Message, WindowKind};
 use crate::theme::{
     ease_out_quint, mode_signature_color, mono_font, ui_bold, ui_medium, ui_regular, ui_semibold,
-    with_alpha, FONT_MD, FONT_SM, FONT_SUBTITLE, FONT_XS,
+    ui_text as text, with_alpha, FONT_MD, FONT_SM, FONT_SUBTITLE, FONT_XS,
 };
 use crate::widgets::brand::{app_icon_handle, donate_qr_handle};
 use crate::widgets::icons::{icon, IconKind};
 use crate::widgets::speed_graph::{grid_speed_graph, speed_graph};
 use crate::widgets::titlebar::themed_titlebar;
+use crate::widgets::toggle::themed_toggle_label;
 
 const APACHE_2_LICENSE_TEXT: &str = include_str!("../../../../LICENSE");
 const NOTICE_TEXT: &str = include_str!("../../../../NOTICE");
@@ -220,15 +221,18 @@ fn view_add_download(app: &JustDownItApp, window_id: window::Id) -> Element<'_, 
         .padding([6, 8])
         .style(move |_, st| p.text_input_style(st)),
         row![
-            checkbox("Sequential mode (media preview)", f.sequential_mode)
-                .style(move |_, st| p.checkbox_style(st))
-                .on_toggle(Message::AddToggleSequential),
-            checkbox(
+            themed_toggle_label(
+                p,
+                "Sequential mode (media preview)",
+                f.sequential_mode,
+                Message::AddToggleSequential,
+            ),
+            themed_toggle_label(
+                p,
                 "TLS Impersonation (curl-impersonate)",
-                f.use_tls_impersonation
-            )
-            .style(move |_, st| p.checkbox_style(st))
-            .on_toggle(Message::AddToggleTlsImpersonation),
+                f.use_tls_impersonation,
+                Message::AddToggleTlsImpersonation,
+            ),
         ]
         .spacing(16),
     ]
@@ -391,9 +395,12 @@ fn view_media_download(app: &JustDownItApp, window_id: window::Id) -> Element<'_
             .padding([6, 8])
             .width(Length::Fill)
             .style(move |_, st| p.text_input_style(st)),
-        checkbox("Audio Only", f.audio_only)
-            .style(move |_, st| p.checkbox_style(st))
-            .on_toggle(Message::MediaAudioOnlyToggled),
+        themed_toggle_label(
+            p,
+            "Audio Only",
+            f.audio_only,
+            Message::MediaAudioOnlyToggled,
+        ),
     ]
     .spacing(10)
     .align_y(Vertical::Center),]
@@ -687,9 +694,12 @@ fn view_media_converter(app: &JustDownItApp, window_id: window::Id) -> Element<'
                 .padding([4, 6])
                 .style(move |_, st| p.text_input_style(st)),
             horizontal_space(),
-            checkbox("Replace original", f.overwrite_original)
-                .style(move |_, st| p.checkbox_style(st))
-                .on_toggle(Message::ConverterOverwriteToggled),
+            themed_toggle_label(
+                p,
+                "Replace original",
+                f.overwrite_original,
+                Message::ConverterOverwriteToggled,
+            ),
         ]
         .spacing(6)
         .align_y(Vertical::Center);
@@ -790,14 +800,12 @@ fn view_torrent_selection(app: &JustDownItApp, window_id: window::Id) -> Element
         for tf in visible {
             let checked = f.selected_indices.contains(&tf.index);
             let idx = tf.index;
-            files_col = files_col.push(
-                checkbox(
-                    format!("{} ({})", tf.path, format_bytes(tf.size_bytes as i64)),
-                    checked,
-                )
-                .style(move |_, st| p.checkbox_style(st))
-                .on_toggle(move |_| Message::TorrentToggleFile(idx)),
-            );
+            files_col = files_col.push(themed_toggle_label(
+                p,
+                format!("{} ({})", tf.path, format_bytes(tf.size_bytes as i64)),
+                checked,
+                move |_| Message::TorrentToggleFile(idx),
+            ));
         }
     } else if let Some(err) = &f.error {
         files_col = files_col.push(text(err).size(12).color(p.danger));
@@ -839,7 +847,7 @@ fn view_torrent_selection(app: &JustDownItApp, window_id: window::Id) -> Element
                 .padding([6, 8])
                 .width(Length::Fixed(140.0))
                 .style(move |_, st| p.text_input_style(st)),
-            text_input("UL KiB/s", &f.upload_limit_kbps)
+            text_input("UL KB/s", &f.upload_limit_kbps)
                 .on_input(Message::TorrentUploadLimitChanged)
                 .padding([6, 8])
                 .width(Length::Fixed(90.0))
@@ -1744,9 +1752,12 @@ fn view_queue_manager(app: &JustDownItApp, window_id: window::Id) -> Element<'_,
                 .on_input(Message::QueueMaxConcurrentChanged)
                 .padding([6, 8])
                 .style(move |_, st| p.text_input_style(st)),
-            checkbox("Enable scheduled time window", f.schedule_enabled)
-                .style(move |_, st| p.checkbox_style(st))
-                .on_toggle(Message::QueueScheduleToggled),
+            themed_toggle_label(
+                p,
+                "Enable scheduled time window",
+                f.schedule_enabled,
+                Message::QueueScheduleToggled,
+            ),
             row![
                 text_input("Start (HH:MM)", &f.start_time)
                     .on_input(Message::QueueStartTimeChanged)

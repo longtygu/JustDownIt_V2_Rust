@@ -139,10 +139,7 @@ fn main() -> iced::Result {
         JustDownItApp::view,
     )
     .settings(iced::Settings {
-        // Use system SansSerif as base fallback so live-switching into Japanese, Korean, or Thai
-        // renders every non-Latin glyph crisply without restart, while explicit UI typography
-        // resolves through `ui_font()` (Arial for Latin/VI/RU/DE, Yu Gothic UI / Malgun / Tahoma for CJK/TH).
-        default_font: iced::Font::DEFAULT,
+        default_font: jdi_desktop::theme::ui_regular(),
         default_text_size: iced::Pixels(startup_text_size),
         ..iced::Settings::default()
     })

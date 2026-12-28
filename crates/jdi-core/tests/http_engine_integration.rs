@@ -831,3 +831,120 @@ async fn test_work_stealing_large_buffer_and_multi_mirror_sha256_match() {
     .unwrap();
     assert_eq!(actual_sha, expected_sha);
 }
+
+#[tokio::test]
+async fn test_five_performance_modes_distinct_engine_policies_and_parallel_chunks() {
+    use jdi_core::models::DownloadPerformanceMode;
+
+    let payload: Vec<u8> = (0..(6 * 1024 * 1024))
+        .map(|i| ((i * 53 + 11) % 256) as u8)
+        .collect();
+    let expected_sha = hex::encode(Sha256::digest(&payload));
+    let (base_url, _) = spawn_test_server(payload).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo) = setup_engine(dir.path()).await;
+
+    // Attach deterministic AC power service so test is independent of host laptop battery/fullscreen state.
+    struct TestAcPower;
+    impl jdi_core::traits::PlatformPower for TestAcPower {
+        fn set_eco_mode(&self, _enable: bool) -> jdi_core::Result<()> {
+            Ok(())
+        }
+        fn set_prevent_sleep(&self, _enable: bool) -> jdi_core::Result<()> {
+            Ok(())
+        }
+        fn power_source(&self) -> jdi_core::models::PowerSource {
+            jdi_core::models::PowerSource::Ac
+        }
+        fn is_fullscreen_app_active(&self) -> bool {
+            false
+        }
+        fn execute_power_action(
+            &self,
+            _action: jdi_core::models::PostCompletionAction,
+        ) -> jdi_core::Result<()> {
+            Ok(())
+        }
+    }
+    let eco_svc = Arc::new(jdi_core::eco::eco_power::EcoPowerService::new(
+        Arc::new(TestAcPower),
+        PortableSettings::default(),
+    ));
+    engine.set_eco_power(eco_svc);
+
+    // Verify all 5 performance modes yield genuinely distinct runtime policies on a 100 MB file.
+    let big_file: i64 = 100 * 1024 * 1024;
+    let mut cfg = PortableSettings {
+        default_max_connections: 16,
+        ..Default::default()
+    };
+
+    cfg.apply_performance_mode(DownloadPerformanceMode::Eco);
+    engine.update_settings(cfg.clone());
+    let eco = engine.effective_policy_for(16, big_file, 1);
+
+    cfg.apply_performance_mode(DownloadPerformanceMode::Balance);
+    engine.update_settings(cfg.clone());
+    let bal = engine.effective_policy_for(16, big_file, 1);
+
+    cfg.apply_performance_mode(DownloadPerformanceMode::Turbo);
+    engine.update_settings(cfg.clone());
+    let turbo = engine.effective_policy_for(16, big_file, 1);
+
+    cfg.apply_performance_mode(DownloadPerformanceMode::Heavy24x7);
+    engine.update_settings(cfg.clone());
+    let heavy = engine.effective_policy_for(16, big_file, 1);
+
+    assert!(eco.max_connections < bal.max_connections);
+    assert!(bal.max_connections < turbo.max_connections);
+    assert_eq!(turbo.max_connections, 48);
+    assert_eq!(turbo.flush_buffer_bytes, 1024 * 1024);
+    assert_eq!(eco.flush_buffer_bytes, 4 * 1024 * 1024);
+    assert_eq!(heavy.max_concurrent_files, 2);
+    assert!(heavy.max_retries >= 15);
+    assert!(heavy.read_timeout_secs >= 30);
+    assert!(heavy.prevent_sleep);
+    assert!(heavy.auto_reconnect);
+
+    // Verify Auto adapts based on queue size (>=20 -> Heavy24x7).
+    cfg.apply_performance_mode(DownloadPerformanceMode::Auto);
+    engine.update_settings(cfg.clone());
+    let auto_heavy = engine.effective_policy_for(16, 10 * 1024 * 1024, 25);
+    assert_eq!(
+        auto_heavy.effective_mode,
+        DownloadPerformanceMode::Heavy24x7
+    );
+
+    // Run a real 6 MB download in Balance mode and verify multiple parallel chunks were created.
+    cfg.apply_performance_mode(DownloadPerformanceMode::Balance);
+    cfg.default_download_directory = dir.path().join("downloads").to_string_lossy().into_owned();
+    engine.update_settings(cfg);
+    let item = engine
+        .enqueue(DownloadRequest {
+            url: format!("{base_url}/payload.bin"),
+            save_directory: dir.path().join("downloads").to_string_lossy().into_owned(),
+            max_connections: Some(8),
+            auto_start: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let status = wait_terminal(&repo, &item.id).await;
+    assert_eq!(status, DownloadStatus::Completed);
+    let saved_chunks = repo.get_chunks(&item.id).await.unwrap();
+    assert!(
+        saved_chunks.len() >= 4,
+        "expected >= 4 pre-split parallel segments, got {}",
+        saved_chunks.len()
+    );
+    let final_item = repo.get_by_id(&item.id).await.unwrap().unwrap();
+    let actual_sha = HashVerifier::compute(
+        std::path::Path::new(&final_item.final_path),
+        HashAlgorithmType::Sha256,
+    )
+    .await
+    .unwrap();
+    assert_eq!(actual_sha, expected_sha);
+}

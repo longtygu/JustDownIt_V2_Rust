@@ -241,7 +241,9 @@ fn test_localization_runtime_switching_across_all_languages() {
 
 #[test]
 fn test_format_helpers_and_headless_ui_filtering_state() {
-    assert_eq!(format_bytes(1536), "1.5 KiB");
+    assert_eq!(format_bytes(1536), "1.5 KB");
+    assert_eq!(format_bytes(2 * 1024 * 1024), "2.00 MB");
+    assert_eq!(format_bytes(3 * 1024 * 1024 * 1024), "3.00 GB");
     assert_eq!(format_size_pair(0, -1), "0 B");
     assert_eq!(format_size_pair(0, 0), "0 B");
     assert_eq!(format_speed(2.0 * 1024.0 * 1024.0), "2.00 MB/s");
@@ -382,14 +384,14 @@ fn test_settings_numeric_inputs_allow_clearing_and_clamp_on_save() {
     assert_eq!(app.draft_max_conn_text, "8");
     assert_eq!(app.draft_settings.default_max_connections, 8);
 
-    // Out-of-range input is clamped in draft_settings and normalized when saved.
+    // Out-of-range input is clamped in draft_settings and normalized when saved (1..=48).
     let _ = app.update(Message::SettingsMaxConnChanged("99".into()));
     assert_eq!(app.draft_max_conn_text, "99");
-    assert_eq!(app.draft_settings.default_max_connections, 32);
+    assert_eq!(app.draft_settings.default_max_connections, 48);
 
     let _ = app.update(Message::SettingsSave);
-    assert_eq!(app.settings.default_max_connections, 32);
-    assert_eq!(app.draft_max_conn_text, "32");
+    assert_eq!(app.settings.default_max_connections, 48);
+    assert_eq!(app.draft_max_conn_text, "48");
 }
 
 #[test]
@@ -674,11 +676,15 @@ fn test_arial_font_glass_materials_layout_browser_tools_and_update_dialog() {
     use jdi_core::updates::github_updater::UpdateTransferStage;
     use jdi_desktop::theme::GlassMaterial;
 
-    // 1. Default font is Arial and updates live via Settings messages.
+    // 1. Default theme is BraunTactile (Light, #F05819) & default font is Arial.
     let def = PortableSettings::default();
+    assert_eq!(def.theme_preset, "BraunTactile");
+    assert_eq!(def.theme, "Light");
+    assert_eq!(def.accent_color_hex, "#F05819");
     assert_eq!(def.font_family_name, "Arial");
     let mut app = JustDownItApp::new_headless(def);
     assert_eq!(app.palette.font_family, "Arial");
+    assert_eq!(app.palette.chrome_style, OsChromeStyle::BraunTactile);
 
     let _ = app.update(Message::SettingsSelectFont("Verdana".into()));
     assert_eq!(app.draft_settings.font_family_name, "Verdana");
@@ -706,10 +712,13 @@ fn test_arial_font_glass_materials_layout_browser_tools_and_update_dialog() {
         assert_eq!(app.palette.card_container().shadow.blur_radius, 0.0);
     }
 
-    // Reset restores Arial & Solid defaults.
+    // Reset restores BraunTactile, Arial & Solid defaults.
     let _ = app.update(Message::SettingsResetAppearance);
+    assert_eq!(app.draft_settings.theme_preset, "BraunTactile");
+    assert_eq!(app.draft_settings.theme, "Light");
     assert_eq!(app.draft_settings.font_family_name, "Arial");
     assert_eq!(app.palette.font_family, "Arial");
+    assert_eq!(app.palette.chrome_style, OsChromeStyle::BraunTactile);
     assert_eq!(app.palette.glass_material, GlassMaterial::Solid);
 
     // 4. Browser extension interception rules update cleanly.
@@ -892,4 +901,74 @@ fn test_browser_popup_live_progress_minimize_and_60fps_drawer_animations() {
     let _ = app.update(Message::BrowserPopupMinimizeToMain);
     assert!(app.browser_popup.is_none());
     assert_eq!(app.selected_download_id.as_deref(), Some("dl-popup-1"));
+}
+
+#[test]
+fn test_cjk_thai_advanced_shaping_and_v1_settings_parity_controls() {
+    use jdi_core::models::{DownloadPerformanceMode, PostProcessActionType};
+    use jdi_desktop::theme::{needs_advanced_shaping, set_active_language};
+
+    // 1. Complex-script & CJK/Thai shaping detection works even when active UI is English.
+    set_active_language(Language::En);
+    assert!(!needs_advanced_shaping("JustDownIt V2 — 12.50 MB/s"));
+    assert!(needs_advanced_shaping("日本語 (Japanese)"));
+    assert!(needs_advanced_shaping("한국어 (Korean)"));
+    assert!(needs_advanced_shaping("ภาษาไทย (Thai)"));
+
+    for lang in [Language::Ja, Language::Ko, Language::Th] {
+        set_active_language(lang);
+        assert!(needs_advanced_shaping("ASCII text in CJK/Thai mode"));
+    }
+    set_active_language(Language::En);
+
+    // 2. V1 Settings parity controls (Engine & Tuning + Per-Site Rules + Post-Processing templates)
+    let mut app = JustDownItApp::new_headless(PortableSettings::default());
+    let _ = app.update(Message::SettingsTogglePerTypeFolders(true));
+    assert!(app.draft_settings.enable_per_type_default_folders);
+
+    let _ = app.update(Message::SettingsSetDraftPerformanceMode(
+        DownloadPerformanceMode::Heavy24x7,
+    ));
+    assert_eq!(
+        app.draft_settings.performance_mode,
+        DownloadPerformanceMode::Heavy24x7
+    );
+    assert!(app.draft_settings.prevent_sleep_while_downloading);
+    assert!(app.draft_settings.auto_reconnect_on_network_drop);
+
+    let _ = app.update(Message::SettingsStepMinFreeDisk(128));
+    assert_eq!(app.draft_settings.minimum_free_disk_space_mb, 640);
+    let _ = app.update(Message::SettingsStepReadTimeout(5));
+    assert_eq!(app.draft_settings.read_timeout_seconds, 25);
+
+    // Per-Site Rules add, toggle, remove
+    let _ = app.update(Message::SettingsSiteRuleDomainChanged("mega.nz".into()));
+    let _ = app.update(Message::SettingsSiteRuleMaxConnChanged("8".into()));
+    let _ = app.update(Message::SettingsSiteRuleSpeedLimitChanged("2048".into()));
+    let _ = app.update(Message::SettingsSiteRuleSeqToggled(true));
+    let _ = app.update(Message::SettingsAddSiteRule);
+    assert_eq!(app.draft_settings.site_rules.len(), 1);
+    assert_eq!(app.draft_settings.site_rules[0].domain_pattern, "mega.nz");
+    assert_eq!(app.draft_settings.site_rules[0].max_connections, Some(8));
+    assert_eq!(
+        app.draft_settings.site_rules[0].speed_limit_bps,
+        Some(2048 * 1024)
+    );
+    let sr_id = app.draft_settings.site_rules[0].id.clone();
+    let _ = app.update(Message::SettingsToggleSiteRule(sr_id.clone()));
+    assert!(!app.draft_settings.site_rules[0].is_enabled);
+    let _ = app.update(Message::SettingsRemoveSiteRule(sr_id));
+    assert!(app.draft_settings.site_rules.is_empty());
+
+    // Post-Processing quick template + edit + save
+    let _ = app.update(Message::SettingsPpApplyTemplate(0));
+    assert_eq!(
+        app.pp_rule_draft_action,
+        PostProcessActionType::ConvertMedia
+    );
+    assert_eq!(app.pp_rule_draft_format, "mp3");
+    let _ = app.update(Message::SettingsPpRuleOverwriteChanged(true));
+    let _ = app.update(Message::SettingsAddPpRule);
+    assert_eq!(app.draft_settings.custom_post_process_rules.len(), 1);
+    assert!(app.draft_settings.custom_post_process_rules[0].overwrite_original);
 }

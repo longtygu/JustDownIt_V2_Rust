@@ -22,7 +22,7 @@ use jdi_core::models::{
     AuthType, CategoryRule, CategoryRuleType, ChunkSnapshot, CustomPostProcessRule, DownloadItem,
     DownloadLogEntry, DownloadPerformanceMode, DownloadProgressSnapshot, DownloadProtocol,
     DownloadQueue, DownloadRequest, DownloadStatus, HashAlgorithmType, PortableSettings,
-    PostCompletionAction, PostProcessActionType, ProxyConfig, ProxyType,
+    PostCompletionAction, PostProcessActionType, ProxyConfig, ProxyType, SiteRule,
 };
 use jdi_core::torrent::engine::{TorrentFileFilter, TorrentMetadata};
 use jdi_core::traits::{CategoryRuleRepository, DownloadRepository, QueueRepository};
@@ -706,17 +706,57 @@ pub enum Message {
     SettingsModeToastPreset(u32),
     SettingsDownloadDirChanged(String),
     SettingsBrowseDownloadDir,
+    SettingsTogglePerTypeFolders(bool),
+    SettingsPerTypeFolderChanged(u8, String),
+    SettingsBrowsePerTypeFolder(u8),
     SettingsMaxConnChanged(String),
+    SettingsStepMaxConn(i32),
     SettingsMaxConcurrentChanged(String),
     SettingsGlobalLimitChanged(String),
+    SettingsStepGlobalLimit(i64),
+    SettingsSetDraftPerformanceMode(DownloadPerformanceMode),
+    SettingsTogglePreventSleep(bool),
+    SettingsToggleAutoTurbo(bool),
+    SettingsToggleAutoReconnect(bool),
+    SettingsToggleLowImpact(bool),
+    SettingsMinFreeDiskChanged(String),
+    SettingsStepMinFreeDisk(i64),
+    SettingsReadTimeoutChanged(String),
+    SettingsStepReadTimeout(i32),
+    SettingsToggleResumeOverlap(bool),
+    SettingsToggleHostResolvers(bool),
+    SettingsToggleHttpPreview(bool),
     SettingsRamCapChanged(String),
+    SettingsStepRamCap(i32),
+    SettingsSiteRuleDomainChanged(String),
+    SettingsSiteRuleMaxConnChanged(String),
+    SettingsSiteRuleSpeedLimitChanged(String),
+    SettingsSiteRuleSeqToggled(bool),
+    SettingsSiteRuleTlsToggled(bool),
+    SettingsAddSiteRule,
+    SettingsToggleSiteRule(String),
+    SettingsRemoveSiteRule(String),
     SettingsToggleAutoExtract(bool),
     SettingsToggleVirusScan(bool),
+    SettingsAutoMoveDirChanged(String),
+    SettingsBrowseAutoMoveDir,
     SettingsToggleAutoConvert(bool),
+    SettingsAutoConvertVideoFmtChanged(String),
+    SettingsAutoConvertAudioFmtChanged(String),
+    SettingsAutoConvertOverwriteToggled(bool),
+    SettingsPpApplyTemplate(u8),
     SettingsPpRuleNameChanged(String),
+    SettingsPpRuleActionChanged(PostProcessActionType),
     SettingsPpRuleDomainChanged(String),
     SettingsPpRuleExtsChanged(String),
     SettingsPpRuleFormatChanged(String),
+    SettingsPpRuleTargetDirChanged(String),
+    SettingsPpRuleBrowseTargetDir,
+    SettingsPpRuleCommandChanged(String),
+    SettingsPpRuleOverwriteChanged(bool),
+    SettingsPpRuleEnabledChanged(bool),
+    SettingsPpRuleEdit(String),
+    SettingsPpRuleNew,
     SettingsAddPpRule,
     SettingsTogglePpRule(String),
     SettingsRemovePpRule(String),
@@ -858,9 +898,18 @@ pub struct JustDownItApp {
     pub draft_max_concurrent_text: String,
     pub draft_global_limit_text: String,
     pub draft_ram_cap_text: String,
+    pub draft_min_free_disk_text: String,
+    pub draft_read_timeout_text: String,
     pub draft_remote_port_text: String,
     pub draft_mode_toast_secs_text: String,
     pub draft_ext_min_size_text: String,
+
+    // Per-Site Rules draft form (V1 parity)
+    pub site_rule_draft_domain: String,
+    pub site_rule_draft_max_conn: String,
+    pub site_rule_draft_speed_kbps: String,
+    pub site_rule_draft_seq: bool,
+    pub site_rule_draft_tls: bool,
 
     // Smooth 60 FPS animation & floating Mode Switch Toast state
     pub mode_toast: Option<ModeToastState>,
@@ -879,11 +928,17 @@ pub struct JustDownItApp {
     pub donate_selected_tier: usize,
     pub donate_copied_feedback: Option<String>,
 
-    // Draft fields for Domain-Scoped Custom Post-Processing Rules (v0.3.1)
+    // Draft fields for Domain-Scoped Custom Post-Processing Rules (full V1 parity)
+    pub pp_rule_editing_id: Option<String>,
     pub pp_rule_draft_name: String,
+    pub pp_rule_draft_action: PostProcessActionType,
     pub pp_rule_draft_domain: String,
     pub pp_rule_draft_exts: String,
     pub pp_rule_draft_format: String,
+    pub pp_rule_draft_target_dir: String,
+    pub pp_rule_draft_command: String,
+    pub pp_rule_draft_overwrite: bool,
+    pub pp_rule_draft_enabled: bool,
 
     // Dialog & Secondary Window states
     pub settings_tab: SettingsTab,
@@ -977,12 +1032,19 @@ impl JustDownItApp {
             draft_max_concurrent_text: settings.max_concurrent_downloads.to_string(),
             draft_global_limit_text: (settings.global_speed_limit_bps / 1024).to_string(),
             draft_ram_cap_text: settings.max_write_buffer_ram_mb.to_string(),
+            draft_min_free_disk_text: settings.minimum_free_disk_space_mb.to_string(),
+            draft_read_timeout_text: settings.read_timeout_seconds.to_string(),
             draft_remote_port_text: settings.remote_web_api_port.to_string(),
             draft_mode_toast_secs_text: format!(
                 "{:.1}",
                 settings.mode_toast_duration_ms as f64 / 1000.0
             ),
             draft_ext_min_size_text: settings.extension_intercept_min_size_mb.to_string(),
+            site_rule_draft_domain: String::new(),
+            site_rule_draft_max_conn: String::new(),
+            site_rule_draft_speed_kbps: String::new(),
+            site_rule_draft_seq: false,
+            site_rule_draft_tls: false,
             mode_toast: None,
             prev_performance_mode: settings.performance_mode,
             mode_anim_start: None,
@@ -996,10 +1058,16 @@ impl JustDownItApp {
             tool_drawer_anim_t: HashMap::new(),
             donate_selected_tier: 0,
             donate_copied_feedback: None,
+            pp_rule_editing_id: None,
             pp_rule_draft_name: String::new(),
+            pp_rule_draft_action: PostProcessActionType::ConvertMedia,
             pp_rule_draft_domain: String::new(),
-            pp_rule_draft_exts: ".webm,.mkv".to_string(),
+            pp_rule_draft_exts: ".mkv, .webm".to_string(),
             pp_rule_draft_format: "mp4".to_string(),
+            pp_rule_draft_target_dir: String::new(),
+            pp_rule_draft_command: String::new(),
+            pp_rule_draft_overwrite: false,
+            pp_rule_draft_enabled: true,
             settings_tab: SettingsTab::General,
             theme_category_filter: ThemeCategoryFilter::All,
             add_form: AddDownloadForm {
@@ -1091,6 +1159,8 @@ impl JustDownItApp {
         let draft_max_concurrent_text = settings.max_concurrent_downloads.to_string();
         let draft_global_limit_text = (settings.global_speed_limit_bps / 1024).to_string();
         let draft_ram_cap_text = settings.max_write_buffer_ram_mb.to_string();
+        let draft_min_free_disk_text = settings.minimum_free_disk_space_mb.to_string();
+        let draft_read_timeout_text = settings.read_timeout_seconds.to_string();
         let draft_remote_port_text = settings.remote_web_api_port.to_string();
         let draft_mode_toast_secs_text =
             format!("{:.1}", settings.mode_toast_duration_ms as f64 / 1000.0);
@@ -1163,9 +1233,16 @@ impl JustDownItApp {
             draft_max_concurrent_text,
             draft_global_limit_text,
             draft_ram_cap_text,
+            draft_min_free_disk_text,
+            draft_read_timeout_text,
             draft_remote_port_text,
             draft_mode_toast_secs_text,
             draft_ext_min_size_text,
+            site_rule_draft_domain: String::new(),
+            site_rule_draft_max_conn: String::new(),
+            site_rule_draft_speed_kbps: String::new(),
+            site_rule_draft_seq: false,
+            site_rule_draft_tls: false,
             mode_toast: None,
             prev_performance_mode: init_perf_mode,
             mode_anim_start: None,
@@ -1179,10 +1256,16 @@ impl JustDownItApp {
             tool_drawer_anim_t: HashMap::new(),
             donate_selected_tier: 0,
             donate_copied_feedback: None,
+            pp_rule_editing_id: None,
             pp_rule_draft_name: String::new(),
+            pp_rule_draft_action: PostProcessActionType::ConvertMedia,
             pp_rule_draft_domain: String::new(),
-            pp_rule_draft_exts: ".webm,.mkv".to_string(),
+            pp_rule_draft_exts: ".mkv, .webm".to_string(),
             pp_rule_draft_format: "mp4".to_string(),
+            pp_rule_draft_target_dir: String::new(),
+            pp_rule_draft_command: String::new(),
+            pp_rule_draft_overwrite: false,
+            pp_rule_draft_enabled: true,
             settings_tab: SettingsTab::General,
             theme_category_filter: ThemeCategoryFilter::All,
             add_form: AddDownloadForm::default(),
@@ -1357,23 +1440,23 @@ impl JustDownItApp {
             return false;
         }
         let target_insp = if self.inspector_expanded { 152.0 } else { 0.0 };
-        let insp_moving = (self.inspector_anim_height - target_insp).abs() > 1.0;
+        let insp_moving = (self.inspector_anim_height - target_insp).abs() > 0.5;
         let target_cat = if self.categories_expanded { 1.0 } else { 0.0 };
-        let cat_moving = (self.categories_anim_t - target_cat).abs() > 0.015;
+        let cat_moving = (self.categories_anim_t - target_cat).abs() > 0.006;
         let target_seg = if self.segment_tray_expanded { 1.0 } else { 0.0 };
-        let seg_moving = (self.segment_tray_anim_t - target_seg).abs() > 0.015;
-        let tool_drawer_moving = self.tool_drawer_anim_t.values().any(|&v| v < 0.985);
+        let seg_moving = (self.segment_tray_anim_t - target_seg).abs() > 0.006;
+        let tool_drawer_moving = self.tool_drawer_anim_t.values().any(|&v| v < 0.992);
         let mode_moving = self
             .mode_anim_start
-            .is_some_and(|t| t.elapsed() < Duration::from_millis(650));
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(280));
         insp_moving
             || cat_moving
             || seg_moving
             || tool_drawer_moving
             || mode_moving
-            || self.sidebar_view_anim_t < 0.985
-            || self.tab_transition_t < 0.985
-            || self.window_open_anim_t < 0.985
+            || self.sidebar_view_anim_t < 0.99
+            || self.tab_transition_t < 0.99
+            || self.window_open_anim_t < 0.99
     }
 
     fn needs_fast_telemetry_tick(&self) -> bool {
@@ -1393,25 +1476,25 @@ impl JustDownItApp {
         }
         match self.mode_anim_start {
             Some(start) => {
-                let t = (start.elapsed().as_secs_f32() / 0.36).clamp(0.0, 1.0);
+                let t = (start.elapsed().as_secs_f32() / 0.24).clamp(0.0, 1.0);
                 crate::theme::ease_out_cubic(t)
             }
             None => 1.0,
         }
     }
 
+    /// Subtle single-arch border accent glow (peaks softly at 20% and decays smoothly — no harsh flicker).
     pub fn mode_pulse_intensity(&self) -> f32 {
         if !self.settings.enable_animations {
             return 0.0;
         }
         match self.mode_anim_start {
             Some(start) => {
-                let secs = start.elapsed().as_secs_f32();
-                if secs > 0.75 {
+                let t = (start.elapsed().as_secs_f32() / 0.26).clamp(0.0, 1.0);
+                if t >= 1.0 {
                     0.0
                 } else {
-                    let decay = (1.0 - secs / 0.75).clamp(0.0, 1.0);
-                    ((secs * std::f32::consts::TAU * 2.2).sin() * 0.5 + 0.5) * decay
+                    (t * std::f32::consts::PI).sin() * (1.0 - t)
                 }
             }
             None => 0.0,
@@ -1438,12 +1521,12 @@ impl JustDownItApp {
             }),
         ];
         if self.has_active_animation() {
-            // Renderer-aware animation cadence: 33ms (~30 FPS) on CPU tiny-skia keeps the winit
-            // event loop completely responsive to clicks; 16ms (60 FPS) when GPU wgpu is enabled.
+            // Smooth 50-60 FPS cadence exclusively during short (~250ms) active drawer/mode glides;
+            // automatically unsubscribes as soon as animations settle so idle CPU stays 0%.
             let anim_ms = if self.settings.enable_gpu_acceleration {
                 16
             } else {
-                33
+                20
             };
             subs.push(iced::time::every(Duration::from_millis(anim_ms)).map(|_| Message::AnimTick));
         }
@@ -1566,6 +1649,8 @@ impl JustDownItApp {
         self.draft_global_limit_text =
             (self.draft_settings.global_speed_limit_bps / 1024).to_string();
         self.draft_ram_cap_text = self.draft_settings.max_write_buffer_ram_mb.to_string();
+        self.draft_min_free_disk_text = self.draft_settings.minimum_free_disk_space_mb.to_string();
+        self.draft_read_timeout_text = self.draft_settings.read_timeout_seconds.to_string();
         self.draft_remote_port_text = self.draft_settings.remote_web_api_port.to_string();
         self.draft_mode_toast_secs_text = format!(
             "{:.1}",
@@ -4217,11 +4302,44 @@ impl JustDownItApp {
                     None => Message::Noop,
                 },
             ),
+            Message::SettingsTogglePerTypeFolders(v) => {
+                self.draft_settings.enable_per_type_default_folders = v;
+                Task::none()
+            }
+            Message::SettingsPerTypeFolderChanged(slot, v) => {
+                match slot {
+                    0 => self.draft_settings.default_video_folder = v,
+                    1 => self.draft_settings.default_audio_folder = v,
+                    2 => self.draft_settings.default_documents_folder = v,
+                    3 => self.draft_settings.default_archives_folder = v,
+                    4 => self.draft_settings.default_programs_folder = v,
+                    _ => self.draft_settings.default_other_folder = v,
+                }
+                Task::none()
+            }
+            Message::SettingsBrowsePerTypeFolder(slot) => Task::perform(
+                async move {
+                    rfd::AsyncFileDialog::new()
+                        .pick_folder()
+                        .await
+                        .map(|h| (slot, h.path().to_string_lossy().into_owned()))
+                },
+                |opt| match opt {
+                    Some((s, dir)) => Message::SettingsPerTypeFolderChanged(s, dir),
+                    None => Message::Noop,
+                },
+            ),
             Message::SettingsMaxConnChanged(v) => {
                 self.draft_max_conn_text = v.clone();
                 if let Ok(n) = v.trim().parse::<i32>() {
-                    self.draft_settings.default_max_connections = n.clamp(1, 32);
+                    self.draft_settings.default_max_connections = n.clamp(1, 48);
                 }
+                Task::none()
+            }
+            Message::SettingsStepMaxConn(delta) => {
+                let next = (self.draft_settings.default_max_connections + delta).clamp(1, 48);
+                self.draft_settings.default_max_connections = next;
+                self.draft_max_conn_text = next.to_string();
                 Task::none()
             }
             Message::SettingsMaxConcurrentChanged(v) => {
@@ -4238,11 +4356,152 @@ impl JustDownItApp {
                 }
                 Task::none()
             }
+            Message::SettingsStepGlobalLimit(delta_kbps) => {
+                let cur_kbps = self.draft_settings.global_speed_limit_bps / 1024;
+                let next_kbps = (cur_kbps + delta_kbps).max(0);
+                self.draft_settings.global_speed_limit_bps = next_kbps * 1024;
+                self.draft_global_limit_text = next_kbps.to_string();
+                Task::none()
+            }
+            Message::SettingsSetDraftPerformanceMode(mode) => {
+                self.draft_settings.apply_performance_mode(mode);
+                self.sync_draft_text_fields();
+                Task::none()
+            }
+            Message::SettingsTogglePreventSleep(v) => {
+                self.draft_settings.prevent_sleep_while_downloading = v;
+                Task::none()
+            }
+            Message::SettingsToggleAutoTurbo(v) => {
+                self.draft_settings.enable_turbo_auto_scaling = v;
+                Task::none()
+            }
+            Message::SettingsToggleAutoReconnect(v) => {
+                self.draft_settings.auto_reconnect_on_network_drop = v;
+                Task::none()
+            }
+            Message::SettingsToggleLowImpact(v) => {
+                self.draft_settings.low_impact_performance_mode = v;
+                Task::none()
+            }
+            Message::SettingsMinFreeDiskChanged(v) => {
+                self.draft_min_free_disk_text = v.clone();
+                if let Ok(mb) = v.trim().parse::<i64>() {
+                    self.draft_settings.minimum_free_disk_space_mb = mb.clamp(0, 102_400);
+                }
+                Task::none()
+            }
+            Message::SettingsStepMinFreeDisk(delta) => {
+                let next =
+                    (self.draft_settings.minimum_free_disk_space_mb + delta).clamp(0, 102_400);
+                self.draft_settings.minimum_free_disk_space_mb = next;
+                self.draft_min_free_disk_text = next.to_string();
+                Task::none()
+            }
+            Message::SettingsReadTimeoutChanged(v) => {
+                self.draft_read_timeout_text = v.clone();
+                if let Ok(secs) = v.trim().parse::<i32>() {
+                    self.draft_settings.read_timeout_seconds = secs.clamp(5, 120);
+                }
+                Task::none()
+            }
+            Message::SettingsStepReadTimeout(delta) => {
+                let next = (self.draft_settings.read_timeout_seconds + delta).clamp(5, 120);
+                self.draft_settings.read_timeout_seconds = next;
+                self.draft_read_timeout_text = next.to_string();
+                Task::none()
+            }
+            Message::SettingsToggleResumeOverlap(v) => {
+                self.draft_settings.enable_resume_overlap_verification = v;
+                Task::none()
+            }
+            Message::SettingsToggleHostResolvers(v) => {
+                self.draft_settings.enable_host_resolvers = v;
+                Task::none()
+            }
+            Message::SettingsToggleHttpPreview(v) => {
+                self.draft_settings.enable_http_sequential_preview = v;
+                Task::none()
+            }
             Message::SettingsRamCapChanged(v) => {
                 self.draft_ram_cap_text = v.clone();
                 if let Ok(mb) = v.trim().parse::<i32>() {
                     self.draft_settings.max_write_buffer_ram_mb = mb.clamp(16, 1024);
                 }
+                Task::none()
+            }
+            Message::SettingsStepRamCap(delta) => {
+                let next = (self.draft_settings.max_write_buffer_ram_mb + delta).clamp(16, 1024);
+                self.draft_settings.max_write_buffer_ram_mb = next;
+                self.draft_ram_cap_text = next.to_string();
+                Task::none()
+            }
+            Message::SettingsSiteRuleDomainChanged(v) => {
+                self.site_rule_draft_domain = v;
+                Task::none()
+            }
+            Message::SettingsSiteRuleMaxConnChanged(v) => {
+                self.site_rule_draft_max_conn = v;
+                Task::none()
+            }
+            Message::SettingsSiteRuleSpeedLimitChanged(v) => {
+                self.site_rule_draft_speed_kbps = v;
+                Task::none()
+            }
+            Message::SettingsSiteRuleSeqToggled(v) => {
+                self.site_rule_draft_seq = v;
+                Task::none()
+            }
+            Message::SettingsSiteRuleTlsToggled(v) => {
+                self.site_rule_draft_tls = v;
+                Task::none()
+            }
+            Message::SettingsAddSiteRule => {
+                let domain = self.site_rule_draft_domain.trim().to_string();
+                if domain.is_empty() {
+                    return Task::none();
+                }
+                let max_connections = self
+                    .site_rule_draft_max_conn
+                    .trim()
+                    .parse::<i32>()
+                    .ok()
+                    .map(|n| n.clamp(1, 48));
+                let speed_limit_bps = self
+                    .site_rule_draft_speed_kbps
+                    .trim()
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|&k| k > 0)
+                    .map(|k| k * 1024);
+                self.draft_settings.site_rules.push(SiteRule {
+                    domain_pattern: domain,
+                    max_connections,
+                    speed_limit_bps,
+                    sequential_mode: self.site_rule_draft_seq,
+                    use_tls_impersonation: self.site_rule_draft_tls,
+                    ..Default::default()
+                });
+                self.site_rule_draft_domain.clear();
+                self.site_rule_draft_max_conn.clear();
+                self.site_rule_draft_speed_kbps.clear();
+                self.site_rule_draft_seq = false;
+                self.site_rule_draft_tls = false;
+                Task::none()
+            }
+            Message::SettingsToggleSiteRule(id) => {
+                if let Some(r) = self
+                    .draft_settings
+                    .site_rules
+                    .iter_mut()
+                    .find(|r| r.id == id)
+                {
+                    r.is_enabled = !r.is_enabled;
+                }
+                Task::none()
+            }
+            Message::SettingsRemoveSiteRule(id) => {
+                self.draft_settings.site_rules.retain(|r| r.id != id);
                 Task::none()
             }
             Message::SettingsToggleAutoExtract(v) => {
@@ -4253,12 +4512,99 @@ impl JustDownItApp {
                 self.draft_settings.scan_with_windows_defender = v;
                 Task::none()
             }
+            Message::SettingsAutoMoveDirChanged(v) => {
+                let trimmed = v.trim().to_string();
+                self.draft_settings.auto_move_completed_directory =
+                    (!trimmed.is_empty()).then_some(trimmed);
+                Task::none()
+            }
+            Message::SettingsBrowseAutoMoveDir => Task::perform(
+                async move {
+                    rfd::AsyncFileDialog::new()
+                        .pick_folder()
+                        .await
+                        .map(|h| h.path().to_string_lossy().into_owned())
+                },
+                |opt| match opt {
+                    Some(dir) => Message::SettingsAutoMoveDirChanged(dir),
+                    None => Message::Noop,
+                },
+            ),
             Message::SettingsToggleAutoConvert(v) => {
                 self.draft_settings.auto_convert_media = v;
                 Task::none()
             }
+            Message::SettingsAutoConvertVideoFmtChanged(v) => {
+                self.draft_settings.auto_convert_video_format = v;
+                Task::none()
+            }
+            Message::SettingsAutoConvertAudioFmtChanged(v) => {
+                self.draft_settings.auto_convert_audio_format = v;
+                Task::none()
+            }
+            Message::SettingsAutoConvertOverwriteToggled(v) => {
+                self.draft_settings.auto_convert_overwrite_original = v;
+                Task::none()
+            }
+            Message::SettingsPpApplyTemplate(idx) => {
+                self.pp_rule_editing_id = None;
+                self.pp_rule_draft_enabled = true;
+                match idx {
+                    0 => {
+                        self.pp_rule_draft_name = "SoundCloud / Spotify MP4 -> MP3".to_string();
+                        self.pp_rule_draft_action = PostProcessActionType::ConvertMedia;
+                        self.pp_rule_draft_exts = ".mp4, .m4a, .webm".to_string();
+                        self.pp_rule_draft_domain = "soundcloud.com, spotify.com".to_string();
+                        self.pp_rule_draft_format = "mp3".to_string();
+                        self.pp_rule_draft_overwrite = false;
+                    }
+                    1 => {
+                        self.pp_rule_draft_name = "Convert MKV / WebM -> MP4".to_string();
+                        self.pp_rule_draft_action = PostProcessActionType::ConvertMedia;
+                        self.pp_rule_draft_exts = ".mkv, .webm".to_string();
+                        self.pp_rule_draft_domain.clear();
+                        self.pp_rule_draft_format = "mp4".to_string();
+                        self.pp_rule_draft_overwrite = false;
+                    }
+                    2 => {
+                        self.pp_rule_draft_name = "Convert M4A / Opus -> MP3".to_string();
+                        self.pp_rule_draft_action = PostProcessActionType::ConvertMedia;
+                        self.pp_rule_draft_exts = ".m4a, .opus, .ogg".to_string();
+                        self.pp_rule_draft_domain.clear();
+                        self.pp_rule_draft_format = "mp3".to_string();
+                        self.pp_rule_draft_overwrite = false;
+                    }
+                    3 => {
+                        self.pp_rule_draft_name = "Move Documents / PDF".to_string();
+                        self.pp_rule_draft_action = PostProcessActionType::MoveToDirectory;
+                        self.pp_rule_draft_exts = ".pdf, .docx, .xlsx".to_string();
+                        self.pp_rule_draft_domain.clear();
+                        self.pp_rule_draft_target_dir =
+                            self.draft_settings.default_download_directory.clone();
+                    }
+                    4 => {
+                        self.pp_rule_draft_name = "Extract Archives to Folder".to_string();
+                        self.pp_rule_draft_action = PostProcessActionType::ExtractArchive;
+                        self.pp_rule_draft_exts = ".zip, .7z, .rar, .tar.gz".to_string();
+                        self.pp_rule_draft_domain.clear();
+                        self.pp_rule_draft_target_dir.clear();
+                    }
+                    _ => {
+                        self.pp_rule_draft_name = "Run Post-Download Script".to_string();
+                        self.pp_rule_draft_action = PostProcessActionType::RunCommand;
+                        self.pp_rule_draft_exts = "*".to_string();
+                        self.pp_rule_draft_domain.clear();
+                        self.pp_rule_draft_command = "echo Completed: {file}".to_string();
+                    }
+                }
+                Task::none()
+            }
             Message::SettingsPpRuleNameChanged(v) => {
                 self.pp_rule_draft_name = v;
+                Task::none()
+            }
+            Message::SettingsPpRuleActionChanged(action) => {
+                self.pp_rule_draft_action = action;
                 Task::none()
             }
             Message::SettingsPpRuleDomainChanged(v) => {
@@ -4273,37 +4619,134 @@ impl JustDownItApp {
                 self.pp_rule_draft_format = v;
                 Task::none()
             }
+            Message::SettingsPpRuleTargetDirChanged(v) => {
+                self.pp_rule_draft_target_dir = v;
+                Task::none()
+            }
+            Message::SettingsPpRuleBrowseTargetDir => Task::perform(
+                async move {
+                    rfd::AsyncFileDialog::new()
+                        .pick_folder()
+                        .await
+                        .map(|h| h.path().to_string_lossy().into_owned())
+                },
+                |opt| match opt {
+                    Some(dir) => Message::SettingsPpRuleTargetDirChanged(dir),
+                    None => Message::Noop,
+                },
+            ),
+            Message::SettingsPpRuleCommandChanged(v) => {
+                self.pp_rule_draft_command = v;
+                Task::none()
+            }
+            Message::SettingsPpRuleOverwriteChanged(v) => {
+                self.pp_rule_draft_overwrite = v;
+                Task::none()
+            }
+            Message::SettingsPpRuleEnabledChanged(v) => {
+                self.pp_rule_draft_enabled = v;
+                Task::none()
+            }
+            Message::SettingsPpRuleEdit(id) => {
+                if let Some(r) = self
+                    .draft_settings
+                    .custom_post_process_rules
+                    .iter()
+                    .find(|r| r.id == id)
+                {
+                    self.pp_rule_editing_id = Some(r.id.clone());
+                    self.pp_rule_draft_name = r.name.clone();
+                    self.pp_rule_draft_action = r.action_type;
+                    self.pp_rule_draft_domain = r.domain_pattern.clone();
+                    self.pp_rule_draft_exts = r.source_extensions.clone();
+                    self.pp_rule_draft_format = r.target_format.clone();
+                    self.pp_rule_draft_target_dir = r.target_directory.clone();
+                    self.pp_rule_draft_command = r.command_template.clone();
+                    self.pp_rule_draft_overwrite = r.overwrite_original;
+                    self.pp_rule_draft_enabled = r.is_enabled;
+                }
+                Task::none()
+            }
+            Message::SettingsPpRuleNew => {
+                self.pp_rule_editing_id = None;
+                self.pp_rule_draft_name.clear();
+                self.pp_rule_draft_action = PostProcessActionType::ConvertMedia;
+                self.pp_rule_draft_domain.clear();
+                self.pp_rule_draft_exts = ".mkv, .webm".to_string();
+                self.pp_rule_draft_format = "mp4".to_string();
+                self.pp_rule_draft_target_dir.clear();
+                self.pp_rule_draft_command.clear();
+                self.pp_rule_draft_overwrite = false;
+                self.pp_rule_draft_enabled = true;
+                Task::none()
+            }
             Message::SettingsAddPpRule => {
                 let target_fmt = self
                     .pp_rule_draft_format
                     .trim()
                     .trim_start_matches('.')
                     .to_ascii_lowercase();
-                if target_fmt.is_empty() {
+                if self.pp_rule_draft_action == PostProcessActionType::ConvertMedia
+                    && target_fmt.is_empty()
+                {
                     return Task::none();
                 }
-                let name = if self.pp_rule_draft_name.trim().is_empty() {
-                    if self.pp_rule_draft_domain.trim().is_empty() {
-                        format!("Convert -> .{target_fmt}")
-                    } else {
-                        format!("{} -> .{target_fmt}", self.pp_rule_draft_domain.trim())
-                    }
-                } else {
-                    self.pp_rule_draft_name.trim().to_string()
-                };
                 let exts = if self.pp_rule_draft_exts.trim().is_empty() {
                     "*".to_string()
                 } else {
                     self.pp_rule_draft_exts.trim().to_string()
                 };
+                let name = if self.pp_rule_draft_name.trim().is_empty() {
+                    match self.pp_rule_draft_action {
+                        PostProcessActionType::ConvertMedia => {
+                            if self.pp_rule_draft_domain.trim().is_empty() {
+                                format!("Convert {exts} -> .{target_fmt}")
+                            } else {
+                                format!("{} -> .{target_fmt}", self.pp_rule_draft_domain.trim())
+                            }
+                        }
+                        PostProcessActionType::MoveToDirectory => format!("Move {exts}"),
+                        PostProcessActionType::ExtractArchive => format!("Extract {exts}"),
+                        PostProcessActionType::RunCommand => format!("Run script ({exts})"),
+                    }
+                } else {
+                    self.pp_rule_draft_name.trim().to_string()
+                };
+
+                if let Some(edit_id) = self.pp_rule_editing_id.take() {
+                    if let Some(existing) = self
+                        .draft_settings
+                        .custom_post_process_rules
+                        .iter_mut()
+                        .find(|r| r.id == edit_id)
+                    {
+                        existing.name = name;
+                        existing.is_enabled = self.pp_rule_draft_enabled;
+                        existing.action_type = self.pp_rule_draft_action;
+                        existing.domain_pattern = self.pp_rule_draft_domain.trim().to_string();
+                        existing.source_extensions = exts;
+                        existing.target_format = target_fmt;
+                        existing.target_directory =
+                            self.pp_rule_draft_target_dir.trim().to_string();
+                        existing.command_template = self.pp_rule_draft_command.trim().to_string();
+                        existing.overwrite_original = self.pp_rule_draft_overwrite;
+                        self.pp_rule_draft_name.clear();
+                        return Task::none();
+                    }
+                }
+
                 self.draft_settings
                     .custom_post_process_rules
                     .push(CustomPostProcessRule {
                         name,
+                        is_enabled: self.pp_rule_draft_enabled,
                         domain_pattern: self.pp_rule_draft_domain.trim().to_string(),
                         source_extensions: exts,
-                        action_type: PostProcessActionType::ConvertMedia,
+                        action_type: self.pp_rule_draft_action,
                         target_format: target_fmt,
+                        overwrite_original: self.pp_rule_draft_overwrite,
+                        target_directory: self.pp_rule_draft_target_dir.trim().to_string(),
+                        command_template: self.pp_rule_draft_command.trim().to_string(),
                         ..Default::default()
                     });
                 self.pp_rule_draft_name.clear();
@@ -4405,7 +4848,7 @@ impl JustDownItApp {
                         }
                     } else {
                         self.status_banner =
-                            Some("Theme file exceeds 2 MiB safety limit.".to_string());
+                            Some("Theme file exceeds 2 MB safety limit.".to_string());
                     }
                 }
                 Task::none()
@@ -5104,54 +5547,54 @@ impl JustDownItApp {
                     self.inspector_anim_height = crate::theme::smooth_damp(
                         self.inspector_anim_height,
                         target_insp,
-                        20.0,
+                        14.0,
                         dt,
                     );
-                    if (self.inspector_anim_height - target_insp).abs() <= 1.0 {
+                    if (self.inspector_anim_height - target_insp).abs() <= 0.5 {
                         self.inspector_anim_height = target_insp;
                     }
 
                     let target_cat = if self.categories_expanded { 1.0 } else { 0.0 };
                     self.categories_anim_t =
-                        crate::theme::smooth_damp(self.categories_anim_t, target_cat, 20.0, dt);
-                    if (self.categories_anim_t - target_cat).abs() <= 0.015 {
+                        crate::theme::smooth_damp(self.categories_anim_t, target_cat, 14.0, dt);
+                    if (self.categories_anim_t - target_cat).abs() <= 0.006 {
                         self.categories_anim_t = target_cat;
                     }
 
                     let target_seg = if self.segment_tray_expanded { 1.0 } else { 0.0 };
                     self.segment_tray_anim_t =
-                        crate::theme::smooth_damp(self.segment_tray_anim_t, target_seg, 20.0, dt);
-                    if (self.segment_tray_anim_t - target_seg).abs() <= 0.015 {
+                        crate::theme::smooth_damp(self.segment_tray_anim_t, target_seg, 14.0, dt);
+                    if (self.segment_tray_anim_t - target_seg).abs() <= 0.006 {
                         self.segment_tray_anim_t = target_seg;
                     }
 
                     if self.sidebar_view_anim_t < 1.0 {
-                        self.sidebar_view_anim_t = (self.sidebar_view_anim_t + dt * 5.2).min(1.0);
-                        if self.sidebar_view_anim_t >= 0.985 {
+                        self.sidebar_view_anim_t = (self.sidebar_view_anim_t + dt * 6.0).min(1.0);
+                        if self.sidebar_view_anim_t >= 0.99 {
                             self.sidebar_view_anim_t = 1.0;
                         }
                     }
                     if self.tab_transition_t < 1.0 {
-                        self.tab_transition_t = (self.tab_transition_t + dt * 5.0).min(1.0);
-                        if self.tab_transition_t >= 0.985 {
+                        self.tab_transition_t = (self.tab_transition_t + dt * 5.8).min(1.0);
+                        if self.tab_transition_t >= 0.99 {
                             self.tab_transition_t = 1.0;
                         }
                     }
                     if self.window_open_anim_t < 1.0 {
-                        self.window_open_anim_t = (self.window_open_anim_t + dt * 4.8).min(1.0);
-                        if self.window_open_anim_t >= 0.985 {
+                        self.window_open_anim_t = (self.window_open_anim_t + dt * 5.5).min(1.0);
+                        if self.window_open_anim_t >= 0.99 {
                             self.window_open_anim_t = 1.0;
                         }
                     }
                     for val in self.tool_drawer_anim_t.values_mut() {
-                        *val = crate::theme::smooth_damp(*val, 1.0, 19.0, dt);
-                        if *val >= 0.985 {
+                        *val = crate::theme::smooth_damp(*val, 1.0, 14.5, dt);
+                        if *val >= 0.992 {
                             *val = 1.0;
                         }
                     }
                     if self
                         .mode_anim_start
-                        .is_some_and(|t| t.elapsed() >= Duration::from_millis(650))
+                        .is_some_and(|t| t.elapsed() >= Duration::from_millis(280))
                     {
                         self.mode_anim_start = None;
                     }

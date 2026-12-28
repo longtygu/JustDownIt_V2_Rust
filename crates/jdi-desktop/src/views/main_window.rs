@@ -1,8 +1,8 @@
 use iced::alignment::Vertical;
 use iced::font::Weight;
 use iced::widget::{
-    button, checkbox, column, container, horizontal_space, pick_list, progress_bar, row,
-    scrollable, stack, text, text_input, tooltip, vertical_space, Column, Row, Rule,
+    button, column, container, horizontal_space, pick_list, progress_bar, row, scrollable, stack,
+    text_input, tooltip, vertical_space, Column, Row, Rule,
 };
 use iced::{window, Background, Border, Color, Element, Length, Padding, Shadow};
 use jdi_core::models::{ChunkState, DownloadPerformanceMode, DownloadProtocol, DownloadStatus};
@@ -14,13 +14,14 @@ use crate::format::{
 use crate::state::{CategoryKind, InspectorTab, JustDownItApp, Message, SidebarFilter, WindowKind};
 use crate::theme::{
     ease_out_expo, ease_out_quint, mix, mode_signature_color, mono_font, ui_bold, ui_medium,
-    ui_regular, ui_semibold, with_alpha, AppearancePalette, FONT_MD, FONT_SM, FONT_SUBTITLE,
-    FONT_XS,
+    ui_regular, ui_semibold, ui_shaping, ui_text as text, with_alpha, AppearancePalette, FONT_MD,
+    FONT_SM, FONT_SUBTITLE, FONT_XS,
 };
 use crate::widgets::icons::{icon, IconKind};
 use crate::widgets::segments_bar::compact_segments_bar;
 use crate::widgets::speed_graph::grid_speed_graph;
 use crate::widgets::titlebar::themed_titlebar;
+use crate::widgets::toggle::themed_toggle;
 
 fn with_tooltip<'a>(
     p: AppearancePalette,
@@ -605,10 +606,9 @@ fn build_sidebar(app: &JustDownItApp) -> Element<'_, Message> {
     ]
     .spacing(2);
 
-    if app.categories_anim_t > 0.01 {
-        let cat_progress = ease_out_expo(app.categories_anim_t);
-        let cat_h = (212.0 * cat_progress).max(1.0);
-        let cat_slide = ((1.0 - cat_progress) * 8.0).max(0.0);
+    if app.categories_anim_t > 0.005 {
+        let cat_progress = app.categories_anim_t.clamp(0.0, 1.0);
+        let cat_h = (206.0 * cat_progress).max(1.0);
         let cat_items = column![
             nav_btn(
                 IconKind::Film,
@@ -654,18 +654,15 @@ fn build_sidebar(app: &JustDownItApp) -> Element<'_, Message> {
             ),
         ]
         .spacing(2);
-        col = col.push(
+        let cat_box = if cat_progress >= 0.994 {
+            container(cat_items).width(Length::Fill)
+        } else {
             container(cat_items)
-                .padding(Padding {
-                    top: cat_slide,
-                    right: 0.0,
-                    bottom: 0.0,
-                    left: 0.0,
-                })
                 .width(Length::Fill)
                 .height(Length::Fixed(cat_h))
-                .clip(true),
-        );
+                .clip(true)
+        };
+        col = col.push(cat_box);
     }
 
     // Dedicated Media section (exact V1 header + square '+' button)
@@ -787,6 +784,8 @@ fn build_sidebar(app: &JustDownItApp) -> Element<'_, Message> {
                         Message::SetQueueFilter(qid)
                     }
                 })
+                .font(ui_regular())
+                .text_shaping(ui_shaping())
                 .padding([7, 10])
                 .text_size(FONT_SM)
                 .width(Length::Fill)
@@ -1026,8 +1025,8 @@ fn build_inline_segments_tray<'a>(
             36.0 + (rows_count as f32) * 38.0
         };
 
-        let anim_h = (full_tray_h * ease_out_expo(app.segment_tray_anim_t)).max(1.0);
-        let animated_inner = if app.segment_tray_anim_t >= 0.995 {
+        let anim_h = (full_tray_h * app.segment_tray_anim_t.clamp(0.0, 1.0)).max(1.0);
+        let animated_inner = if app.segment_tray_anim_t >= 0.994 {
             container(inner_tray).width(Length::Fill)
         } else {
             container(inner_tray)
@@ -1414,14 +1413,11 @@ fn build_workspace(app: &JustDownItApp) -> Element<'_, Message> {
                 let checked = app.checked_ids.contains(&item.id);
                 let id_chk = item.id.clone();
                 row_content = row_content.push(
-                    container(
-                        checkbox("", checked)
-                            .size(16)
-                            .style(move |_, st| p.checkbox_style(st))
-                            .on_toggle(move |_| Message::ToggleRowChecked(id_chk.clone())),
-                    )
-                    .width(Length::Fixed(W_CHECK))
-                    .center_x(Length::Fixed(W_CHECK)),
+                    container(themed_toggle(p, checked, move |_| {
+                        Message::ToggleRowChecked(id_chk.clone())
+                    }))
+                    .width(Length::Fixed(W_CHECK + 20.0))
+                    .center_x(Length::Fixed(W_CHECK + 20.0)),
                 );
             }
 
@@ -1690,7 +1686,7 @@ fn build_inspector(app: &JustDownItApp) -> Element<'_, Message> {
 
     let animated_h = app.inspector_anim_height.clamp(0.0, 152.0);
     let insp_ratio = (animated_h / 152.0).clamp(0.0, 1.0);
-    let tab_slide_pad = ((1.0 - ease_out_quint(app.tab_transition_t)) * 10.0).max(0.0);
+    let tab_slide_pad = ((1.0 - ease_out_quint(app.tab_transition_t)) * 6.0).max(0.0);
 
     let body: Element<'_, Message> = if is_logs_tab {
         let mut log_col = Column::new().spacing(3);
@@ -1722,7 +1718,7 @@ fn build_inspector(app: &JustDownItApp) -> Element<'_, Message> {
         )
         .padding(10)
         .width(Length::Fill)
-        .height(Length::Fixed(animated_h))
+        .height(Length::Fixed(152.0))
         .style(move |_| p.graph_container())
         .into()
     } else {
@@ -1948,7 +1944,7 @@ fn build_inspector(app: &JustDownItApp) -> Element<'_, Message> {
 
         row![graph, detail_panel]
             .spacing(12)
-            .height(Length::Fixed(animated_h))
+            .height(Length::Fixed(152.0))
             .into()
     };
 
@@ -1959,12 +1955,12 @@ fn build_inspector(app: &JustDownItApp) -> Element<'_, Message> {
         left: 0.0,
     });
 
-    let drawer_total_h = (196.0 * insp_ratio).max(1.0);
+    let drawer_total_h = (198.0 * insp_ratio).max(1.0);
     let drawer_content = container(column![tab_strip, body_wrapped].spacing(6))
         .padding(Padding {
             top: 2.0,
             right: 12.0,
-            bottom: 10.0 * insp_ratio,
+            bottom: 10.0,
             left: 12.0,
         })
         .width(Length::Fill)
@@ -2017,43 +2013,50 @@ fn build_status_bar(app: &JustDownItApp) -> Element<'_, Message> {
     ];
 
     let anim_t = app.mode_anim_progress();
-    let pulse = app.mode_pulse_intensity();
-    let prev_color = mode_signature_color(app.prev_performance_mode);
+    let glow = app.mode_pulse_intensity();
     let cur_color = mode_signature_color(cur_mode);
 
     let mut switcher_row = row![].spacing(3).align_y(Vertical::Center);
     for (mode, label, kind, fill) in modes {
         let active = cur_mode == mode;
         let is_leaving = !active && app.prev_performance_mode == mode && anim_t < 0.99;
-        let ic_col = if active {
-            Color::WHITE
+        let active_alpha = if active {
+            anim_t
+        } else if is_leaving {
+            1.0 - anim_t
+        } else {
+            0.0
+        };
+        let ic_col = if active_alpha > 0.01 {
+            mix(p.text_secondary, Color::WHITE, active_alpha)
         } else {
             p.text_secondary
         };
-        let animated_fill = if active {
-            let base = mix(prev_color, fill, anim_t);
-            mix(base, Color::WHITE, pulse * 0.16)
+        let txt_col = if active_alpha > 0.01 {
+            mix(p.text_secondary, Color::WHITE, active_alpha)
         } else {
-            fill
+            p.text_secondary
         };
         switcher_row = switcher_row.push(
             button(
                 row![
                     icon(kind, 12.5, ic_col),
-                    text(label).font(ui_semibold()).size(12.0),
+                    text(label).font(ui_semibold()).size(12.0).color(txt_col),
                 ]
                 .spacing(5)
                 .align_y(Vertical::Center),
             )
             .padding([5, 12])
             .style(move |_, st| {
-                let mut style = p.segmented_pill_button(active, animated_fill, 11.0, st);
-                if active && pulse > 0.01 {
-                    style.border.color = with_alpha(Color::WHITE, 0.35 + 0.55 * pulse);
-                    style.border.width = 1.4;
+                let mut style = p.segmented_pill_button(active, fill, 11.0, st);
+                if active && anim_t < 0.995 {
+                    style.background =
+                        Some(Background::Color(with_alpha(fill, 0.20 + 0.80 * anim_t)));
+                    style.text_color = txt_col;
                 } else if is_leaving {
                     let fade = 1.0 - anim_t;
-                    style.background = Some(Background::Color(with_alpha(fill, 0.30 * fade)));
+                    style.background = Some(Background::Color(with_alpha(fill, fade)));
+                    style.text_color = txt_col;
                 }
                 style
             })
@@ -2063,8 +2066,8 @@ fn build_status_bar(app: &JustDownItApp) -> Element<'_, Message> {
 
     let switcher_capsule = container(switcher_row).padding(3).style(move |_| {
         let mut st = p.segmented_track_container(14.0);
-        if pulse > 0.01 {
-            st.border.color = mix(p.card_border, cur_color, 0.55 * pulse);
+        if glow > 0.01 {
+            st.border.color = mix(p.card_border, cur_color, 0.45 * glow);
         }
         st
     });

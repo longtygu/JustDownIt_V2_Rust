@@ -14,7 +14,7 @@ pub const BALANCE_MAX_CONNECTIONS: usize = 24;
 pub const TURBO_MAX_CONNECTIONS: usize = 48;
 pub const HEAVY_MAX_CONNECTIONS: usize = 16;
 pub const HEAVY_MAX_CONCURRENT_FILES: usize = 2;
-const LARGE_FILE_THRESHOLD_BYTES: i64 = 512 * 1024 * 1024; // 512 MiB
+const LARGE_FILE_THRESHOLD_BYTES: i64 = 64 * 1024 * 1024; // 64 MB
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PowerProfile {
@@ -27,12 +27,16 @@ pub struct EcoPolicy {
     pub profile: PowerProfile,
     pub effective_mode: DownloadPerformanceMode,
     pub max_connections: usize,
+    pub initial_workers: usize,
     pub max_concurrent_files: usize,
     pub flush_buffer_bytes: usize,
     pub ui_refresh_interval_ms: u64,
     pub eco_qos_enabled: bool,
     pub prevent_sleep: bool,
     pub animations_enabled: bool,
+    pub max_retries: u32,
+    pub read_timeout_secs: u64,
+    pub auto_reconnect: bool,
 }
 
 struct EcoState {
@@ -142,6 +146,24 @@ impl EcoPowerService {
         }
     }
 
+    pub fn update_settings(&self, settings: PortableSettings) {
+        let profile = match self.power.power_source() {
+            PowerSource::Battery => PowerProfile::Battery,
+            _ => PowerProfile::Ac,
+        };
+        let fullscreen = self.power.is_fullscreen_app_active();
+        let updated = {
+            let mut st = self.state.lock();
+            st.profile = profile;
+            st.fullscreen_active = fullscreen;
+            st.settings = settings;
+            self.recalculate_locked(&mut st)
+        };
+        if let Some(p) = updated {
+            let _ = self.policy_tx.send(p);
+        }
+    }
+
     pub fn refresh_power_status(&self) {
         let profile = match self.power.power_source() {
             PowerSource::Battery => PowerProfile::Battery,
@@ -186,6 +208,27 @@ impl EcoPowerService {
             requested_connections.clamp(1, TURBO_MAX_CONNECTIONS),
             LARGE_FILE_THRESHOLD_BYTES,
             st.active_downloads,
+        )
+    }
+
+    /// Computes a task-specific runtime policy honoring all 5 performance modes,
+    /// file size (for Turbo auto-scaling / Auto mode), queue depth, and live power state.
+    pub fn policy_for_download(
+        &self,
+        requested_connections: usize,
+        file_total_bytes: i64,
+        active_or_queued_count: usize,
+    ) -> EcoPolicy {
+        let st = self.state.lock();
+        compute_policy(
+            &st.settings,
+            st.profile,
+            st.is_background,
+            st.active_downloads.max(1),
+            st.fullscreen_active,
+            requested_connections.clamp(1, TURBO_MAX_CONNECTIONS),
+            file_total_bytes,
+            active_or_queued_count.max(st.active_downloads),
         )
     }
 
@@ -239,8 +282,10 @@ fn resolve_mode(
     DownloadPerformanceMode::Balance
 }
 
+/// Pure policy computation shared by `EcoPowerService` and `DownloadEngine` (including
+/// standalone engine tests where no `EcoPowerService` was attached).
 #[allow(clippy::too_many_arguments)]
-fn compute_policy(
+pub fn compute_policy(
     settings: &PortableSettings,
     profile: PowerProfile,
     is_background: bool,
@@ -250,7 +295,7 @@ fn compute_policy(
     file_total_bytes: i64,
     queued_count: usize,
 ) -> EcoPolicy {
-    let effective = resolve_mode(
+    let mut effective = resolve_mode(
         settings.performance_mode,
         profile,
         is_background,
@@ -258,48 +303,126 @@ fn compute_policy(
         file_total_bytes,
         queued_count,
     );
+    if settings.performance_mode == DownloadPerformanceMode::Auto
+        && settings.low_impact_performance_mode
+    {
+        effective = DownloadPerformanceMode::Eco;
+    }
 
-    let (mode_cap, max_files, flush_bytes, mode_eco_qos) = match effective {
-        DownloadPerformanceMode::Eco => (
-            ECO_MAX_CONNECTIONS,
-            settings.max_concurrent_downloads.clamp(1, 2) as usize,
-            4 * 1024 * 1024,
-            true,
-        ),
-        DownloadPerformanceMode::Balance => (
-            BALANCE_MAX_CONNECTIONS,
-            settings.max_concurrent_downloads.max(1) as usize,
-            2 * 1024 * 1024,
-            false,
-        ),
-        DownloadPerformanceMode::Turbo => (
-            TURBO_MAX_CONNECTIONS,
-            settings.max_concurrent_downloads.max(1) as usize,
-            1024 * 1024,
-            false,
-        ),
-        DownloadPerformanceMode::Heavy24x7 => (
-            HEAVY_MAX_CONNECTIONS,
-            HEAVY_MAX_CONCURRENT_FILES,
-            4 * 1024 * 1024,
-            true,
-        ),
-        DownloadPerformanceMode::Auto => (
-            BALANCE_MAX_CONNECTIONS,
-            settings.max_concurrent_downloads.max(1) as usize,
-            2 * 1024 * 1024,
-            false,
-        ),
+    let concurrent = active_downloads.max(1);
+    let base_retries = settings.max_retries.clamp(1, 30) as u32;
+    let base_timeout = settings.read_timeout_seconds.clamp(5, 120) as u64;
+
+    let (
+        mut max_conns,
+        initial_workers,
+        max_files,
+        mut final_flush,
+        mode_eco_qos,
+        max_retries,
+        read_timeout_secs,
+        auto_reconnect,
+    ) = match effective {
+        DownloadPerformanceMode::Eco => {
+            let cap = (8 / concurrent).clamp(2, ECO_MAX_CONNECTIONS);
+            let conns = requested_connections.min(cap).max(1);
+            (
+                conns,
+                conns.min(2),
+                settings.max_concurrent_downloads.clamp(1, 2) as usize,
+                4 * 1024 * 1024,
+                true,
+                base_retries.clamp(3, 8),
+                base_timeout.max(20),
+                settings.auto_reconnect_on_network_drop,
+            )
+        }
+        DownloadPerformanceMode::Balance => {
+            let cap = (48 / concurrent).clamp(4, BALANCE_MAX_CONNECTIONS);
+            let conns = requested_connections.min(cap).max(1);
+            (
+                conns,
+                conns.min(8),
+                settings.max_concurrent_downloads.clamp(1, 8) as usize,
+                settings
+                    .buffer_flush_size_ac_bytes
+                    .clamp(512 * 1024, 4 * 1024 * 1024) as usize,
+                settings.low_impact_performance_mode,
+                base_retries.clamp(4, 10),
+                base_timeout,
+                settings.auto_reconnect_on_network_drop,
+            )
+        }
+        DownloadPerformanceMode::Turbo => {
+            let turbo_boost = if settings.enable_turbo_auto_scaling && file_total_bytes > 0 {
+                if file_total_bytes >= 64 * 1024 * 1024 {
+                    TURBO_MAX_CONNECTIONS
+                } else if file_total_bytes >= 16 * 1024 * 1024 {
+                    32
+                } else if file_total_bytes >= 4 * 1024 * 1024 {
+                    16
+                } else {
+                    requested_connections.max(8)
+                }
+            } else {
+                requested_connections.max(24)
+            };
+            let shared_budget = (64 / concurrent).clamp(8, TURBO_MAX_CONNECTIONS);
+            let conns = requested_connections
+                .max(turbo_boost)
+                .min(shared_budget)
+                .clamp(1, TURBO_MAX_CONNECTIONS);
+            (
+                conns,
+                conns.min(16),
+                settings.max_concurrent_downloads.clamp(1, 10) as usize,
+                1024 * 1024,
+                false,
+                base_retries.clamp(5, 12),
+                base_timeout.clamp(8, 30),
+                settings.auto_reconnect_on_network_drop,
+            )
+        }
+        DownloadPerformanceMode::Heavy24x7 => {
+            let cap = (32 / concurrent).clamp(4, HEAVY_MAX_CONNECTIONS);
+            let conns = requested_connections.min(cap).max(1);
+            (
+                conns,
+                conns.min(4),
+                HEAVY_MAX_CONCURRENT_FILES,
+                4 * 1024 * 1024,
+                true,
+                base_retries.max(15),
+                base_timeout.max(30),
+                true,
+            )
+        }
+        DownloadPerformanceMode::Auto => {
+            let cap = (48 / concurrent).clamp(4, BALANCE_MAX_CONNECTIONS);
+            let conns = requested_connections.min(cap).max(1);
+            (
+                conns,
+                conns.min(8),
+                settings.max_concurrent_downloads.clamp(1, 8) as usize,
+                2 * 1024 * 1024,
+                false,
+                base_retries.clamp(5, 10),
+                base_timeout,
+                true,
+            )
+        }
     };
 
-    let mut max_conns = requested_connections.min(mode_cap);
-    let mut final_flush = flush_bytes;
     let ui_refresh_interval_ms = if profile == PowerProfile::Battery {
         max_conns = max_conns.min(BATTERY_MAX_CONNECTIONS);
         final_flush = final_flush.max(4 * 1024 * 1024);
         DC_UI_REFRESH_INTERVAL_MS
     } else {
-        AC_UI_REFRESH_INTERVAL_MS
+        match effective {
+            DownloadPerformanceMode::Eco => 800,
+            DownloadPerformanceMode::Heavy24x7 => 650,
+            _ => AC_UI_REFRESH_INTERVAL_MS,
+        }
     };
 
     // Only throttle the GUI process with OS EcoQoS / PRIO_DARWIN_BG when explicitly requested
@@ -309,15 +432,20 @@ fn compute_policy(
         && (settings.prevent_sleep_while_downloading
             || effective == DownloadPerformanceMode::Heavy24x7);
 
+    let effective_max = max_conns.max(1);
     EcoPolicy {
         profile,
         effective_mode: effective,
-        max_connections: max_conns.max(1),
+        max_connections: effective_max,
+        initial_workers: initial_workers.clamp(1, effective_max),
         max_concurrent_files: max_files.max(1),
         flush_buffer_bytes: final_flush,
         ui_refresh_interval_ms,
         eco_qos_enabled,
         prevent_sleep,
         animations_enabled: settings.enable_animations && profile != PowerProfile::Battery,
+        max_retries,
+        read_timeout_secs,
+        auto_reconnect,
     }
 }

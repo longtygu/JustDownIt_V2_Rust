@@ -143,6 +143,7 @@ impl DesktopBackend {
         scheduler.start();
 
         let eco_power = Arc::new(EcoPowerService::new(platform.power(), settings.clone()));
+        engine.set_eco_power(eco_power.clone());
         let tool_updater = Arc::new(MediaToolUpdaterService::new(paths.bin_dir()));
         let app_updater = Arc::new(GitHubAppUpdater::new(
             env!("CARGO_PKG_VERSION"),
@@ -266,9 +267,8 @@ impl DesktopBackend {
 
     pub async fn apply_settings(&self, settings: &PortableSettings) -> Result<()> {
         self.settings_store.save(settings).await?;
+        self.eco_power.update_settings(settings.clone());
         self.engine.update_settings(settings.clone());
-        self.eco_power
-            .set_performance_mode(settings.performance_mode);
         self.ipc_bridge.update_settings(settings.clone());
         self.remote_web.update_settings(settings.clone());
 

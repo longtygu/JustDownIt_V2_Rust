@@ -1,9 +1,11 @@
 use iced::alignment::Vertical;
 use iced::gradient::Linear;
-use iced::widget::{button, column, container, horizontal_space, image, mouse_area, row, text};
+use iced::widget::{button, column, container, horizontal_space, image, mouse_area, row};
 use iced::{Background, Border, Color, ContentFit, Element, Length, Padding, Radians, Shadow};
 
-use crate::theme::{mix, ui_bold, ui_semibold, with_alpha, AppearancePalette, OsChromeStyle};
+use crate::theme::{
+    mix, ui_bold, ui_semibold, ui_text as text, with_alpha, AppearancePalette, OsChromeStyle,
+};
 use crate::widgets::brand::app_icon_handle;
 use crate::widgets::icons::{icon, IconKind};
 

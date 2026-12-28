@@ -110,7 +110,11 @@ pub fn filter_google_auth_cookies(raw: &str) -> Option<String> {
 }
 
 pub struct HttpProtocolHandler {
+    /// Default ALPN client (HTTP/2 + HTTP/1.1) used for probes, host resolvers, and single-stream downloads.
     client: reqwest::Client,
+    /// Dedicated HTTP/1.1 multi-socket pool for segmented range workers so each worker opens
+    /// an independent TCP connection instead of multiplexing all ranges onto a single HTTP/2 stream.
+    segment_client: reqwest::Client,
     host_caps: Arc<HostCapTracker>,
 }
 
@@ -121,42 +125,74 @@ impl HttpProtocolHandler {
         proxy: Option<&ProxyConfig>,
         read_timeout: Duration,
     ) -> Result<Self> {
-        let mut builder = reqwest::Client::builder()
-            .dns_resolver(dns)
-            .redirect(reqwest::redirect::Policy::none())
-            .no_gzip()
-            .no_deflate()
-            .no_brotli()
-            .connect_timeout(Duration::from_secs(15))
-            .read_timeout(read_timeout)
-            .user_agent(crate::protocols::mirror_pool::DEFAULT_BROWSER_USER_AGENT);
-
-        if let Some(p) = proxy {
-            if p.proxy_type != ProxyType::None && !p.host.trim().is_empty() && p.port > 0 {
-                let scheme = match p.proxy_type {
-                    ProxyType::Http => "http",
-                    ProxyType::Https => "https",
-                    ProxyType::Socks5 => "socks5h",
-                    ProxyType::None => "http",
-                };
-                let url = format!("{scheme}://{}:{}", p.host.trim(), p.port);
-                let mut rp = reqwest::Proxy::all(&url).map_err(|e| CoreError::Http {
-                    status: None,
-                    message: format!("invalid proxy config: {e}"),
-                })?;
-                if let (Some(u), Some(pw)) = (&p.username, &p.password) {
-                    rp = rp.basic_auth(u, pw);
+        let configure_proxy =
+            |mut builder: reqwest::ClientBuilder| -> Result<reqwest::ClientBuilder> {
+                if let Some(p) = proxy {
+                    if p.proxy_type != ProxyType::None && !p.host.trim().is_empty() && p.port > 0 {
+                        let scheme = match p.proxy_type {
+                            ProxyType::Http => "http",
+                            ProxyType::Https => "https",
+                            ProxyType::Socks5 => "socks5h",
+                            ProxyType::None => "http",
+                        };
+                        let url = format!("{scheme}://{}:{}", p.host.trim(), p.port);
+                        let mut rp = reqwest::Proxy::all(&url).map_err(|e| CoreError::Http {
+                            status: None,
+                            message: format!("invalid proxy config: {e}"),
+                        })?;
+                        if let (Some(u), Some(pw)) = (&p.username, &p.password) {
+                            rp = rp.basic_auth(u, pw);
+                        }
+                        builder = builder.proxy(rp);
+                    }
                 }
-                builder = builder.proxy(rp);
-            }
-        }
+                Ok(builder)
+            };
 
-        let client = builder.build().map_err(|e| CoreError::Http {
+        let base_builder = configure_proxy(
+            reqwest::Client::builder()
+                .dns_resolver(Arc::clone(&dns))
+                .redirect(reqwest::redirect::Policy::none())
+                .no_gzip()
+                .no_deflate()
+                .no_brotli()
+                .tcp_nodelay(true)
+                .pool_max_idle_per_host(64)
+                .connect_timeout(Duration::from_secs(15))
+                .read_timeout(read_timeout)
+                .user_agent(crate::protocols::mirror_pool::DEFAULT_BROWSER_USER_AGENT),
+        )?;
+
+        let client = base_builder.build().map_err(|e| CoreError::Http {
             status: None,
             message: format!("failed to build HTTP client: {e}"),
         })?;
 
-        Ok(Self { client, host_caps })
+        let seg_builder = configure_proxy(
+            reqwest::Client::builder()
+                .dns_resolver(dns)
+                .redirect(reqwest::redirect::Policy::none())
+                .http1_only()
+                .no_gzip()
+                .no_deflate()
+                .no_brotli()
+                .tcp_nodelay(true)
+                .pool_max_idle_per_host(64)
+                .connect_timeout(Duration::from_secs(15))
+                .read_timeout(read_timeout)
+                .user_agent(crate::protocols::mirror_pool::DEFAULT_BROWSER_USER_AGENT),
+        )?;
+
+        let segment_client = seg_builder.build().map_err(|e| CoreError::Http {
+            status: None,
+            message: format!("failed to build segmented HTTP/1.1 client: {e}"),
+        })?;
+
+        Ok(Self {
+            client,
+            segment_client,
+            host_caps,
+        })
     }
 
     pub fn client(&self) -> &reqwest::Client {
@@ -193,6 +229,70 @@ impl HttpProtocolHandler {
         cookies: Option<&str>,
         extra_headers: &[(header::HeaderName, HeaderValue)],
     ) -> Result<(Url, reqwest::Response)> {
+        self.send_with_client(
+            &self.client,
+            method,
+            credential_origin,
+            initial_url,
+            base_headers,
+            cookies,
+            extra_headers,
+        )
+        .await
+    }
+
+    /// Sends a segmented range request over the dedicated HTTP/1.1 multi-socket pool so each
+    /// worker gets its own TCP connection & congestion window; falls back to the ALPN H2/H1
+    /// client if a rare origin rejects HTTP/1.1 at the transport layer.
+    #[allow(clippy::too_many_arguments)]
+    async fn send_segment_request(
+        &self,
+        credential_origin: &Url,
+        initial_url: &str,
+        base_headers: &HashMap<String, String>,
+        cookies: Option<&str>,
+        extra_headers: &[(header::HeaderName, HeaderValue)],
+    ) -> Result<(Url, reqwest::Response)> {
+        match self
+            .send_with_client(
+                &self.segment_client,
+                Method::GET,
+                credential_origin,
+                initial_url,
+                base_headers,
+                cookies,
+                extra_headers,
+            )
+            .await
+        {
+            Ok(ok) => Ok(ok),
+            Err(CoreError::Http { status: None, .. }) => {
+                self.send_with_client(
+                    &self.client,
+                    Method::GET,
+                    credential_origin,
+                    initial_url,
+                    base_headers,
+                    cookies,
+                    extra_headers,
+                )
+                .await
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_with_client(
+        &self,
+        client: &reqwest::Client,
+        method: Method,
+        credential_origin: &Url,
+        initial_url: &str,
+        base_headers: &HashMap<String, String>,
+        cookies: Option<&str>,
+        extra_headers: &[(header::HeaderName, HeaderValue)],
+    ) -> Result<(Url, reqwest::Response)> {
         let mut current = Url::parse(initial_url)
             .map_err(|e| CoreError::InvalidArgument(format!("invalid URL: {e}")))?;
 
@@ -203,8 +303,7 @@ impl HttpProtocolHandler {
                 h.insert(k.clone(), v.clone());
             }
 
-            let resp = self
-                .client
+            let resp = client
                 .request(method.clone(), current.clone())
                 .headers(h)
                 .send()
@@ -265,7 +364,9 @@ impl HttpProtocolHandler {
             });
         }
 
-        let head_extra: [(header::HeaderName, HeaderValue); 0] = [];
+        // Close probe connections immediately so strict limit_conn hosts do not count
+        // the probe socket against the parallel download worker slots.
+        let head_extra = [(header::CONNECTION, HeaderValue::from_static("close"))];
         let mut head_probe: Option<ProbeResult> = None;
         if let Ok(Ok((final_url, resp))) = tokio::time::timeout(
             PROBE_HEAD_TIMEOUT,
@@ -278,7 +379,10 @@ impl HttpProtocolHandler {
                 let has_cd = resp.headers().contains_key(header::CONTENT_DISPOSITION);
                 // Many CDNs (including Google Drive) omit Content-Disposition on HEAD and only emit it on GET.
                 if !has_cd && probe.suggested_filename.is_none() {
-                    let hint_extra = [(header::RANGE, HeaderValue::from_static("bytes=0-0"))];
+                    let hint_extra = [
+                        (header::RANGE, HeaderValue::from_static("bytes=0-0")),
+                        (header::CONNECTION, HeaderValue::from_static("close")),
+                    ];
                     if let Ok(Ok((rfu, rresp))) = tokio::time::timeout(
                         PROBE_HEAD_TIMEOUT,
                         self.send_following_safe_redirects(
@@ -306,6 +410,9 @@ impl HttpProtocolHandler {
                             if rp.supports_ranges {
                                 probe.supports_ranges = true;
                             }
+                            if probe.total_bytes.is_none() {
+                                probe.total_bytes = rp.total_bytes;
+                            }
                             probe.final_url = rp.final_url;
                         }
                     }
@@ -317,7 +424,10 @@ impl HttpProtocolHandler {
             }
         }
 
-        let range_extra = [(header::RANGE, HeaderValue::from_static("bytes=0-0"))];
+        let range_extra = [
+            (header::RANGE, HeaderValue::from_static("bytes=0-0")),
+            (header::CONNECTION, HeaderValue::from_static("close")),
+        ];
         match tokio::time::timeout(
             PROBE_RANGE_TIMEOUT,
             self.send_following_safe_redirects(Method::GET, url, headers, cookies, &range_extra),
@@ -353,7 +463,18 @@ impl HttpProtocolHandler {
                     });
                 }
                 let is_partial = resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
-                Ok(parse_probe_headers(&final_url, resp.headers(), is_partial))
+                let mut parsed_range = parse_probe_headers(&final_url, resp.headers(), is_partial);
+                if parsed_range.total_bytes.is_none() {
+                    if let Some(hp) = &head_probe {
+                        parsed_range.total_bytes = hp.total_bytes;
+                    }
+                }
+                if parsed_range.suggested_filename.is_none() {
+                    if let Some(hp) = &head_probe {
+                        parsed_range.suggested_filename = hp.suggested_filename.clone();
+                    }
+                }
+                Ok(parsed_range)
             }
             Ok(Err(e)) => {
                 if let Some(fallback) = head_probe {
@@ -396,6 +517,46 @@ impl HttpProtocolHandler {
         cancel_flag: Arc<AtomicBool>,
         checkpoint_notify: Arc<Notify>,
     ) -> Result<()> {
+        let clamped = max_connections.clamp(1, 48);
+        let dynamic_max = Arc::new(AtomicUsize::new(clamped));
+        let initial = clamped.clamp(1, 8);
+        self.download_segmented_with_options(
+            download_id,
+            url,
+            headers,
+            cookies,
+            mirrors,
+            dynamic_max,
+            initial,
+            5,
+            enable_overlap_verify,
+            coordinator,
+            writer,
+            limiter,
+            cancel_flag,
+            checkpoint_notify,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn download_segmented_with_options(
+        self: &Arc<Self>,
+        download_id: String,
+        url: String,
+        headers: HashMap<String, String>,
+        cookies: Option<String>,
+        mirrors: Option<Arc<MirrorPool>>,
+        dynamic_max_conns: Arc<AtomicUsize>,
+        initial_workers: usize,
+        max_retries: u32,
+        enable_overlap_verify: bool,
+        coordinator: Arc<SegmentCoordinator>,
+        writer: Arc<ZeroMergeFileWriter>,
+        limiter: Arc<TokenBucketBandwidthLimiter>,
+        cancel_flag: Arc<AtomicBool>,
+        checkpoint_notify: Arc<Notify>,
+    ) -> Result<()> {
         let primary_origin = Url::parse(&url)
             .map_err(|e| CoreError::InvalidArgument(format!("invalid URL: {e}")))?;
         let host = primary_origin
@@ -403,10 +564,13 @@ impl HttpProtocolHandler {
             .map(str::to_ascii_lowercase)
             .unwrap_or_default();
 
-        let requested = max_connections.clamp(1, 48);
+        let initial_cap = dynamic_max_conns.load(Ordering::Acquire).clamp(1, 48);
+        let host_initial_cap = self.host_caps.effective_cap(&host, initial_cap);
+        let start_workers = initial_workers.clamp(1, host_initial_cap);
         let active_workers = Arc::new(AtomicUsize::new(0));
-        let target_workers = Arc::new(AtomicUsize::new(1));
+        let target_workers = Arc::new(AtomicUsize::new(start_workers));
         let ack_count = Arc::new(AtomicUsize::new(0));
+        let ramp_notify = Arc::new(Notify::new());
         let fatal_error: Arc<parking_lot::Mutex<Option<CoreError>>> =
             Arc::new(parking_lot::Mutex::new(None));
 
@@ -426,8 +590,13 @@ impl HttpProtocolHandler {
                 break;
             }
 
-            let host_cap = self.host_caps.effective_cap(&host, requested);
-            let desired = target_workers.load(Ordering::Acquire).min(host_cap).max(1);
+            let live_requested = dynamic_max_conns.load(Ordering::Acquire).clamp(1, 48);
+            let host_cap = self.host_caps.effective_cap(&host, live_requested);
+            let desired = target_workers
+                .load(Ordering::Acquire)
+                .min(host_cap)
+                .min(live_requested)
+                .max(1);
             let running = active_workers.load(Ordering::Acquire);
 
             if running < desired {
@@ -454,9 +623,12 @@ impl HttpProtocolHandler {
                     let cancel_c = Arc::clone(&cancel_flag);
                     let active_c = Arc::clone(&active_workers);
                     let target_c = Arc::clone(&target_workers);
+                    let dyn_max_c = Arc::clone(&dynamic_max_conns);
                     let acks_c = Arc::clone(&ack_count);
+                    let ramp_c = Arc::clone(&ramp_notify);
                     let fatal_c = Arc::clone(&fatal_error);
                     let notify_c = Arc::clone(&checkpoint_notify);
+                    let retries_limit = max_retries.max(3);
 
                     join_set.spawn(async move {
                         let res = handler
@@ -470,7 +642,8 @@ impl HttpProtocolHandler {
                                 cookies_c.as_deref(),
                                 mirrors_c.as_deref(),
                                 lease,
-                                requested,
+                                &dyn_max_c,
+                                retries_limit,
                                 enable_overlap_verify,
                                 &coord,
                                 &writer_c,
@@ -479,10 +652,12 @@ impl HttpProtocolHandler {
                                 &active_c,
                                 &target_c,
                                 &acks_c,
+                                &ramp_c,
                                 &notify_c,
                             )
                             .await;
                         active_c.fetch_sub(1, Ordering::AcqRel);
+                        ramp_c.notify_one();
                         if let Err(err) = res {
                             if !matches!(err, CoreError::Canceled) {
                                 let mut slot = fatal_c.lock();
@@ -527,7 +702,8 @@ impl HttpProtocolHandler {
             } else {
                 tokio::select! {
                     _ = join_set.join_next() => {}
-                    _ = tokio::time::sleep(Duration::from_millis(40)) => {}
+                    _ = ramp_notify.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(30)) => {}
                 }
             }
         }
@@ -552,7 +728,8 @@ impl HttpProtocolHandler {
         cookies: Option<&str>,
         mirrors: Option<&MirrorPool>,
         mut lease: crate::engine::segment_coordinator::SegmentLease,
-        requested_max: usize,
+        dynamic_max_conns: &AtomicUsize,
+        max_retries: u32,
         enable_overlap_verify: bool,
         coordinator: &SegmentCoordinator,
         writer: &ZeroMergeFileWriter,
@@ -561,6 +738,7 @@ impl HttpProtocolHandler {
         active_workers: &AtomicUsize,
         target_workers: &AtomicUsize,
         ack_count: &AtomicUsize,
+        ramp_notify: &Notify,
         checkpoint_notify: &Notify,
     ) -> Result<()> {
         let mut retries = 0u32;
@@ -582,6 +760,15 @@ impl HttpProtocolHandler {
             if lease.current_offset > cur_end {
                 coordinator.mark_completed(lease.chunk_index);
                 checkpoint_notify.notify_one();
+
+                // Gracefully shed excess workers when the user switches to a lower performance mode mid-download.
+                let live_cap = self
+                    .host_caps
+                    .effective_cap(host, dynamic_max_conns.load(Ordering::Acquire).clamp(1, 48));
+                if active_workers.load(Ordering::Acquire) > live_cap {
+                    return Ok(());
+                }
+
                 match coordinator
                     .try_acquire_next(worker_id)
                     .or_else(|| coordinator.try_steal_work(worker_id))
@@ -610,8 +797,7 @@ impl HttpProtocolHandler {
                 .unwrap_or_else(|| primary_url.to_string());
 
             let resp = match self
-                .send_with_origin(
-                    Method::GET,
+                .send_segment_request(
                     primary_origin,
                     &req_url,
                     headers,
@@ -628,11 +814,15 @@ impl HttpProtocolHandler {
                         }
                     }
                     retries += 1;
-                    if retries >= 5 {
+                    if retries >= max_retries {
                         coordinator.mark_failed(lease.chunk_index);
                         return Err(e);
                     }
-                    tokio::time::sleep(Duration::from_millis(150 * u64::from(retries))).await;
+                    let delay_ms = (200u64.saturating_mul(u64::from(retries))).min(4000);
+                    if !sleep_cancellable(Duration::from_millis(delay_ms), cancel_flag).await {
+                        coordinator.release_to_pending(lease.chunk_index);
+                        return Err(CoreError::Canceled);
+                    }
                     continue;
                 }
             };
@@ -727,10 +917,26 @@ impl HttpProtocolHandler {
                 }
                 let acks = ack_count.fetch_add(1, Ordering::AcqRel) + 1;
                 let cur_target = target_workers.load(Ordering::Acquire);
-                let host_cap = self.host_caps.effective_cap(host, requested_max);
-                if cur_target < host_cap && acks >= cur_target {
+                let live_requested = dynamic_max_conns.load(Ordering::Acquire).clamp(1, 48);
+                let host_cap = self.host_caps.effective_cap(host, live_requested);
+                if cur_target < host_cap && acks >= cur_target.min(2) {
                     let next_target = (cur_target * 2).min(host_cap);
                     target_workers.store(next_target, Ordering::Release);
+                    ramp_notify.notify_one();
+                } else if cur_target > host_cap {
+                    target_workers.store(host_cap, Ordering::Release);
+                }
+            } else if status == reqwest::StatusCode::OK {
+                // Server returned 200 OK for bytes=0-end; if we haven't split yet, keep trying
+                // to ramp on chunk 1+ so servers that return 200 for full-file 0..end still scale
+                // up once sub-ranges are requested.
+                let live_requested = dynamic_max_conns.load(Ordering::Acquire).clamp(1, 48);
+                let host_cap = self.host_caps.effective_cap(host, live_requested);
+                let cur_target = target_workers.load(Ordering::Acquire);
+                if cur_target < host_cap {
+                    let next_target = (cur_target * 2).min(host_cap);
+                    target_workers.store(next_target, Ordering::Release);
+                    ramp_notify.notify_one();
                 }
             }
 
@@ -781,7 +987,7 @@ impl HttpProtocolHandler {
                         .await?;
                         stream_errored = true;
                         retries += 1;
-                        if retries >= 5 {
+                        if retries >= max_retries {
                             coordinator.mark_failed(lease.chunk_index);
                             return Err(CoreError::Http {
                                 status: None,
@@ -866,6 +1072,15 @@ impl HttpProtocolHandler {
             if lease.current_offset > lease.end_offset() {
                 coordinator.mark_completed(lease.chunk_index);
                 checkpoint_notify.notify_one();
+
+                // Gracefully shed excess workers if user switched to a lower mode mid-download.
+                let live_cap = self
+                    .host_caps
+                    .effective_cap(host, dynamic_max_conns.load(Ordering::Acquire).clamp(1, 48));
+                if active_workers.load(Ordering::Acquire) > live_cap {
+                    return Ok(());
+                }
+
                 match coordinator
                     .try_acquire_next(worker_id)
                     .or_else(|| coordinator.try_steal_work(worker_id))
@@ -883,7 +1098,7 @@ impl HttpProtocolHandler {
                 } else {
                     retries += 1;
                 }
-                if retries >= 5 {
+                if retries >= max_retries {
                     coordinator.mark_failed(lease.chunk_index);
                     return Err(CoreError::Http {
                         status: None,
@@ -891,7 +1106,11 @@ impl HttpProtocolHandler {
                             .to_string(),
                     });
                 }
-                tokio::time::sleep(Duration::from_millis(120 * u64::from(retries))).await;
+                let delay_ms = (150u64.saturating_mul(u64::from(retries))).min(3000);
+                if !sleep_cancellable(Duration::from_millis(delay_ms), cancel_flag).await {
+                    coordinator.release_to_pending(lease.chunk_index);
+                    return Err(CoreError::Canceled);
+                }
             }
         }
     }

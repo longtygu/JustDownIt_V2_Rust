@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${1:-1.0.1}"
+VERSION="${1:-1.0.2}"
 ARCH_LABEL="${2:-arm64}" # arm64 or x64
 RUST_TARGET="${3:-}"     # e.g. aarch64-apple-darwin or x86_64-apple-darwin
 
