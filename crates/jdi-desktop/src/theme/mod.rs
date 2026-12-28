@@ -1,8 +1,333 @@
 pub mod importer;
 
-use iced::widget::{button, checkbox, container, progress_bar, scrollable, text_input};
-use iced::{Background, Border, Color, Shadow, Theme, Vector};
-use jdi_core::models::PortableSettings;
+use std::sync::{Mutex, OnceLock, RwLock};
+
+use iced::font::{Family, Stretch, Style as FontStyle, Weight};
+use iced::widget::{
+    button, checkbox, container, overlay, pick_list, progress_bar, rule, scrollable, text_input,
+};
+use iced::{Background, Border, Color, Font, Shadow, Theme};
+use jdi_core::models::{DownloadPerformanceMode, PortableSettings};
+
+/// Canonical typography scale aligned with the original JustDownIt design system.
+pub const FONT_XS: f32 = 11.0;
+pub const FONT_SM: f32 = 12.0;
+pub const FONT_MD: f32 = 12.5;
+pub const FONT_BODY: f32 = 13.5;
+pub const FONT_SUBTITLE: f32 = 15.5;
+pub const FONT_TITLE: f32 = 18.5;
+
+/// Built-in font family presets shown in Appearance Settings (Arial is the unified default).
+pub const FONT_PRESETS: &[&str] = &[
+    "Arial",
+    "Segoe UI",
+    "Tahoma",
+    "Verdana",
+    "Calibri",
+    "Trebuchet MS",
+    "Georgia",
+    "Times New Roman",
+    "Consolas",
+    "Inter",
+    "Roboto",
+    "SF Pro",
+    "Noto Sans",
+    "Ubuntu",
+];
+
+use crate::i18n::Language;
+
+fn active_font_slot() -> &'static RwLock<&'static str> {
+    static SLOT: OnceLock<RwLock<&'static str>> = OnceLock::new();
+    SLOT.get_or_init(|| RwLock::new("Arial"))
+}
+
+fn active_language_slot() -> &'static RwLock<Language> {
+    static SLOT: OnceLock<RwLock<Language>> = OnceLock::new();
+    SLOT.get_or_init(|| RwLock::new(Language::En))
+}
+
+/// Synchronizes the globally active UI language so CJK (Japanese/Korean) and Thai automatically
+/// resolve to full-glyph system fonts instead of Latin-only faces like Arial.
+pub fn set_active_language(lang: Language) {
+    let eff = lang.resolve_effective();
+    if let Ok(mut w) = active_language_slot().write() {
+        *w = eff;
+    }
+}
+
+pub fn active_language() -> Language {
+    active_language_slot()
+        .read()
+        .map(|r| *r)
+        .unwrap_or(Language::En)
+}
+
+fn intern_font_name(name: &str) -> &'static str {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("default")
+        || trimmed.eq_ignore_ascii_case("system")
+    {
+        return "Arial";
+    }
+    for &preset in FONT_PRESETS {
+        if preset.eq_ignore_ascii_case(trimmed) {
+            return preset;
+        }
+    }
+    static INTERNED: OnceLock<Mutex<Vec<&'static str>>> = OnceLock::new();
+    let pool = INTERNED.get_or_init(|| Mutex::new(Vec::new()));
+    let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&existing) = guard.iter().find(|&&s| s.eq_ignore_ascii_case(trimmed)) {
+        return existing;
+    }
+    // Cap custom interned font names so repeated typing in custom font input never leaks unboundedly.
+    if guard.len() >= 32 {
+        return "Arial";
+    }
+    let leaked: &'static str = Box::leak(trimmed.to_string().into_boxed_str());
+    guard.push(leaked);
+    leaked
+}
+
+pub fn resolve_font_family(name: &str) -> &'static str {
+    intern_font_name(name)
+}
+
+/// Synchronizes the globally active UI font family used by all views and widgets.
+pub fn set_active_font_family(name: &str) {
+    let resolved = intern_font_name(name);
+    if let Ok(mut w) = active_font_slot().write() {
+        *w = resolved;
+    }
+}
+
+pub fn active_font_family() -> &'static str {
+    active_font_slot().read().map(|r| *r).unwrap_or("Arial")
+}
+
+fn normalize_weight_for_family(family_name: &str, weight: Weight) -> Weight {
+    // Classic 2-weight system faces (notably Arial on Windows/macOS) only provide Regular (400)
+    // and Bold (700). Mapping Medium -> Normal and Semibold -> Bold ensures cosmic-text always
+    // renders genuine Arial glyphs rather than silently falling back to Segoe UI Semibold.
+    let two_weight_face = matches!(
+        family_name.to_ascii_lowercase().as_str(),
+        "arial"
+            | "tahoma"
+            | "verdana"
+            | "georgia"
+            | "times new roman"
+            | "trebuchet ms"
+            | "consolas"
+            | "courier new"
+            | "calibri"
+    );
+    if two_weight_face {
+        match weight {
+            Weight::Semibold | Weight::Bold | Weight::ExtraBold | Weight::Black => Weight::Bold,
+            _ => Weight::Normal,
+        }
+    } else {
+        weight
+    }
+}
+
+pub fn ui_font(weight: Weight) -> Font {
+    let name = active_font_family();
+    let lang = active_language();
+    let is_latin_only_face = matches!(
+        name.to_ascii_lowercase().as_str(),
+        "arial"
+            | "segoe ui"
+            | "calibri"
+            | "verdana"
+            | "georgia"
+            | "times new roman"
+            | "trebuchet ms"
+            | "consolas"
+            | "inter"
+            | "roboto"
+            | "ubuntu"
+    );
+
+    // Automatically select a native full-glyph font for Japanese, Korean, and Thai when the
+    // user is using Arial or another Latin-only font so non-Latin scripts never render tofu boxes.
+    let (resolved_name, family) =
+        if is_latin_only_face && matches!(lang, Language::Ja | Language::Ko | Language::Th) {
+            #[cfg(windows)]
+            {
+                let win_face = match lang {
+                    Language::Ja => "Yu Gothic UI",
+                    Language::Ko => "Malgun Gothic",
+                    Language::Th => "Tahoma",
+                    _ => name,
+                };
+                (win_face, Family::Name(win_face))
+            }
+            #[cfg(not(windows))]
+            {
+                (name, Family::SansSerif)
+            }
+        } else if cfg!(not(any(target_os = "windows", target_os = "macos")))
+            && name.eq_ignore_ascii_case("Arial")
+        {
+            (name, Family::SansSerif)
+        } else {
+            (name, Family::Name(name))
+        };
+
+    let effective_weight = normalize_weight_for_family(resolved_name, weight);
+    Font {
+        family,
+        weight: effective_weight,
+        stretch: Stretch::Normal,
+        style: FontStyle::Normal,
+    }
+}
+
+pub fn ui_regular() -> Font {
+    ui_font(Weight::Normal)
+}
+
+pub fn ease_out_cubic(t: f32) -> f32 {
+    let c = t.clamp(0.0, 1.0);
+    let inv = 1.0 - c;
+    1.0 - inv * inv * inv
+}
+
+pub fn ease_out_quint(t: f32) -> f32 {
+    let c = t.clamp(0.0, 1.0);
+    let inv = 1.0 - c;
+    1.0 - inv * inv * inv * inv * inv
+}
+
+pub fn ease_out_expo(t: f32) -> f32 {
+    let c = t.clamp(0.0, 1.0);
+    if c >= 1.0 {
+        1.0
+    } else {
+        1.0 - 2.0_f32.powf(-10.0 * c)
+    }
+}
+
+/// Frame-rate-independent exponential smoothing (`dt` in seconds, `speed` ~ 12.0..20.0).
+pub fn smooth_damp(current: f32, target: f32, speed: f32, dt: f32) -> f32 {
+    let diff = target - current;
+    if diff.abs() < 0.002 {
+        return target;
+    }
+    let alpha = 1.0 - (-speed * dt.clamp(0.001, 0.05)).exp();
+    current + diff * alpha
+}
+
+pub fn mode_signature_color(mode: DownloadPerformanceMode) -> Color {
+    match mode {
+        DownloadPerformanceMode::Eco => Color::from_rgb8(0x0D, 0x94, 0x88),
+        DownloadPerformanceMode::Balance => Color::from_rgb8(0x16, 0xA3, 0x4A),
+        DownloadPerformanceMode::Turbo => Color::from_rgb8(0x25, 0x63, 0xEB),
+        DownloadPerformanceMode::Heavy24x7 => Color::from_rgb8(0xD9, 0x77, 0x06),
+        DownloadPerformanceMode::Auto => Color::from_rgb8(0x7C, 0x3A, 0xED),
+    }
+}
+
+pub fn default_ui_font() -> Font {
+    ui_font(Weight::Normal)
+}
+
+pub fn ui_medium() -> Font {
+    ui_font(Weight::Medium)
+}
+
+pub fn ui_semibold() -> Font {
+    ui_font(Weight::Semibold)
+}
+
+pub fn ui_bold() -> Font {
+    ui_font(Weight::Bold)
+}
+
+/// Keeps monospace-role fields visually unified with the active UI font (Arial by default,
+/// or whatever font family the user selects in Appearance Settings).
+pub fn mono_font(weight: Weight) -> Font {
+    ui_font(weight)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GlassMaterial {
+    Solid,
+    Win7Aero,
+    Win10Acrylic,
+    Ios26LiquidGlass,
+    MacOsTahoeGlass,
+}
+
+impl GlassMaterial {
+    pub const ALL: &'static [Self] = &[
+        Self::Solid,
+        Self::Win7Aero,
+        Self::Win10Acrylic,
+        Self::Ios26LiquidGlass,
+        Self::MacOsTahoeGlass,
+    ];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Solid => "None",
+            Self::Win7Aero => "Win7Aero",
+            Self::Win10Acrylic => "Win10Acrylic",
+            Self::Ios26LiquidGlass => "Ios26LiquidGlass",
+            Self::MacOsTahoeGlass => "MacOsTahoeGlass",
+        }
+    }
+
+    pub fn from_id(raw: Option<&str>) -> Self {
+        match raw
+            .map(str::trim)
+            .unwrap_or("None")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "win7aero" | "aero" | "win7" => Self::Win7Aero,
+            "win10acrylic" | "acrylic" | "win10" => Self::Win10Acrylic,
+            "ios26liquidglass" | "liquidglass" | "ios26" => Self::Ios26LiquidGlass,
+            "macostahoeglass" | "macosglass" | "macos" | "mica" => Self::MacOsTahoeGlass,
+            _ => Self::Solid,
+        }
+    }
+
+    pub const fn i18n_label_key(self) -> &'static str {
+        match self {
+            Self::Solid => "Glass_Solid",
+            Self::Win7Aero => "Glass_Win7Aero",
+            Self::Win10Acrylic => "Glass_Win10Acrylic",
+            Self::Ios26LiquidGlass => "Glass_Ios26LiquidGlass",
+            Self::MacOsTahoeGlass => "Glass_MacOsTahoeGlass",
+        }
+    }
+
+    pub const fn i18n_desc_key(self) -> &'static str {
+        match self {
+            Self::Solid => "Glass_Solid_Desc",
+            Self::Win7Aero => "Glass_Win7Aero_Desc",
+            Self::Win10Acrylic => "Glass_Win10Acrylic_Desc",
+            Self::Ios26LiquidGlass => "Glass_Ios26LiquidGlass_Desc",
+            Self::MacOsTahoeGlass => "Glass_MacOsTahoeGlass_Desc",
+        }
+    }
+
+    /// Returns `(window_opacity, card_opacity, blur_strength, card_radius, button_radius)`.
+    pub const fn recommended_tuning(self) -> (f64, f64, i32, f64, f64) {
+        match self {
+            Self::Solid => (1.0, 1.0, 0, 10.0, 8.0),
+            Self::Win7Aero => (0.76, 0.88, 72, 6.0, 4.0),
+            Self::Win10Acrylic => (0.80, 0.90, 78, 2.0, 2.0),
+            // Calibrated to dickwu/apple-design-skill: functional glass ~55-68%, crisp elevated content cards
+            Self::Ios26LiquidGlass => (0.64, 0.94, 86, 18.0, 12.0),
+            Self::MacOsTahoeGlass => (0.74, 0.94, 74, 14.0, 9.0),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OsChromeStyle {
@@ -21,6 +346,7 @@ pub enum OsChromeStyle {
     KdeBreeze,
     UbuntuYaru,
     KaliXfce,
+    BraunTactile,
 }
 
 impl OsChromeStyle {
@@ -35,6 +361,17 @@ impl OsChromeStyle {
         matches!(
             self,
             Self::WinXP | Self::WinXPOlive | Self::WinXPRoyale | Self::Win98Classic
+        )
+    }
+
+    pub fn is_tactile_hardware(self) -> bool {
+        matches!(self, Self::BraunTactile)
+    }
+
+    pub fn uses_sharp_window_corners(self) -> bool {
+        matches!(
+            self,
+            Self::Win98Classic | Self::Win8Metro | Self::Win10Fluent
         )
     }
 
@@ -54,6 +391,7 @@ impl OsChromeStyle {
             Self::KdeBreeze => "KDE Plasma Breeze Header",
             Self::UbuntuYaru => "Ubuntu Yaru HeaderBar",
             Self::KaliXfce => "Kali Linux XFCE Tactical Header",
+            Self::BraunTactile => "Braun / TE Tactile Hardware",
             Self::Fluent => "Windows 11 Fluent Chrome",
         }
     }
@@ -101,11 +439,17 @@ impl ThemePresetDefinition {
 pub struct AppearancePalette {
     pub is_dark: bool,
     pub window_surface: Color,
+    pub sidebar_bg: Color,
+    pub toolbar_bg: Color,
     pub panel: Color,
     pub card: Color,
     pub card_inner: Color,
+    pub graph_bg: Color,
+    pub badge_bg: Color,
     pub card_border: Color,
+    pub divider: Color,
     pub accent: Color,
+    pub accent_vivid: Color,
     pub progress_fill: Color,
     pub title_bar_start: Color,
     pub title_bar_end: Color,
@@ -118,12 +462,24 @@ pub struct AppearancePalette {
     pub danger: Color,
     pub card_radius: f32,
     pub button_radius: f32,
+    pub card_padding: f32,
+    pub card_max_width: f32,
+    pub sidebar_width: f32,
+    pub settings_nav_width: f32,
+    pub tab_padding_x: f32,
+    pub font_scale: f32,
+    pub font_family: &'static str,
+    pub glass_material: GlassMaterial,
     pub chrome_style: OsChromeStyle,
     pub has_gloss_highlight: bool,
     pub has_classic_bevel: bool,
 }
 
 impl AppearancePalette {
+    pub fn sz(&self, base: f32) -> f32 {
+        (base * self.font_scale).clamp(9.0, 28.0)
+    }
+
     pub fn to_iced_theme(&self) -> Theme {
         let p = iced::theme::Palette {
             background: self.window_surface,
@@ -136,11 +492,114 @@ impl AppearancePalette {
     }
 
     pub fn surface_container(&self) -> container::Style {
+        let base = with_alpha(self.window_surface, 1.0);
+        let bg = match self.glass_material {
+            GlassMaterial::Solid => Background::Color(base),
+            GlassMaterial::Win7Aero => {
+                // Signature diagonal icy sapphire Aero glass sheen (high contrast under frosted panes)
+                let hi = if self.is_dark {
+                    mix(base, Color::from_rgb8(0x2F, 0x7A, 0xBA), 0.34)
+                } else {
+                    mix(base, Color::from_rgb8(0xB8, 0xDC, 0xFF), 0.55)
+                };
+                let mid = if self.is_dark {
+                    mix(base, Color::from_rgb8(0x16, 0x35, 0x52), 0.35)
+                } else {
+                    mix(base, Color::from_rgb8(0xE8, 0xF4, 0xFF), 0.65)
+                };
+                let lo = if self.is_dark {
+                    mix(base, Color::from_rgb8(0x0D, 0x22, 0x36), 0.45)
+                } else {
+                    mix(base, Color::from_rgb8(0xC6, 0xE2, 0xFC), 0.55)
+                };
+                let g = iced::gradient::Linear::new(iced::Radians(0.75))
+                    .add_stop(0.0, hi)
+                    .add_stop(0.42, mid)
+                    .add_stop(0.50, hi)
+                    .add_stop(1.0, lo);
+                Background::Gradient(iced::Gradient::Linear(g))
+            }
+            GlassMaterial::Win10Acrylic => {
+                let top = if self.is_dark {
+                    mix(base, Color::from_rgb8(0x3B, 0x44, 0x54), 0.32)
+                } else {
+                    mix(base, Color::from_rgb8(0xE2, 0xE8, 0xF0), 0.45)
+                };
+                let bot = if self.is_dark {
+                    mix(base, Color::from_rgb8(0x18, 0x1A, 0x20), 0.40)
+                } else {
+                    mix(base, Color::from_rgb8(0xF8, 0xFA, 0xFC), 0.50)
+                };
+                let g = iced::gradient::Linear::new(iced::Radians(std::f32::consts::PI))
+                    .add_stop(0.0, top)
+                    .add_stop(1.0, bot);
+                Background::Gradient(iced::Gradient::Linear(g))
+            }
+            GlassMaterial::Ios26LiquidGlass => {
+                // Apple HIG Two-Layer Liquid Glass ambient field so translucent Functional Layer
+                // (titlebar, toolbar, sidebar, inspector) visibly refracts depth beneath clean cards.
+                let c0 = if self.is_dark {
+                    mix(base, self.accent, 0.28)
+                } else {
+                    mix(Color::from_rgb8(0xDC, 0xEA, 0xFF), self.accent, 0.16)
+                };
+                let c1 = if self.is_dark {
+                    mix(base, Color::from_rgb8(0x3B, 0x1D, 0x5E), 0.28)
+                } else {
+                    Color::from_rgb8(0xF3, 0xEE, 0xFF)
+                };
+                let c2 = if self.is_dark {
+                    mix(base, Color::from_rgb8(0x0A, 0x35, 0x4D), 0.32)
+                } else {
+                    Color::from_rgb8(0xE0, 0xF5, 0xFC)
+                };
+                let g = iced::gradient::Linear::new(iced::Radians(0.92))
+                    .add_stop(0.0, c0)
+                    .add_stop(0.52, c1)
+                    .add_stop(1.0, c2);
+                Background::Gradient(iced::Gradient::Linear(g))
+            }
+            GlassMaterial::MacOsTahoeGlass => {
+                let c0 = if self.is_dark {
+                    mix(base, self.accent, 0.18)
+                } else {
+                    mix(Color::from_rgb8(0xEA, 0xF0, 0xF8), self.accent, 0.08)
+                };
+                let c1 = if self.is_dark {
+                    mix(base, Color::from_rgb8(0x28, 0x2C, 0x38), 0.32)
+                } else {
+                    Color::from_rgb8(0xF5, 0xF5, 0xF7)
+                };
+                let c2 = if self.is_dark {
+                    mix(base, Color::from_rgb8(0x1D, 0x2A, 0x3A), 0.28)
+                } else {
+                    Color::from_rgb8(0xE8, 0xEC, 0xF2)
+                };
+                let g = iced::gradient::Linear::new(iced::Radians(1.1))
+                    .add_stop(0.0, c0)
+                    .add_stop(0.55, c1)
+                    .add_stop(1.0, c2);
+                Background::Gradient(iced::Gradient::Linear(g))
+            }
+        };
+        let border_color = match self.glass_material {
+            GlassMaterial::Win7Aero => with_alpha(
+                Color::from_rgb8(0xBF, 0xE2, 0xFF),
+                if self.is_dark { 0.45 } else { 0.85 },
+            ),
+            GlassMaterial::Ios26LiquidGlass => {
+                with_alpha(Color::WHITE, if self.is_dark { 0.30 } else { 0.82 })
+            }
+            GlassMaterial::MacOsTahoeGlass => {
+                with_alpha(Color::WHITE, if self.is_dark { 0.22 } else { 0.68 })
+            }
+            _ => self.card_border,
+        };
         container::Style {
-            background: Some(Background::Color(self.window_surface)),
+            background: Some(bg),
             text_color: Some(self.text_primary),
             border: Border {
-                color: self.card_border,
+                color: border_color,
                 width: if self.has_classic_bevel { 2.0 } else { 1.0 },
                 radius: 0.0.into(),
             },
@@ -152,33 +611,254 @@ impl AppearancePalette {
         container::Style {
             background: Some(Background::Color(self.panel)),
             text_color: Some(self.text_primary),
+            border: Border::default(),
+            shadow: Shadow::default(),
+        }
+    }
+
+    pub fn flat_panel(&self, bg: Color) -> container::Style {
+        container::Style {
+            background: Some(Background::Color(bg)),
+            text_color: Some(self.text_primary),
+            border: Border::default(),
+            shadow: Shadow::default(),
+        }
+    }
+
+    pub fn divider_rule(&self) -> rule::Style {
+        rule::Style {
+            color: self.divider,
+            width: 1,
+            radius: 0.0.into(),
+            fill_mode: rule::FillMode::Full,
+        }
+    }
+
+    pub fn graph_container(&self) -> container::Style {
+        container::Style {
+            background: Some(Background::Color(self.graph_bg)),
+            text_color: Some(self.text_primary),
             border: Border {
                 color: self.card_border,
                 width: 1.0,
-                radius: 0.0.into(),
+                radius: (self.card_radius * 0.8).max(4.0).into(),
+            },
+            shadow: Shadow::default(),
+        }
+    }
+
+    pub fn segmented_track_container(&self, radius: f32) -> container::Style {
+        let is_tactile = self.chrome_style.is_tactile_hardware();
+        container::Style {
+            background: Some(Background::Color(if is_tactile {
+                if self.is_dark {
+                    Color::from_rgb8(0x13, 0x15, 0x18)
+                } else {
+                    Color::from_rgb8(0xC5, 0xC8, 0xCE)
+                }
+            } else {
+                self.badge_bg
+            })),
+            text_color: Some(self.text_primary),
+            border: Border {
+                color: if is_tactile && !self.is_dark {
+                    Color::from_rgb8(0xAD, 0xB1, 0xB8)
+                } else {
+                    self.card_border
+                },
+                width: 1.0,
+                radius: if is_tactile { radius.min(5.0) } else { radius }.into(),
+            },
+            shadow: Shadow::default(),
+        }
+    }
+
+    pub fn segmented_pill_button(
+        &self,
+        active: bool,
+        active_fill: Color,
+        radius: f32,
+        status: button::Status,
+    ) -> button::Style {
+        let is_tactile = self.chrome_style.is_tactile_hardware();
+        let eff_radius = if is_tactile { radius.min(4.0) } else { radius };
+        if active {
+            if is_tactile && !self.is_dark && active_fill == self.accent {
+                // Braun / Teenage Engineering raised light keycap with crisp Safety Orange trim
+                let bg = match status {
+                    button::Status::Hovered => Color::from_rgb8(0xFB, 0xFC, 0xFD),
+                    button::Status::Pressed => Color::from_rgb8(0xE8, 0xEA, 0xEE),
+                    _ => Color::from_rgb8(0xF6, 0xF7, 0xF9),
+                };
+                return button::Style {
+                    background: Some(Background::Color(bg)),
+                    text_color: Color::from_rgb8(0x1B, 0x1D, 0x21),
+                    border: Border {
+                        color: self.accent,
+                        width: 1.5,
+                        radius: eff_radius.into(),
+                    },
+                    shadow: Shadow::default(),
+                };
+            }
+            let bg = match status {
+                button::Status::Hovered => mix(active_fill, Color::WHITE, 0.10),
+                button::Status::Pressed => mix(active_fill, Color::BLACK, 0.12),
+                _ => active_fill,
+            };
+            button::Style {
+                background: Some(Background::Color(bg)),
+                text_color: if is_color_dark(active_fill) {
+                    Color::WHITE
+                } else {
+                    Color::from_rgb8(0x11, 0x18, 0x27)
+                },
+                border: Border {
+                    color: with_alpha(Color::WHITE, 0.28),
+                    width: 1.0,
+                    radius: eff_radius.into(),
+                },
+                shadow: Shadow::default(),
+            }
+        } else {
+            let bg = match status {
+                button::Status::Hovered => Some(Background::Color(mix(
+                    self.badge_bg,
+                    self.text_primary,
+                    if self.is_dark { 0.10 } else { 0.07 },
+                ))),
+                button::Status::Pressed => Some(Background::Color(mix(
+                    self.badge_bg,
+                    self.text_primary,
+                    if self.is_dark { 0.16 } else { 0.12 },
+                ))),
+                _ => None,
+            };
+            button::Style {
+                background: bg,
+                text_color: if matches!(status, button::Status::Hovered) {
+                    self.text_primary
+                } else {
+                    self.text_secondary
+                },
+                border: Border {
+                    color: Color::TRANSPARENT,
+                    width: 0.0,
+                    radius: eff_radius.into(),
+                },
+                shadow: Shadow::default(),
+            }
+        }
+    }
+
+    pub fn status_pill_container(&self) -> container::Style {
+        container::Style {
+            background: Some(Background::Color(self.badge_bg)),
+            text_color: Some(self.text_primary),
+            border: Border {
+                color: with_alpha(self.card_border, 0.7),
+                width: 1.0,
+                radius: 999.0.into(),
+            },
+            shadow: Shadow::default(),
+        }
+    }
+
+    pub fn status_dot_container(&self, color: Color) -> container::Style {
+        container::Style {
+            background: Some(Background::Color(color)),
+            text_color: None,
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: 999.0.into(),
+            },
+            shadow: Shadow::default(),
+        }
+    }
+
+    pub fn swatch_container(&self, color: Color) -> container::Style {
+        container::Style {
+            background: Some(Background::Color(color)),
+            text_color: None,
+            border: Border {
+                color: with_alpha(
+                    if self.is_dark {
+                        Color::WHITE
+                    } else {
+                        Color::BLACK
+                    },
+                    0.30,
+                ),
+                width: 1.0,
+                radius: 3.0.into(),
+            },
+            shadow: Shadow::default(),
+        }
+    }
+
+    pub fn count_badge_container(&self, selected: bool) -> container::Style {
+        container::Style {
+            background: Some(Background::Color(if selected {
+                with_alpha(self.accent, if self.is_dark { 0.30 } else { 0.18 })
+            } else {
+                self.badge_bg
+            })),
+            text_color: Some(if selected {
+                self.accent_vivid
+            } else {
+                self.text_secondary
+            }),
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: 8.0.into(),
             },
             shadow: Shadow::default(),
         }
     }
 
     pub fn card_container(&self) -> container::Style {
+        let border_width = if self.has_classic_bevel {
+            2.0
+        } else if matches!(
+            self.glass_material,
+            GlassMaterial::Win7Aero | GlassMaterial::Ios26LiquidGlass
+        ) {
+            1.5
+        } else {
+            1.0
+        };
+        // Use fast-path solid fill (avoiding per-pixel CPU gradient rasterization in tiny-skia
+        // across dozens of cards) while keeping crisp tactile borders.
         container::Style {
             background: Some(Background::Color(self.card)),
             text_color: Some(self.text_primary),
             border: Border {
                 color: self.card_border,
-                width: if self.has_classic_bevel { 2.0 } else { 1.0 },
+                width: border_width,
                 radius: self.card_radius.into(),
             },
-            shadow: if self.has_classic_bevel {
-                Shadow::default()
+            // Keep Shadow::default() so iced_wgpu 0.13 never hits quad-shadow layer corruption
+            // inside nested containers or multi-window scrollables.
+            shadow: Shadow::default(),
+        }
+    }
+
+    pub fn tooltip_container(&self) -> container::Style {
+        container::Style {
+            background: Some(Background::Color(if self.is_dark {
+                Color::from_rgb8(0x11, 0x16, 0x22)
             } else {
-                Shadow {
-                    color: Color::from_rgba(0.0, 0.0, 0.0, if self.is_dark { 0.22 } else { 0.08 }),
-                    offset: Vector::new(0.0, 2.0),
-                    blur_radius: 6.0,
-                }
+                Color::from_rgb8(0x1F, 0x29, 0x37)
+            })),
+            text_color: Some(Color::from_rgb8(0xF8, 0xFA, 0xFC)),
+            border: Border {
+                color: with_alpha(self.accent, 0.45),
+                width: 1.0,
+                radius: 6.0.into(),
             },
+            shadow: Shadow::default(),
         }
     }
 
@@ -208,6 +888,14 @@ impl AppearancePalette {
         }
     }
 
+    pub fn primary_button_fg(&self) -> Color {
+        if is_color_dark(self.accent) {
+            Color::WHITE
+        } else {
+            Color::from_rgb8(0x11, 0x18, 0x27)
+        }
+    }
+
     pub fn primary_button(&self, status: button::Status) -> button::Style {
         let base_bg = match status {
             button::Status::Hovered => mix(self.accent, Color::WHITE, 0.14),
@@ -215,11 +903,7 @@ impl AppearancePalette {
             button::Status::Disabled => with_alpha(self.accent, 0.45),
             button::Status::Active => self.accent,
         };
-        let fg = if is_color_dark(self.accent) {
-            Color::WHITE
-        } else {
-            Color::from_rgb8(0x11, 0x18, 0x27)
-        };
+        let fg = self.primary_button_fg();
         button::Style {
             background: Some(Background::Color(base_bg)),
             text_color: fg,
@@ -236,17 +920,26 @@ impl AppearancePalette {
     }
 
     pub fn colored_button(&self, fill: Color, status: button::Status) -> button::Style {
+        let is_disabled = matches!(status, button::Status::Disabled);
         let bg = match status {
             button::Status::Hovered => mix(fill, Color::WHITE, 0.14),
             button::Status::Pressed => mix(fill, Color::BLACK, 0.18),
-            button::Status::Disabled => with_alpha(fill, 0.4),
+            button::Status::Disabled => with_alpha(fill, if self.is_dark { 0.28 } else { 0.32 }),
             button::Status::Active => fill,
         };
         button::Style {
             background: Some(Background::Color(bg)),
-            text_color: Color::WHITE,
+            text_color: if is_disabled {
+                with_alpha(Color::WHITE, 0.65)
+            } else {
+                Color::WHITE
+            },
             border: Border {
-                color: with_alpha(Color::WHITE, 0.15),
+                color: if is_disabled {
+                    with_alpha(fill, 0.40)
+                } else {
+                    with_alpha(Color::WHITE, 0.16)
+                },
                 width: 1.0,
                 radius: self.button_radius.into(),
             },
@@ -255,31 +948,100 @@ impl AppearancePalette {
     }
 
     pub fn secondary_button(&self, selected: bool, status: button::Status) -> button::Style {
-        let base = if selected {
-            with_alpha(self.accent, if self.is_dark { 0.24 } else { 0.16 })
+        if self.chrome_style.is_tactile_hardware() {
+            // Fast-path solid anodized keycap fill with crisp 1px border & Safety Orange active trim.
+            let bg = if self.is_dark {
+                match status {
+                    button::Status::Hovered => Color::from_rgb8(0x31, 0x34, 0x3D),
+                    button::Status::Pressed => Color::from_rgb8(0x21, 0x23, 0x29),
+                    button::Status::Disabled => {
+                        with_alpha(Color::from_rgb8(0x26, 0x29, 0x30), 0.50)
+                    }
+                    button::Status::Active => Color::from_rgb8(0x2A, 0x2D, 0x35),
+                }
+            } else {
+                match status {
+                    button::Status::Hovered => Color::from_rgb8(0xF8, 0xF9, 0xFB),
+                    button::Status::Pressed => Color::from_rgb8(0xDC, 0xDE, 0xE3),
+                    button::Status::Disabled => {
+                        with_alpha(Color::from_rgb8(0xE8, 0xEA, 0xEE), 0.55)
+                    }
+                    button::Status::Active => Color::from_rgb8(0xF1, 0xF2, 0xF5),
+                }
+            };
+            return button::Style {
+                background: Some(Background::Color(bg)),
+                text_color: if selected {
+                    if self.is_dark {
+                        Color::WHITE
+                    } else {
+                        Color::from_rgb8(0x16, 0x18, 0x1C)
+                    }
+                } else {
+                    self.text_primary
+                },
+                border: Border {
+                    color: if selected {
+                        self.accent
+                    } else {
+                        self.card_border
+                    },
+                    width: if selected { 1.5 } else { 1.0 },
+                    radius: self.button_radius.into(),
+                },
+                shadow: Shadow::default(),
+            };
+        }
+        let base_surface = self.card_inner;
+        let bg = if selected {
+            match status {
+                button::Status::Hovered => mix(
+                    base_surface,
+                    self.accent,
+                    if self.is_dark { 0.34 } else { 0.24 },
+                ),
+                button::Status::Pressed => mix(
+                    base_surface,
+                    self.accent,
+                    if self.is_dark { 0.42 } else { 0.32 },
+                ),
+                button::Status::Disabled => mix(base_surface, self.accent, 0.12),
+                button::Status::Active => mix(
+                    base_surface,
+                    self.accent,
+                    if self.is_dark { 0.24 } else { 0.16 },
+                ),
+            }
         } else {
-            self.card_inner
-        };
-        let bg = match status {
-            button::Status::Hovered => mix(base, self.accent, if selected { 0.12 } else { 0.15 }),
-            button::Status::Pressed => mix(base, self.accent, 0.24),
-            button::Status::Disabled => with_alpha(base, 0.4),
-            button::Status::Active => base,
+            match status {
+                button::Status::Hovered => mix(
+                    base_surface,
+                    self.accent,
+                    if self.is_dark { 0.16 } else { 0.12 },
+                ),
+                button::Status::Pressed => mix(
+                    base_surface,
+                    self.accent,
+                    if self.is_dark { 0.26 } else { 0.20 },
+                ),
+                button::Status::Disabled => with_alpha(base_surface, 0.45),
+                button::Status::Active => base_surface,
+            }
         };
         button::Style {
             background: Some(Background::Color(bg)),
             text_color: if selected {
                 if self.is_dark {
-                    mix(self.accent, Color::WHITE, 0.55)
+                    mix(self.accent, Color::WHITE, 0.65)
                 } else {
-                    mix(self.accent, Color::BLACK, 0.25)
+                    mix(self.accent, Color::BLACK, 0.30)
                 }
             } else {
                 self.text_primary
             },
             border: Border {
                 color: if selected {
-                    with_alpha(self.accent, 0.65)
+                    with_alpha(self.accent, 0.75)
                 } else {
                     self.card_border
                 },
@@ -290,16 +1052,237 @@ impl AppearancePalette {
         }
     }
 
+    /// Subtle, high-contrast row style for download table rows so progress bars, file badges,
+    /// status pills, and muted subtitles remain crisp even when a row is both selected and hovered.
+    pub fn download_row_button(&self, selected: bool, status: button::Status) -> button::Style {
+        self.download_row_button_alt(selected, false, status)
+    }
+
+    pub fn download_row_button_alt(
+        &self,
+        selected: bool,
+        alt: bool,
+        status: button::Status,
+    ) -> button::Style {
+        let base_row = if alt {
+            mix(
+                self.window_surface,
+                self.card,
+                if self.is_dark { 0.55 } else { 0.45 },
+            )
+        } else {
+            self.window_surface
+        };
+        let bg = if selected {
+            match status {
+                button::Status::Hovered => mix(
+                    self.card,
+                    self.accent,
+                    if self.is_dark { 0.24 } else { 0.17 },
+                ),
+                button::Status::Pressed => mix(
+                    self.card,
+                    self.accent,
+                    if self.is_dark { 0.30 } else { 0.22 },
+                ),
+                _ => mix(
+                    self.card,
+                    self.accent,
+                    if self.is_dark { 0.18 } else { 0.12 },
+                ),
+            }
+        } else {
+            match status {
+                button::Status::Hovered => mix(
+                    self.card,
+                    self.accent,
+                    if self.is_dark { 0.10 } else { 0.07 },
+                ),
+                button::Status::Pressed => mix(
+                    self.card,
+                    self.accent,
+                    if self.is_dark { 0.16 } else { 0.11 },
+                ),
+                _ => base_row,
+            }
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: self.text_primary,
+            border: Border {
+                color: if selected {
+                    with_alpha(self.accent, 0.85)
+                } else if matches!(status, button::Status::Hovered) {
+                    with_alpha(self.accent, 0.38)
+                } else {
+                    with_alpha(self.divider, 0.70)
+                },
+                width: if selected { 1.25 } else { 1.0 },
+                radius: (self.button_radius * 0.85).clamp(2.0, 8.0).into(),
+            },
+            shadow: Shadow::default(),
+        }
+    }
+
+    /// Flat V1 DataGrid row style (0px corners, crisp 1px bottom hairline, deep Royal Blue
+    /// selection highlight matching original JustDownIt V1 MainWindow.xaml).
+    pub fn v1_table_row_button(&self, selected: bool, status: button::Status) -> button::Style {
+        if self.chrome_style.is_tactile_hardware() && !self.is_dark {
+            let bg = if selected {
+                match status {
+                    button::Status::Hovered => Color::from_rgb8(0xFB, 0xF7, 0xF5),
+                    button::Status::Pressed => Color::from_rgb8(0xF2, 0xE9, 0xE4),
+                    _ => Color::from_rgb8(0xF6, 0xF4, 0xF2),
+                }
+            } else {
+                match status {
+                    button::Status::Hovered => Color::from_rgb8(0xE7, 0xE8, 0xEB),
+                    button::Status::Pressed => Color::from_rgb8(0xE0, 0xDF, 0xDF),
+                    _ => self.window_surface,
+                }
+            };
+            return button::Style {
+                background: Some(Background::Color(bg)),
+                text_color: self.text_primary,
+                border: Border {
+                    color: if selected {
+                        with_alpha(self.accent, 0.45)
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                    width: if selected { 1.0 } else { 0.0 },
+                    radius: 0.0.into(),
+                },
+                shadow: Shadow::default(),
+            };
+        }
+        let bg = if selected {
+            match status {
+                button::Status::Hovered => mix(
+                    self.card,
+                    self.accent,
+                    if self.is_dark { 0.30 } else { 0.20 },
+                ),
+                button::Status::Pressed => mix(
+                    self.card,
+                    self.accent,
+                    if self.is_dark { 0.36 } else { 0.25 },
+                ),
+                _ => mix(
+                    self.window_surface,
+                    self.accent,
+                    if self.is_dark { 0.26 } else { 0.16 },
+                ),
+            }
+        } else {
+            match status {
+                button::Status::Hovered => mix(
+                    self.window_surface,
+                    self.text_primary,
+                    if self.is_dark { 0.05 } else { 0.04 },
+                ),
+                button::Status::Pressed => mix(
+                    self.window_surface,
+                    self.accent,
+                    if self.is_dark { 0.14 } else { 0.10 },
+                ),
+                _ => self.window_surface,
+            }
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: self.text_primary,
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: 0.0.into(),
+            },
+            shadow: Shadow::default(),
+        }
+    }
+
+    /// Clean underline-style tab button matching V1's Inspector TabControl.
+    pub fn v1_inspector_tab_button(&self, selected: bool, status: button::Status) -> button::Style {
+        let hovered = matches!(status, button::Status::Hovered);
+        let bg = if selected {
+            Some(Background::Color(mix(
+                self.sidebar_bg,
+                self.card,
+                if self.is_dark { 0.85 } else { 0.90 },
+            )))
+        } else if hovered {
+            Some(Background::Color(with_alpha(self.text_primary, 0.05)))
+        } else {
+            None
+        };
+        button::Style {
+            background: bg,
+            text_color: if selected || hovered {
+                self.text_primary
+            } else {
+                self.text_secondary
+            },
+            border: Border {
+                color: if selected {
+                    self.card_border
+                } else {
+                    Color::TRANSPARENT
+                },
+                width: if selected { 1.0 } else { 0.0 },
+                radius: Border {
+                    radius: iced::border::Radius {
+                        top_left: 6.0,
+                        top_right: 6.0,
+                        bottom_right: 0.0,
+                        bottom_left: 0.0,
+                    },
+                    ..Border::default()
+                }
+                .radius,
+            },
+            shadow: Shadow::default(),
+        }
+    }
+
+    /// Slim centered pull-handle pill under the inline Dynamic Segments tray.
+    pub fn v1_tray_handle_button(&self, status: button::Status) -> button::Style {
+        let hovered = matches!(status, button::Status::Hovered);
+        button::Style {
+            background: Some(Background::Color(if hovered {
+                mix(self.badge_bg, self.accent, 0.22)
+            } else {
+                self.badge_bg
+            })),
+            text_color: if hovered {
+                self.text_primary
+            } else {
+                self.text_secondary
+            },
+            border: Border {
+                color: if hovered {
+                    with_alpha(self.accent, 0.65)
+                } else {
+                    self.card_border
+                },
+                width: 1.0,
+                radius: 999.0.into(),
+            },
+            shadow: Shadow::default(),
+        }
+    }
+
     pub fn sidebar_item_button(&self, selected: bool, status: button::Status) -> button::Style {
         let bg = if selected {
-            Some(Background::Color(with_alpha(
+            Some(Background::Color(mix(
+                self.panel,
                 self.accent,
                 if self.is_dark { 0.24 } else { 0.16 },
             )))
         } else if matches!(status, button::Status::Hovered) {
-            Some(Background::Color(with_alpha(
+            Some(Background::Color(mix(
+                self.panel,
                 self.text_primary,
-                if self.is_dark { 0.08 } else { 0.06 },
+                if self.is_dark { 0.09 } else { 0.06 },
             )))
         } else {
             None
@@ -329,16 +1312,30 @@ impl AppearancePalette {
     }
 
     pub fn text_input_style(&self, status: text_input::Status) -> text_input::Style {
+        let is_tactile = self.chrome_style.is_tactile_hardware();
         let border_color = match status {
             text_input::Status::Focused => self.accent,
             text_input::Status::Hovered => with_alpha(self.accent, 0.55),
             _ => self.card_border,
         };
+        let bg = if is_tactile {
+            if self.is_dark {
+                Color::from_rgb8(0x16, 0x18, 0x1C)
+            } else {
+                Color::from_rgb8(0xCF, 0xD2, 0xD7)
+            }
+        } else {
+            self.card_inner
+        };
         text_input::Style {
-            background: Background::Color(self.card_inner),
+            background: Background::Color(bg),
             border: Border {
                 color: border_color,
-                width: 1.0,
+                width: if is_tactile && matches!(status, text_input::Status::Focused) {
+                    1.5
+                } else {
+                    1.0
+                },
                 radius: self.button_radius.into(),
             },
             icon: self.text_muted,
@@ -349,13 +1346,24 @@ impl AppearancePalette {
     }
 
     pub fn progress_bar_style(&self) -> progress_bar::Style {
+        let track = if self.chrome_style.is_tactile_hardware() {
+            if self.is_dark {
+                Color::from_rgb8(0x13, 0x15, 0x19)
+            } else {
+                Color::from_rgb8(0xBC, 0xBF, 0xC6)
+            }
+        } else if self.is_dark {
+            mix(self.window_surface, Color::BLACK, 0.25)
+        } else {
+            mix(self.window_surface, Color::BLACK, 0.10)
+        };
         progress_bar::Style {
-            background: Background::Color(self.card_inner),
+            background: Background::Color(track),
             bar: Background::Color(self.progress_fill),
             border: Border {
-                color: self.card_border,
-                width: 0.0,
-                radius: (self.button_radius * 0.5).max(0.0).into(),
+                color: with_alpha(self.card_border, 0.75),
+                width: 0.75,
+                radius: (self.button_radius * 0.5).max(2.0).into(),
             },
         }
     }
@@ -398,6 +1406,50 @@ impl AppearancePalette {
         }
     }
 
+    pub fn pick_list_style(&self, status: pick_list::Status) -> pick_list::Style {
+        let hovered = matches!(
+            status,
+            pick_list::Status::Hovered | pick_list::Status::Opened
+        );
+        pick_list::Style {
+            text_color: self.text_primary,
+            placeholder_color: self.text_muted,
+            handle_color: if hovered {
+                self.accent
+            } else {
+                self.text_secondary
+            },
+            background: Background::Color(if hovered {
+                mix(self.card_inner, self.accent, 0.10)
+            } else {
+                self.card_inner
+            }),
+            border: Border {
+                color: if hovered {
+                    self.accent
+                } else {
+                    self.card_border
+                },
+                width: 1.0,
+                radius: self.button_radius.into(),
+            },
+        }
+    }
+
+    pub fn pick_list_menu_style(&self) -> overlay::menu::Style {
+        overlay::menu::Style {
+            background: Background::Color(self.card),
+            border: Border {
+                color: self.card_border,
+                width: 1.0,
+                radius: self.button_radius.into(),
+            },
+            text_color: self.text_primary,
+            selected_text_color: self.primary_button_fg(),
+            selected_background: Background::Color(self.accent),
+        }
+    }
+
     pub fn scrollable_style(&self, status: scrollable::Status) -> scrollable::Style {
         let hovered = matches!(
             status,
@@ -431,24 +1483,24 @@ pub const BUILT_IN_PRESETS: &[ThemePresetDefinition] = &[
         display_name: "Windows 11 — Fluent",
         description: "Modern balanced Windows 11 interface with Royal Blue accent",
         recommended_mode: "Dark",
-        dark_surface_hex: "#1B1D22",
-        dark_panel_hex: "#22252C",
-        dark_card_hex: "#2A2D35",
-        dark_card_inner_hex: "#33373F",
+        dark_surface_hex: "#151B27",
+        dark_panel_hex: "#121722",
+        dark_card_hex: "#1A2232",
+        dark_card_inner_hex: "#212B3E",
         light_surface_hex: "#F3F4F7",
         light_panel_hex: "#FAFAFC",
         light_card_hex: "#FFFFFF",
         light_card_inner_hex: "#F2F4F8",
         accent_hex: "#2563EB",
-        progress_hex: "#38BDF8",
-        card_corner_radius: 10.0,
-        button_corner_radius: 8.0,
+        progress_hex: "#3B82F6",
+        card_corner_radius: 8.0,
+        button_corner_radius: 6.0,
         recommended_backdrop: "None",
         category: "OS Skin",
         chrome_style: OsChromeStyle::Fluent,
-        recommended_font: "Segoe UI",
-        dark_title_bar_start_hex: "#1B1D22",
-        dark_title_bar_end_hex: "#1B1D22",
+        recommended_font: "Arial",
+        dark_title_bar_start_hex: "#0D111A",
+        dark_title_bar_end_hex: "#0D111A",
         light_title_bar_start_hex: "#F3F4F7",
         light_title_bar_end_hex: "#F3F4F7",
         title_bar_text_dark_hex: "#F3F6FC",
@@ -473,7 +1525,7 @@ pub const BUILT_IN_PRESETS: &[ThemePresetDefinition] = &[
         progress_hex: "#0099BC",
         card_corner_radius: 2.0,
         button_corner_radius: 2.0,
-        recommended_backdrop: "Acrylic",
+        recommended_backdrop: "Win10Acrylic",
         category: "OS Skin",
         chrome_style: OsChromeStyle::Win10Fluent,
         recommended_font: "Segoe UI",
@@ -593,7 +1645,7 @@ pub const BUILT_IN_PRESETS: &[ThemePresetDefinition] = &[
         progress_hex: "#06B025",
         card_corner_radius: 5.0,
         button_corner_radius: 3.0,
-        recommended_backdrop: "Acrylic",
+        recommended_backdrop: "Win7Aero",
         category: "OS Skin",
         chrome_style: OsChromeStyle::Win7Aero,
         recommended_font: "Segoe UI",
@@ -671,19 +1723,19 @@ pub const BUILT_IN_PRESETS: &[ThemePresetDefinition] = &[
         display_name: "macOS — Aqua / Sonoma",
         description: "Left Red/Yellow/Green traffic lights, centered title & soft Apple rounding",
         recommended_mode: "Light",
-        dark_surface_hex: "#1E1E1F",
-        dark_panel_hex: "#262628",
-        dark_card_hex: "#2D2D30",
-        dark_card_inner_hex: "#38383C",
-        light_surface_hex: "#F5F5F7",
-        light_panel_hex: "#ECECEF",
+        dark_surface_hex: "#1C1C1E",
+        dark_panel_hex: "#242426",
+        dark_card_hex: "#2C2C2E",
+        dark_card_inner_hex: "#363638",
+        light_surface_hex: "#F2F2F7",
+        light_panel_hex: "#EBEBF0",
         light_card_hex: "#FFFFFF",
         light_card_inner_hex: "#E5E5EA",
         accent_hex: "#007AFF",
         progress_hex: "#0A84FF",
-        card_corner_radius: 12.0,
-        button_corner_radius: 8.0,
-        recommended_backdrop: "Acrylic",
+        card_corner_radius: 14.0,
+        button_corner_radius: 9.0,
+        recommended_backdrop: "MacOsTahoeGlass",
         category: "OS Skin",
         chrome_style: OsChromeStyle::MacOsAqua,
         recommended_font: "SF Pro",
@@ -728,32 +1780,32 @@ pub const BUILT_IN_PRESETS: &[ThemePresetDefinition] = &[
     },
     ThemePresetDefinition {
         id: "AppleLiquidGlass",
-        display_name: "Apple — Liquid Glass (macOS 26)",
+        display_name: "Apple — Liquid Glass (iOS 26 / macOS 26)",
         description:
-            "Translucent liquid glass aesthetic with specular border & left traffic lights",
+            "Apple HIG two-layer Liquid Glass: translucent controls/sidebar over crisp elevated content",
         recommended_mode: "Light",
-        dark_surface_hex: "#141822",
-        dark_panel_hex: "#1C2230",
-        dark_card_hex: "#242C3D",
-        dark_card_inner_hex: "#2E384D",
-        light_surface_hex: "#EAF0F8",
-        light_panel_hex: "#F4F7FC",
+        dark_surface_hex: "#000000",
+        dark_panel_hex: "#1E1E20",
+        dark_card_hex: "#1C1C1E",
+        dark_card_inner_hex: "#2C2C2E",
+        light_surface_hex: "#F2F2F7",
+        light_panel_hex: "#FFFFFF",
         light_card_hex: "#FFFFFF",
-        light_card_inner_hex: "#E9EFF7",
+        light_card_inner_hex: "#F2F2F7",
         accent_hex: "#007AFF",
-        progress_hex: "#38BDF8",
-        card_corner_radius: 16.0,
+        progress_hex: "#34C759",
+        card_corner_radius: 18.0,
         button_corner_radius: 12.0,
-        recommended_backdrop: "Acrylic",
+        recommended_backdrop: "Ios26LiquidGlass",
         category: "OS Skin",
         chrome_style: OsChromeStyle::AppleLiquidGlass,
-        recommended_font: "SF Pro",
-        dark_title_bar_start_hex: "#242B3A",
-        dark_title_bar_end_hex: "#181D29",
-        light_title_bar_start_hex: "#F8FAFE",
-        light_title_bar_end_hex: "#E7EEF8",
-        title_bar_text_dark_hex: "#F5F7FA",
-        title_bar_text_light_hex: "#1D1D1F",
+        recommended_font: "Arial",
+        dark_title_bar_start_hex: "#222224",
+        dark_title_bar_end_hex: "#1A1A1C",
+        light_title_bar_start_hex: "#FFFFFF",
+        light_title_bar_end_hex: "#F5F5F7",
+        title_bar_text_dark_hex: "#FFFFFF",
+        title_bar_text_light_hex: "#000000",
         has_gloss_highlight: true,
         has_classic_bevel: false,
     },
@@ -877,7 +1929,38 @@ pub const BUILT_IN_PRESETS: &[ThemePresetDefinition] = &[
         has_gloss_highlight: false,
         has_classic_bevel: false,
     },
-    // ==================== 10 CURATED MODERN & DEVELOPER STYLES ====================
+    // ==================== 11 CURATED MODERN & DEVELOPER STYLES ====================
+    ThemePresetDefinition {
+        id: "BraunTactile",
+        display_name: "Braun / TE — Tactile Studio",
+        description:
+            "Industrial hardware UI (Dieter Rams / Teenage Engineering): anodized aluminum, recessed LCD wells & Safety Orange",
+        recommended_mode: "Light",
+        dark_surface_hex: "#1A1B1E",
+        dark_panel_hex: "#141518",
+        dark_card_hex: "#23252A",
+        dark_card_inner_hex: "#2B2E35",
+        light_surface_hex: "#DCDDE0",
+        light_panel_hex: "#D2D4D8",
+        light_card_hex: "#F1F2F4",
+        light_card_inner_hex: "#C7C9CE",
+        accent_hex: "#F05819",
+        progress_hex: "#EA580C",
+        card_corner_radius: 6.0,
+        button_corner_radius: 4.0,
+        recommended_backdrop: "None",
+        category: "Style",
+        chrome_style: OsChromeStyle::BraunTactile,
+        recommended_font: "Arial",
+        dark_title_bar_start_hex: "#17181B",
+        dark_title_bar_end_hex: "#141518",
+        light_title_bar_start_hex: "#D5D7DB",
+        light_title_bar_end_hex: "#CECFD4",
+        title_bar_text_dark_hex: "#F1F2F4",
+        title_bar_text_light_hex: "#1C1E22",
+        has_gloss_highlight: false,
+        has_classic_bevel: false,
+    },
     ThemePresetDefinition {
         id: "Emerald",
         display_name: "Emerald",
@@ -1197,7 +2280,7 @@ impl AppearancePaletteBuilder {
 
     pub fn from_settings(settings: &PortableSettings) -> AppearancePalette {
         let is_dark = !settings.theme.eq_ignore_ascii_case("Light");
-        Self::build(
+        let mut p = Self::build(
             is_dark,
             Some(settings.accent_color_hex.as_str()),
             settings.window_opacity,
@@ -1211,7 +2294,15 @@ impl AppearancePaletteBuilder {
             Some(settings.custom_progress_color_hex.as_str()),
             settings.card_corner_radius as f32,
             settings.button_corner_radius as f32,
-        )
+        );
+        p.card_padding = (settings.card_padding as f32).clamp(8.0, 24.0);
+        p.card_max_width = (settings.card_max_width as f32).clamp(640.0, 1600.0);
+        p.sidebar_width = (settings.sidebar_width as f32).clamp(180.0, 340.0);
+        p.settings_nav_width = (settings.settings_nav_width as f32).clamp(170.0, 320.0);
+        p.tab_padding_x = (settings.tab_padding_x as f32).clamp(6.0, 28.0);
+        p.font_scale = ((settings.base_font_size as f32) / 13.0).clamp(0.84, 1.38);
+        p.font_family = resolve_font_family(&settings.font_family_name);
+        p
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1233,13 +2324,17 @@ impl AppearancePaletteBuilder {
         let preset = Self::resolve_preset(theme_preset);
         let is_high_contrast = preset.id.eq_ignore_ascii_case("HighContrast");
         let is_classic_os = preset.chrome_style.is_classic_os();
-        let is_liquid_glass = preset.chrome_style == OsChromeStyle::AppleLiquidGlass;
+        let is_tactile = preset.chrome_style.is_tactile_hardware();
+        let glass_material = GlassMaterial::from_id(backdrop_type);
+        let is_liquid_glass = glass_material == GlassMaterial::Ios26LiquidGlass
+            || preset.chrome_style == OsChromeStyle::AppleLiquidGlass;
+        let is_win7_aero = glass_material == GlassMaterial::Win7Aero;
+        let is_win10_acrylic = glass_material == GlassMaterial::Win10Acrylic;
+        let is_macos_glass = glass_material == GlassMaterial::MacOsTahoeGlass;
 
-        let solid = window_opacity >= 0.995;
-        let has_backdrop = backdrop_type
-            .map(str::trim)
-            .is_some_and(|b| !b.is_empty() && !b.eq_ignore_ascii_case("None"));
-        let blur_factor = if has_backdrop && !solid {
+        let solid = window_opacity >= 0.995 && glass_material == GlassMaterial::Solid;
+        let has_backdrop = glass_material != GlassMaterial::Solid;
+        let blur_factor = if has_backdrop {
             (backdrop_blur_strength.clamp(0, 100) as f32) / 100.0
         } else {
             0.0
@@ -1247,7 +2342,7 @@ impl AppearancePaletteBuilder {
 
         let o = window_opacity.clamp(0.30, 1.0) as f32;
         let card_alpha = card_opacity.clamp(0.40, 1.0) as f32;
-        let tint = if is_classic_os {
+        let tint = if is_classic_os || is_tactile {
             0.0
         } else {
             card_tint_strength.clamp(0.0, 0.40) as f32
@@ -1314,66 +2409,127 @@ impl AppearancePaletteBuilder {
             }
         });
 
-        let frost_color = if is_dark {
-            Color::from_rgb8(0x2D, 0x34, 0x42)
-        } else {
-            Color::WHITE
+        let frost_color = match (glass_material, is_dark) {
+            (GlassMaterial::Win7Aero, true) => Color::from_rgb8(0x28, 0x52, 0x7A),
+            (GlassMaterial::Win7Aero, false) => Color::from_rgb8(0xD6, 0xEC, 0xFF),
+            (GlassMaterial::Win10Acrylic, true) => Color::from_rgb8(0x2A, 0x2F, 0x38),
+            (GlassMaterial::Win10Acrylic, false) => Color::from_rgb8(0xF4, 0xF6, 0xFA),
+            (GlassMaterial::Ios26LiquidGlass, true) => Color::from_rgb8(0x36, 0x45, 0x62),
+            (GlassMaterial::Ios26LiquidGlass, false) => Color::from_rgb8(0xF6, 0xFA, 0xFF),
+            (GlassMaterial::MacOsTahoeGlass, true) => Color::from_rgb8(0x32, 0x38, 0x46),
+            (GlassMaterial::MacOsTahoeGlass, false) => Color::from_rgb8(0xF7, 0xF8, 0xFC),
+            (GlassMaterial::Solid, true) => Color::from_rgb8(0x2D, 0x34, 0x42),
+            (GlassMaterial::Solid, false) => Color::WHITE,
         };
-        let mut surface_rgb = if is_high_contrast || is_classic_os {
+        let mut surface_rgb = if is_high_contrast || is_classic_os || is_tactile {
             base_surface
         } else {
             mix(base_surface, accent, 0.035)
         };
         if blur_factor > 0.0 {
-            surface_rgb = mix(surface_rgb, frost_color, blur_factor * 0.16);
+            let frost_mix = match glass_material {
+                GlassMaterial::Win7Aero => blur_factor * 0.28,
+                GlassMaterial::Ios26LiquidGlass => blur_factor * 0.24,
+                GlassMaterial::MacOsTahoeGlass => blur_factor * 0.20,
+                GlassMaterial::Win10Acrylic => blur_factor * 0.18,
+                GlassMaterial::Solid => blur_factor * 0.14,
+            };
+            surface_rgb = mix(surface_rgb, frost_color, frost_mix.min(0.42));
         }
 
-        let surface_alpha = if solid { 1.0 } else { o };
-        let panel_alpha = if solid {
-            if is_liquid_glass {
-                0.90
-            } else {
-                1.0
-            }
+        let surface_alpha = if solid {
+            1.0
         } else if is_liquid_glass {
-            (o * 0.48).clamp(0.24, 0.62)
+            // Apple HIG two-layer model: outer window lets DWM blur breathe underneath,
+            // while content cards remain elevated and crisp.
+            (o * 0.72).clamp(0.42, 0.88)
+        } else if is_macos_glass {
+            (o * 0.78).clamp(0.48, 0.90)
+        } else if is_win7_aero {
+            (o * 0.74).clamp(0.45, 0.88)
+        } else if is_win10_acrylic {
+            (o * 0.78).clamp(0.50, 0.90)
         } else {
-            (o * 0.30).clamp(0.08, 0.45)
+            o.clamp(0.55, 1.0)
         };
-        let effective_card_alpha = if is_liquid_glass && !solid {
-            card_alpha.clamp(0.56, 0.88)
+        let panel_alpha = if solid {
+            1.0
+        } else if is_liquid_glass {
+            // Functional layer (sidebar/toolbar/titlebar) = true Liquid Glass (~55% per apple-design-skill)
+            (o * 0.62).clamp(0.36, 0.74)
+        } else if is_macos_glass {
+            (o * 0.70).clamp(0.42, 0.82)
+        } else if is_win7_aero {
+            (o * 0.66).clamp(0.40, 0.80)
+        } else if is_win10_acrylic {
+            (o * 0.70).clamp(0.44, 0.84)
+        } else {
+            (o * 0.82).clamp(0.52, 0.94)
+        };
+        let effective_card_alpha = if solid {
+            card_alpha
+        } else if is_liquid_glass || is_macos_glass {
+            // Apple HIG rule: Content layer stays clean & legible (never muddy glass-on-glass)
+            card_alpha.clamp(0.76, 0.98)
+        } else if has_backdrop {
+            card_alpha.clamp(0.68, 0.95)
         } else {
             card_alpha
         };
 
+        let glass_card_base = if has_backdrop && !is_high_contrast && !is_classic_os {
+            mix(base_card, frost_color, (blur_factor * 0.22).min(0.28))
+        } else {
+            base_card
+        };
+        let glass_inner_base = if has_backdrop && !is_high_contrast && !is_classic_os {
+            mix(base_inner, frost_color, (blur_factor * 0.18).min(0.24))
+        } else {
+            base_inner
+        };
+
         let window_surface = with_alpha(surface_rgb, surface_alpha);
         let panel = with_alpha(
-            if is_high_contrast || is_classic_os {
+            if is_high_contrast || is_classic_os || is_tactile {
                 base_panel
             } else {
-                mix(base_panel, accent, tint * 0.45)
+                mix(
+                    base_panel,
+                    if has_backdrop { frost_color } else { accent },
+                    if has_backdrop {
+                        (blur_factor * 0.16).min(0.22)
+                    } else {
+                        tint * 0.45
+                    },
+                )
             },
             panel_alpha,
         );
         let card = with_alpha(
-            if is_high_contrast || is_classic_os {
-                base_card
+            if is_high_contrast || is_classic_os || is_tactile {
+                glass_card_base
             } else {
-                mix(base_card, accent, tint)
+                mix(glass_card_base, accent, tint)
             },
             effective_card_alpha,
         );
         let card_inner = with_alpha(
-            if is_high_contrast || is_classic_os {
-                base_inner
+            if is_high_contrast || is_classic_os || is_tactile {
+                glass_inner_base
             } else {
-                mix(base_inner, accent, (tint * 1.4).min(0.5))
+                mix(glass_inner_base, accent, (tint * 1.4).min(0.5))
             },
-            effective_card_alpha.max(0.45),
+            effective_card_alpha.max(0.56),
         );
 
         let card_border = if is_high_contrast {
             with_alpha(if is_dark { Color::WHITE } else { Color::BLACK }, 0.72)
+        } else if is_tactile {
+            if is_dark {
+                Color::from_rgb8(0x34, 0x38, 0x41)
+            } else {
+                Color::from_rgb8(0xB4, 0xB7, 0xBE)
+            }
         } else if preset.has_classic_bevel {
             if is_dark {
                 Color::from_rgb8(0x52, 0x58, 0x62)
@@ -1381,7 +2537,22 @@ impl AppearancePaletteBuilder {
                 Color::from_rgb8(0x80, 0x80, 0x80)
             }
         } else if is_liquid_glass {
-            with_alpha(Color::WHITE, if is_dark { 0.22 } else { 0.72 })
+            with_alpha(
+                mix(Color::WHITE, accent, 0.12),
+                if is_dark { 0.34 } else { 0.86 },
+            )
+        } else if is_win7_aero {
+            with_alpha(
+                Color::from_rgb8(0xBF, 0xE2, 0xFF),
+                if is_dark { 0.40 } else { 0.82 },
+            )
+        } else if is_macos_glass {
+            with_alpha(Color::WHITE, if is_dark { 0.24 } else { 0.70 })
+        } else if is_win10_acrylic {
+            with_alpha(
+                if is_dark { Color::WHITE } else { Color::BLACK },
+                if is_dark { 0.20 } else { 0.16 },
+            )
         } else {
             with_alpha(
                 mix(
@@ -1393,23 +2564,65 @@ impl AppearancePaletteBuilder {
             )
         };
 
-        let title_bar_start = parse_hex(if is_dark {
+        let title_bar_start_raw = parse_hex(if is_dark {
             preset.dark_title_bar_start_hex
         } else {
             preset.light_title_bar_start_hex
         });
-        let title_bar_end = parse_hex(if is_dark {
+        let title_bar_end_raw = parse_hex(if is_dark {
             preset.dark_title_bar_end_hex
         } else {
             preset.light_title_bar_end_hex
         });
+        let title_alpha = if solid {
+            1.0
+        } else if is_liquid_glass {
+            (o * 0.60).clamp(0.38, 0.74)
+        } else if is_win7_aero {
+            (o * 0.68).clamp(0.45, 0.82)
+        } else if is_macos_glass || is_win10_acrylic {
+            (o * 0.72).clamp(0.48, 0.86)
+        } else {
+            1.0
+        };
+        let title_bar_start = with_alpha(title_bar_start_raw, title_alpha);
+        let title_bar_end = with_alpha(title_bar_end_raw, title_alpha);
         let title_bar_text = parse_hex(if is_dark {
             preset.title_bar_text_dark_hex
         } else {
             preset.title_bar_text_light_hex
         });
 
-        let (text_primary, text_secondary, text_muted) = if is_dark {
+        let (text_primary, text_secondary, text_muted) = if is_tactile {
+            if is_dark {
+                (
+                    Color::from_rgb8(0xF1, 0xF2, 0xF5),
+                    Color::from_rgb8(0xAA, 0xB0, 0xBC),
+                    Color::from_rgb8(0x76, 0x7C, 0x88),
+                )
+            } else {
+                (
+                    Color::from_rgb8(0x1C, 0x1E, 0x22),
+                    Color::from_rgb8(0x4E, 0x52, 0x5B),
+                    Color::from_rgb8(0x76, 0x7B, 0x85),
+                )
+            }
+        } else if is_liquid_glass || is_macos_glass {
+            // Calibrated to dickwu/apple-design-skill semantic label tokens (WCAG >= 4.5:1)
+            if is_dark {
+                (
+                    Color::WHITE,
+                    Color::from_rgba8(0xEB, 0xEB, 0xF5, 0.74),
+                    Color::from_rgba8(0xEB, 0xEB, 0xF5, 0.56),
+                )
+            } else {
+                (
+                    Color::BLACK,
+                    Color::from_rgba8(0x3C, 0x3C, 0x43, 0.76),
+                    Color::from_rgba8(0x3C, 0x3C, 0x43, 0.60),
+                )
+            }
+        } else if is_dark {
             (
                 Color::from_rgb8(0xF3, 0xF6, 0xFC),
                 Color::from_rgb8(0xB4, 0xBE, 0xCE),
@@ -1423,14 +2636,94 @@ impl AppearancePaletteBuilder {
             )
         };
 
+        let (apple_success, apple_warning, apple_danger) = if is_tactile {
+            if is_dark {
+                (
+                    Color::from_rgb8(0x34, 0xC7, 0x59),
+                    Color::from_rgb8(0xF5, 0x9E, 0x0B),
+                    Color::from_rgb8(0xEF, 0x44, 0x44),
+                )
+            } else {
+                (
+                    Color::from_rgb8(0x23, 0x86, 0x52),
+                    Color::from_rgb8(0xD9, 0x77, 0x06),
+                    Color::from_rgb8(0xDC, 0x26, 0x26),
+                )
+            }
+        } else if is_liquid_glass || is_macos_glass {
+            if is_dark {
+                (
+                    Color::from_rgb8(0x30, 0xD1, 0x58),
+                    Color::from_rgb8(0xFF, 0x9F, 0x0A),
+                    Color::from_rgb8(0xFF, 0x45, 0x3A),
+                )
+            } else {
+                (
+                    Color::from_rgb8(0x34, 0xC7, 0x59),
+                    Color::from_rgb8(0xFF, 0x95, 0x00),
+                    Color::from_rgb8(0xFF, 0x3B, 0x30),
+                )
+            }
+        } else {
+            (
+                Color::from_rgb8(0x22, 0xC5, 0x5E),
+                Color::from_rgb8(0xF5, 0x9E, 0x0B),
+                Color::from_rgb8(0xEF, 0x44, 0x44),
+            )
+        };
+
+        let sidebar_bg = panel;
+        let toolbar_bg = with_alpha(
+            if is_tactile {
+                panel
+            } else {
+                mix(panel, card, if is_dark { 0.42 } else { 0.25 })
+            },
+            panel_alpha,
+        );
+        let graph_bg = if is_tactile {
+            if is_dark {
+                Color::from_rgb8(0x12, 0x13, 0x16)
+            } else {
+                Color::from_rgb8(0xC9, 0xCB, 0xD0)
+            }
+        } else if is_dark {
+            mix(window_surface, Color::BLACK, 0.14)
+        } else {
+            mix(window_surface, Color::BLACK, 0.04)
+        };
+        let badge_bg = if is_tactile {
+            if is_dark {
+                Color::from_rgb8(0x28, 0x2B, 0x32)
+            } else {
+                Color::from_rgb8(0xCB, 0xCE, 0xD4)
+            }
+        } else if is_dark {
+            mix(card, card_inner, 0.55)
+        } else {
+            mix(card_inner, Color::BLACK, 0.04)
+        };
+        let divider = with_alpha(card_border, if is_dark { 0.72 } else { 0.85 });
+        let accent_vivid = if is_dark {
+            mix(progress_fill, Color::WHITE, 0.14)
+        } else {
+            accent
+        };
+
         AppearancePalette {
             is_dark,
             window_surface,
+            sidebar_bg,
+            toolbar_bg,
             panel,
             card,
             card_inner,
+            graph_bg,
+            badge_bg,
             card_border,
+            divider,
             accent,
+            accent_vivid,
             progress_fill,
             title_bar_start,
             title_bar_end,
@@ -1438,13 +2731,21 @@ impl AppearancePaletteBuilder {
             text_primary,
             text_secondary,
             text_muted,
-            success: Color::from_rgb8(0x22, 0xC5, 0x5E),
-            warning: Color::from_rgb8(0xF5, 0x9E, 0x0B),
-            danger: Color::from_rgb8(0xEF, 0x44, 0x44),
+            success: apple_success,
+            warning: apple_warning,
+            danger: apple_danger,
             card_radius: card_radius.clamp(0.0, 24.0),
             button_radius: button_radius.clamp(0.0, 20.0),
+            card_padding: 14.0,
+            card_max_width: 980.0,
+            sidebar_width: 236.0,
+            settings_nav_width: 226.0,
+            tab_padding_x: 12.0,
+            font_scale: 1.0,
+            font_family: "Arial",
+            glass_material,
             chrome_style: preset.chrome_style,
-            has_gloss_highlight: preset.has_gloss_highlight,
+            has_gloss_highlight: preset.has_gloss_highlight || is_win7_aero || is_liquid_glass,
             has_classic_bevel: preset.has_classic_bevel,
         }
     }

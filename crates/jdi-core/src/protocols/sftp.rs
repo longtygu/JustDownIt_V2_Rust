@@ -2,6 +2,7 @@ use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use russh::client;
@@ -16,6 +17,10 @@ use crate::engine::zero_merge_writer::ZeroMergeFileWriter;
 use crate::models::ProbeResult;
 use crate::text::sanitize_filename;
 use crate::{CoreError, Result};
+
+const SFTP_OP_TIMEOUT: Duration = Duration::from_secs(30);
+const SFTP_READ_TIMEOUT: Duration = Duration::from_secs(15);
+const SFTP_MAX_CONSECUTIVE_READ_TIMEOUTS: u32 = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SftpTarget {
@@ -127,29 +132,48 @@ impl SftpProtocolHandler {
             host: target.host.clone(),
             port: target.port,
         };
-        let mut handle = client::connect(config, (target.host.as_str(), target.port), handler)
-            .await
-            .map_err(|e| CoreError::Http {
-                status: None,
-                message: format!("SSH connect failed: {e}"),
-            })?;
+        let mut handle = tokio::time::timeout(
+            SFTP_OP_TIMEOUT,
+            client::connect(config, (target.host.as_str(), target.port), handler),
+        )
+        .await
+        .map_err(|_| CoreError::Http {
+            status: None,
+            message: format!("SSH connect timed out after {}s", SFTP_OP_TIMEOUT.as_secs()),
+        })?
+        .map_err(|e| CoreError::Http {
+            status: None,
+            message: format!("SSH connect failed: {e}"),
+        })?;
 
         let authenticated = if let Some(key_path) = ssh_key_path {
-            let key_pair = russh::keys::load_secret_key(key_path, ssh_key_passphrase)
-                .map_err(|e| CoreError::Security(format!("failed to load SSH key: {e}")))?;
-            handle
-                .authenticate_publickey(
+            let key_path_owned = key_path.to_path_buf();
+            let passphrase_owned = ssh_key_passphrase.map(ToOwned::to_owned);
+            let key_pair = tokio::task::spawn_blocking(move || {
+                russh::keys::load_secret_key(&key_path_owned, passphrase_owned.as_deref())
+            })
+            .await
+            .map_err(|e| CoreError::Security(format!("SSH key loader failed: {e}")))?
+            .map_err(|e| CoreError::Security(format!("failed to load SSH key: {e}")))?;
+            tokio::time::timeout(
+                SFTP_OP_TIMEOUT,
+                handle.authenticate_publickey(
                     &target.username,
                     PrivateKeyWithHashAlg::new(Arc::new(key_pair), None)
                         .map_err(|e| CoreError::Security(format!("invalid SSH key: {e}")))?,
-                )
-                .await
-                .map_err(|e| CoreError::Security(format!("SSH pubkey auth failed: {e}")))?
+                ),
+            )
+            .await
+            .map_err(|_| CoreError::Security("SSH pubkey auth timed out".into()))?
+            .map_err(|e| CoreError::Security(format!("SSH pubkey auth failed: {e}")))?
         } else if let Some(pw) = target.password.as_deref() {
-            handle
-                .authenticate_password(&target.username, pw)
-                .await
-                .map_err(|e| CoreError::Security(format!("SSH password auth failed: {e}")))?
+            tokio::time::timeout(
+                SFTP_OP_TIMEOUT,
+                handle.authenticate_password(&target.username, pw),
+            )
+            .await
+            .map_err(|_| CoreError::Security("SSH password auth timed out".into()))?
+            .map_err(|e| CoreError::Security(format!("SSH password auth failed: {e}")))?
         } else {
             false
         };
@@ -163,23 +187,33 @@ impl SftpProtocolHandler {
             ));
         }
 
-        let channel = handle
-            .channel_open_session()
+        let channel = tokio::time::timeout(SFTP_OP_TIMEOUT, handle.channel_open_session())
             .await
+            .map_err(|_| CoreError::Http {
+                status: None,
+                message: "SSH channel open timed out".into(),
+            })?
             .map_err(|e| CoreError::Http {
                 status: None,
                 message: format!("SSH channel open failed: {e}"),
             })?;
-        channel
-            .request_subsystem(true, "sftp")
+        tokio::time::timeout(SFTP_OP_TIMEOUT, channel.request_subsystem(true, "sftp"))
             .await
+            .map_err(|_| CoreError::Http {
+                status: None,
+                message: "SFTP subsystem request timed out".into(),
+            })?
             .map_err(|e| CoreError::Http {
                 status: None,
                 message: format!("SFTP subsystem request failed: {e}"),
             })?;
 
-        let sftp = SftpSession::new(channel.into_stream())
+        let sftp = tokio::time::timeout(SFTP_OP_TIMEOUT, SftpSession::new(channel.into_stream()))
             .await
+            .map_err(|_| CoreError::Http {
+                status: None,
+                message: "SFTP handshake timed out".into(),
+            })?
             .map_err(|e| CoreError::Http {
                 status: None,
                 message: format!("SFTP handshake failed: {e}"),
@@ -196,9 +230,12 @@ impl SftpProtocolHandler {
         let target = parse_sftp_target(raw_url)?;
         let (handle, sftp) =
             Self::connect_session(&target, ssh_key_path, ssh_key_passphrase).await?;
-        let meta = sftp
-            .metadata(&target.remote_path)
+        let meta = tokio::time::timeout(SFTP_OP_TIMEOUT, sftp.metadata(&target.remote_path))
             .await
+            .map_err(|_| CoreError::Http {
+                status: None,
+                message: "SFTP stat timed out".into(),
+            })?
             .map_err(|e| CoreError::Http {
                 status: None,
                 message: format!("SFTP stat failed: {e}"),
@@ -273,19 +310,23 @@ impl SftpProtocolHandler {
         let target = parse_sftp_target(raw_url)?;
         let (handle, sftp) =
             Self::connect_session(&target, ssh_key_path, ssh_key_passphrase).await?;
-        let mut remote_file =
-            sftp.open(&target.remote_path)
-                .await
-                .map_err(|e| CoreError::Http {
-                    status: None,
-                    message: format!("SFTP open failed: {e}"),
-                })?;
+        let mut remote_file = tokio::time::timeout(SFTP_OP_TIMEOUT, sftp.open(&target.remote_path))
+            .await
+            .map_err(|_| CoreError::Http {
+                status: None,
+                message: "SFTP open timed out".into(),
+            })?
+            .map_err(|e| CoreError::Http {
+                status: None,
+                message: format!("SFTP open failed: {e}"),
+            })?;
 
         if resume_offset > 0 {
             remote_file.seek(SeekFrom::Start(resume_offset)).await?;
         }
 
         let mut offset = resume_offset;
+        let mut consecutive_timeouts = 0u32;
         let mut buf = vec![0u8; 256 * 1024];
         loop {
             if cancel_flag.load(Ordering::Acquire) {
@@ -295,7 +336,35 @@ impl SftpProtocolHandler {
                     .await;
                 return Err(CoreError::Canceled);
             }
-            let n = remote_file.read(&mut buf).await?;
+            let n = match tokio::time::timeout(SFTP_READ_TIMEOUT, remote_file.read(&mut buf)).await
+            {
+                Ok(Ok(n)) => {
+                    consecutive_timeouts = 0;
+                    n
+                }
+                Ok(Err(e)) => return Err(CoreError::Io(e)),
+                Err(_) => {
+                    if cancel_flag.load(Ordering::Acquire) {
+                        let _ = sftp.close().await;
+                        let _ = handle
+                            .disconnect(russh::Disconnect::ByApplication, "", "en")
+                            .await;
+                        return Err(CoreError::Canceled);
+                    }
+                    consecutive_timeouts += 1;
+                    if consecutive_timeouts >= SFTP_MAX_CONSECUTIVE_READ_TIMEOUTS {
+                        let _ = sftp.close().await;
+                        let _ = handle
+                            .disconnect(russh::Disconnect::ByApplication, "", "en")
+                            .await;
+                        return Err(CoreError::Http {
+                            status: None,
+                            message: "SFTP read timed out waiting for server".into(),
+                        });
+                    }
+                    continue;
+                }
+            };
             if n == 0 {
                 break;
             }

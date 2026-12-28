@@ -1,6 +1,6 @@
 ; Inno Setup 6 Script for JustDownIt V2 (Pure Rust)
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.0"
+  #define MyAppVersion "1.0.1"
 #endif
 
 #define MyAppName "JustDownIt V2"

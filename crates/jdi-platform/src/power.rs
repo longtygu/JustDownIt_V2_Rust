@@ -10,35 +10,16 @@ impl PlatformPower for OsPlatformPower {
         #[cfg(windows)]
         {
             use windows_sys::Win32::System::Threading::{
-                GetCurrentProcess, ProcessPowerThrottling, SetPriorityClass, SetProcessInformation,
-                BELOW_NORMAL_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
-                PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-                PROCESS_POWER_THROTTLING_STATE,
+                GetCurrentProcess, SetPriorityClass, BELOW_NORMAL_PRIORITY_CLASS,
+                NORMAL_PRIORITY_CLASS,
             };
 
             // SAFETY: `GetCurrentProcess` returns a pseudo-handle that is always valid.
+            // Intentionally avoid `PROCESS_POWER_THROTTLING_EXECUTION_SPEED` (Windows 11 Efficiency
+            // Mode) on the interactive desktop GUI process, because pinning `tiny-skia` software
+            // rendering and the winit event loop onto throttled E-cores causes severe UI lag and
+            // perceived freezes when clicking controls.
             let proc = unsafe { GetCurrentProcess() };
-            let state = PROCESS_POWER_THROTTLING_STATE {
-                Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-                ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-                StateMask: if enable {
-                    PROCESS_POWER_THROTTLING_EXECUTION_SPEED
-                } else {
-                    0
-                },
-            };
-
-            // SAFETY: `state` is a valid initialized `PROCESS_POWER_THROTTLING_STATE` struct.
-            // Best-effort on Windows 10/11; ignore failure on older builds.
-            let _ = unsafe {
-                SetProcessInformation(
-                    proc,
-                    ProcessPowerThrottling,
-                    (&state as *const PROCESS_POWER_THROTTLING_STATE).cast(),
-                    std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
-                )
-            };
-
             let priority = if enable {
                 BELOW_NORMAL_PRIORITY_CLASS
             } else {

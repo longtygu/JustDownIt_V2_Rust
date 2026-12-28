@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
-  "name": "JustDownIt Browser Integration",
-  "version": "1.0.0",
-  "description": "High-speed download capture, video thumbnail detector, per-site rules, and self-diagnostics for JustDownIt.",
-  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAyx4LjIv8we7n8Af/4Iboa5aK53UWBmqepk51SxybcZ16nl8juhR04GcdXBFfpEyBQFGtbK1xRXd5XmvQJMGkSoLwphEJf6q8HJgSQ72sJ5klZj0tXNq/UCNQ2jh+r+uPu0kKd9LE6O2DVwKIcDWuckljanTvLNTfcAvbqRvCsTOgCtl2H5VdXJpvjCp/ddKqZ2Yig37BtjGgledEsmWyI66ye0qYTPeTDPM2b62ONU1trb60kp1ToxateOY1NPrxakPNg8h0xAIRQ3N7M2xytMwBcO8xOW27tVdIT3WOgqthOp5lXIjeDdlgmfxnS0zvS/hhDqdqAtvTfeTdZPkTNQIDAQAB",
+  "name": "JustDownIt V2 Browser Integration",
+  "version": "2.0.0",
+  "description": "High-speed download capture, video/audio detector, context menu, per-site rules, and self-diagnostics for JustDownIt V2 (isolated from V1).",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxA+8Fgri9lFpLQ7CHxVp2O8t4CDOlJQmNjQyr20hcjEGTxyAoMY2zhyZclC2QNQqCt4fjAiL6zuiezHLDrVinRZ4rmmNooeYOWZwwS+pZSAgKNVc8ND5eJN2kvkr3w2NeJSfuu8MfvFjzYMWtIRUNnvlReIK/68nxBcF05VvcxO9l9Eop9vaJsEIKw0sFirS1dsh3IEzepSAvYzgdOtxBM/kkl8FMOqVSWrYQNXewHFRgUAunG+m+60E7udeFBgUhKxRY70J1RhY7Ip2kEZ9XdjmrR9scpKCJwTuwaFX4LYBu/7aVhx7EdCe3vtsJ95JRnlMZ7ZoThR8RWKuWl9DjwIDAQAB",
   "icons": {
     "16": "icons/icon16.png",
     "48": "icons/icon48.png",
@@ -15,8 +15,12 @@
     "storage",
     "webRequest",
     "activeTab",
-    "cookies"
+    "cookies",
+    "contextMenus"
   ],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'none'; base-uri 'none';"
+  },
   "host_permissions": [
     "<all_urls>"
   ],
@@ -38,11 +42,11 @@
   ],
   "action": {
     "default_popup": "popup.html",
-    "default_title": "JustDownIt"
+    "default_title": "JustDownIt V2"
   },
   "browser_specific_settings": {
     "gecko": {
-      "id": "justdownit@justdownit.local"
+      "id": "justdownit-v2@justdownit.local"
     }
   }
 }

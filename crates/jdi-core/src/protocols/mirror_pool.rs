@@ -11,10 +11,119 @@ use crate::{CoreError, Result};
 
 const SAMPLE_LEN: u64 = 512;
 
+pub const DEFAULT_BROWSER_USER_AGENT: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
 pub fn same_origin(a: &Url, b: &Url) -> bool {
     a.scheme().eq_ignore_ascii_case(b.scheme())
         && a.host_str().map(str::to_ascii_lowercase) == b.host_str().map(str::to_ascii_lowercase)
         && a.port_or_known_default() == b.port_or_known_default()
+}
+
+/// Returns true only for Google-owned Drive / Takeout download redirect pairs so session cookies
+/// stay scoped strictly to Google's authenticated download handoff (never third-party origins).
+pub fn is_same_google_drive_family(a: &Url, b: &Url) -> bool {
+    fn is_google_dl_host(host: &str) -> bool {
+        let h = host.to_ascii_lowercase();
+        h == "drive.google.com"
+            || h == "takeout.google.com"
+            || h == "docs.google.com"
+            || h == "usercontent.google.com"
+            || h.ends_with(".usercontent.google.com")
+            || h.ends_with(".googleusercontent.com")
+    }
+    if !a.scheme().eq_ignore_ascii_case("https") || !b.scheme().eq_ignore_ascii_case("https") {
+        return false;
+    }
+    match (a.host_str(), b.host_str()) {
+        (Some(ha), Some(hb)) => is_google_dl_host(ha) && is_google_dl_host(hb),
+        _ => false,
+    }
+}
+
+fn is_forbidden_forwarded_header(lower_name: &str) -> bool {
+    matches!(
+        lower_name,
+        "host"
+            | "connection"
+            | "keep-alive"
+            | "content-length"
+            | "transfer-encoding"
+            | "upgrade"
+            | "proxy-connection"
+            | "te"
+            | "trailer"
+            | "accept-encoding"
+            | "content-encoding"
+            | "origin"
+    ) || lower_name.starts_with(':')
+        || lower_name.starts_with("sec-fetch-")
+        || lower_name.starts_with("sec-ch-")
+}
+
+/// Percent-encodes non-ASCII characters in Referer URLs so strict proxies (Nginx, OpenResty,
+/// Google Front End, Cloudflare) never reject headers with HTTP 400 Bad Request.
+pub fn normalize_ascii_referer(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let parsed = Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let s = parsed.as_str();
+    if s.len() <= 1024 {
+        Some(s.to_string())
+    } else {
+        Some(format!("{}://{}/", parsed.scheme(), parsed.host_str()?))
+    }
+}
+
+/// Sanitizes a raw browser `Cookie` header: keeps only valid visible-ASCII `name=value` pairs,
+/// deduplicates by cookie name (preserving first/most-specific value), and enforces a safe ceiling
+/// so a single malformed/non-ASCII cookie never drops the entire `Cookie` header or triggers HTTP 400.
+pub fn sanitize_cookie_header(raw: &str) -> Option<String> {
+    const MAX_COOKIE_HEADER_BYTES: usize = 8192;
+    let mut seen = std::collections::HashSet::new();
+    let mut out = String::new();
+
+    for part in raw.split(';') {
+        let trimmed = part.trim();
+        let Some((name, val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let k = name.trim();
+        let v = val.trim();
+        if k.is_empty() {
+            continue;
+        }
+        // RFC 6265 / hyper HeaderValue requires visible ASCII (0x21..=0x7E) without control chars.
+        if !k.bytes().all(|b| (0x21..=0x7E).contains(&b))
+            || !v.bytes().all(|b| (0x20..=0x7E).contains(&b))
+        {
+            continue;
+        }
+        if !seen.insert(k.to_string()) {
+            continue;
+        }
+        let needed = k.len() + 1 + v.len() + if out.is_empty() { 0 } else { 2 };
+        if out.len() + needed > MAX_COOKIE_HEADER_BYTES {
+            break;
+        }
+        if !out.is_empty() {
+            out.push_str("; ");
+        }
+        out.push_str(k);
+        out.push('=');
+        out.push_str(v);
+    }
+
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
 }
 
 pub fn build_headers_for_url(
@@ -24,27 +133,55 @@ pub fn build_headers_for_url(
     cookies: Option<&str>,
 ) -> HeaderMap {
     let same = same_origin(base_origin, target_url);
+    let allow_cookies = same || is_same_google_drive_family(base_origin, target_url);
     let mut map = HeaderMap::new();
 
     for (k, v) in headers {
-        let lower = k.to_ascii_lowercase();
-        if !same && matches!(lower.as_str(), "authorization" | "cookie" | "referer") {
+        let lower = k.trim().to_ascii_lowercase();
+        if lower.is_empty() || is_forbidden_forwarded_header(&lower) {
+            continue;
+        }
+        if !allow_cookies && matches!(lower.as_str(), "authorization" | "cookie") {
+            continue;
+        }
+        if !same && lower == "referer" {
+            continue;
+        }
+        if lower == "referer" {
+            if let Some(norm) = normalize_ascii_referer(v) {
+                if let Ok(val) = HeaderValue::from_str(&norm) {
+                    map.insert(reqwest::header::REFERER, val);
+                }
+            }
+            continue;
+        }
+        if v.chars().any(char::is_control) {
             continue;
         }
         if let (Ok(name), Ok(val)) = (
-            HeaderName::from_bytes(k.as_bytes()),
-            HeaderValue::from_str(v),
+            HeaderName::from_bytes(lower.as_bytes()),
+            HeaderValue::from_str(v.trim()),
         ) {
             map.insert(name, val);
         }
     }
 
-    if same {
-        if let Some(c) = cookies.filter(|s| !s.trim().is_empty()) {
-            if let Ok(val) = HeaderValue::from_str(c) {
+    if allow_cookies {
+        if let Some(clean_cookie) = cookies.and_then(sanitize_cookie_header) {
+            if let Ok(val) = HeaderValue::from_str(&clean_cookie) {
                 map.insert(reqwest::header::COOKIE, val);
             }
         }
+    }
+
+    if !map.contains_key(reqwest::header::USER_AGENT) {
+        map.insert(
+            reqwest::header::USER_AGENT,
+            HeaderValue::from_static(DEFAULT_BROWSER_USER_AGENT),
+        );
+    }
+    if !map.contains_key(reqwest::header::ACCEPT) {
+        map.insert(reqwest::header::ACCEPT, HeaderValue::from_static("*/*"));
     }
 
     map

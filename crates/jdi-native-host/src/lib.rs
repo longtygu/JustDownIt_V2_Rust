@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
-pub const DEFAULT_PIPE_NAME: &str = "JustDownItPipe";
+pub const DEFAULT_PIPE_NAME: &str = "JustDownItV2Pipe";
 pub const MAX_FRAME_BYTES: usize = 1_048_576;
 
 /// Reads a single Chrome/Firefox Native Messaging 4-byte little-endian length-prefixed UTF-8 frame.
@@ -332,9 +332,9 @@ fn try_launch_desktop_minimized() -> bool {
     }
 
     #[cfg(windows)]
-    let candidates = ["JustDownIt.exe", "jdi-desktop.exe"];
+    let candidates = ["jdi-desktop.exe", "JustDownItV2.exe"];
     #[cfg(not(windows))]
-    let candidates = ["JustDownIt V2", "JustDownIt", "justdownit", "jdi-desktop"];
+    let candidates = ["jdi-desktop", "JustDownIt V2", "justdownit-v2"];
 
     for name in candidates {
         let desktop_exe = dir.join(name);

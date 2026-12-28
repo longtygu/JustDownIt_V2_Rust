@@ -4,9 +4,10 @@ use jdi_platform::browser_installer::DEFAULT_DETERMINISTIC_EXTENSION_ID;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-pub const DEFAULT_LOOPBACK_PORT: u16 = 17891;
+pub const DEFAULT_LOOPBACK_PORT: u16 = 17892;
 pub const EXT_CLIENT_HEADER: &str = "x-jdi-client";
-pub const EXT_CLIENT_HEADER_VALUE: &str = "justdownit-extension";
+pub const EXT_CLIENT_HEADER_VALUE: &str = "justdownit-v2-extension";
+pub const BUNDLED_EXTENSION_VERSION: &str = "2.0.0";
 
 pub const DEFAULT_MONITORED_EXTENSIONS: &[&str] = &[
     ".zip", ".rar", ".7z", ".tar", ".gz", ".iso", ".exe", ".msi", ".mp4", ".mkv", ".webm", ".mp3",
@@ -102,7 +103,7 @@ pub struct BrowserMediaDownloadRequestedEvent {
     pub format_preset: Option<String>,
 }
 
-/// Strictly validates HTTP `Origin` headers for the `127.0.0.1:17891` loopback browser extension
+/// Strictly validates HTTP `Origin` headers for the `127.0.0.1:17892` loopback browser extension
 /// bridge. Rejects missing/blank origins, web origins (`http://`, `https://`, `null`), malformed
 /// paths/queries, and unregistered Chromium/Edge extension IDs.
 pub fn is_allowed_extension_origin(origin: Option<&str>) -> bool {

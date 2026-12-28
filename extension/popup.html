@@ -2,7 +2,7 @@
 <html lang="vi">
 <head>
   <meta charset="utf-8" />
-  <title>JustDownIt</title>
+  <title>JustDownIt V2</title>
   <link rel="stylesheet" href="popup.css" />
 </head>
 <body>
@@ -10,19 +10,19 @@
     <!-- Brand Header + Master On/Off Switch -->
     <header class="header">
       <div class="brand">
-        <img src="icons/icon48.png" alt="JustDownIt" class="brand-icon" />
+        <img src="icons/icon48.png" alt="JustDownIt V2" class="brand-icon" />
         <div class="brand-text">
-          <h1>JustDownIt</h1>
+          <h1>JustDownIt V2</h1>
           <div class="status-row">
             <span id="connection-badge" class="badge checking">Đang kiểm tra...</span>
-            <span id="ext-version" class="version-tag">v0.1.0</span>
+            <span id="ext-version" class="version-tag">v2.0.0</span>
           </div>
         </div>
       </div>
 
       <div class="header-actions">
-        <button id="diag-toggle-btn" class="icon-btn" type="button" title="Tự gỡ lỗi kết nối">🔧</button>
-        <label class="switch" title="Bật / Tắt tiện ích JustDownIt">
+        <button id="diag-toggle-btn" class="icon-btn" type="button" title="Tự gỡ lỗi kết nối V2">🔧</button>
+        <label class="switch" title="Bật / Tắt tiện ích JustDownIt V2">
           <input type="checkbox" id="master-toggle" checked />
           <span class="slider"></span>
         </label>
@@ -32,8 +32,8 @@
     <!-- Update Banner (auto-shown if Desktop updated extension files on disk) -->
     <section id="update-banner" class="card update-card hidden">
       <div class="update-text">
-        <strong>Đã có bản cập nhật Extension mới!</strong>
-        <span>Phần mềm JustDownIt vừa cập nhật mã nguồn Extension mới.</span>
+        <strong>Đã có bản cập nhật Extension V2 mới!</strong>
+        <span>Phần mềm JustDownIt V2 vừa cập nhật mã nguồn Extension mới.</span>
       </div>
       <button id="reload-update-btn" class="btn-primary btn-sm" type="button">Cập nhật ngay</button>
     </section>
@@ -41,17 +41,17 @@
     <!-- Auto-Diagnostics / Self-Debug Panel (auto-opens when Desktop is offline) -->
     <section id="diagnostics-panel" class="card diag-card hidden">
       <div class="card-header">
-        <span class="card-title">🛠️ Chế độ tự gỡ lỗi kết nối</span>
+        <span class="card-title">🛠️ Chẩn đoán kết nối JustDownIt V2</span>
         <button id="diag-retry-btn" class="btn-secondary btn-xs" type="button">Thử lại</button>
       </div>
-      <p id="diag-summary" class="diag-summary">Đang kiểm tra kết nối tới phần mềm JustDownIt...</p>
+      <p id="diag-summary" class="diag-summary">Đang kiểm tra kết nối tới phần mềm JustDownIt V2...</p>
       <div class="diag-checks">
         <div class="diag-row">
-          <span class="diag-label">Local Bridge (127.0.0.1:17891)</span>
+          <span class="diag-label">Local Bridge V2 (127.0.0.1:17892)</span>
           <span id="diag-bridge-status" class="diag-pill">...</span>
         </div>
         <div class="diag-row">
-          <span class="diag-label">Native Messaging Host</span>
+          <span class="diag-label">NativeHost (com.justdownit.v2)</span>
           <span id="diag-native-status" class="diag-pill">...</span>
         </div>
       </div>

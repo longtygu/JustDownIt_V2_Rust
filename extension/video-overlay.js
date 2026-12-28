@@ -3,11 +3,11 @@
 // real <video> (including inside open Shadow DOMs, social feeds, Reels/Shorts, and iframes)
 // and <audio controls> across all websites.
 (() => {
-  const prev = globalThis.__jdiVideoOverlay;
+  const prev = globalThis.__jdiV2VideoOverlay;
   if (prev && typeof prev.teardown === "function") {
     prev.teardown();
   }
-  for (const old of document.querySelectorAll("jdi-video-overlay")) {
+  for (const old of document.querySelectorAll("jdi-v2-video-overlay")) {
     old.remove();
   }
 
@@ -84,7 +84,7 @@
 
       const all = root.querySelectorAll("*");
       for (const el of all) {
-        if (el.shadowRoot && el.tagName !== "JDI-VIDEO-OVERLAY") {
+        if (el.shadowRoot && el.tagName !== "JDI-V2-VIDEO-OVERLAY" && el.tagName !== "JDI-VIDEO-OVERLAY") {
           collectMediaElements(el.shadowRoot, out, depth + 1);
         }
       }
@@ -573,7 +573,7 @@
   }
 
   // Create isolated Shadow DOM floating host
-  const hostEl = document.createElement("jdi-video-overlay");
+  const hostEl = document.createElement("jdi-v2-video-overlay");
   hostEl.style.cssText =
     "position:fixed;z-index:2147483647;top:0;left:0;pointer-events:none;display:none;transition:opacity 180ms ease;";
   const shadow = hostEl.attachShadow({ mode: "closed" });
@@ -664,9 +664,9 @@
     </style>
     <div class="wrap" id="jdi-wrap">
       <div class="pill" id="jdi-pill">
-        <button class="btn-main" id="jdi-main-btn" type="button" title="Tải video này bằng JustDownIt">
+        <button class="btn-main" id="jdi-main-btn" type="button" title="Tải video này bằng JustDownIt V2">
           <span class="dot"></span>
-          <span id="jdi-label">⬇ Tải video</span>
+          <span id="jdi-label">⬇ Tải video V2</span>
         </button>
         <button class="btn-caret" id="jdi-caret-btn" type="button" title="Chọn định dạng tải">▾</button>
       </div>
@@ -744,7 +744,7 @@
   function buildMenu(sniffedStreams) {
     if (!activeTarget) return;
     const payload = extractMediaPayload(activeTarget, sniffedStreams);
-    menuEl.innerHTML = "";
+    menuEl.replaceChildren();
 
     const head = document.createElement("div");
     head.className = "menu-head";
@@ -1110,10 +1110,10 @@
     try {
       const host = currentHost();
       if (!host) return;
-      chrome.storage.local.get("jdiOverlayCorners", (res) => {
-        const map = (res && res.jdiOverlayCorners) || {};
+      chrome.storage.local.get("jdiV2OverlayCorners", (res) => {
+        const map = (res && res.jdiV2OverlayCorners) || {};
         map[host] = corner;
-        chrome.storage.local.set({ jdiOverlayCorners: map });
+        chrome.storage.local.set({ jdiV2OverlayCorners: map });
       });
     } catch {
       // Ignore storage errors.
@@ -1122,13 +1122,13 @@
 
   function loadSettings() {
     try {
-      chrome.storage.local.get(["jdiConfig", "jdiOverlayCorners"], (res) => {
-        if (res && res.jdiConfig) {
+      chrome.storage.local.get(["jdiV2Config", "jdiV2OverlayCorners"], (res) => {
+        if (res && res.jdiV2Config) {
           settings = {
-            extensionEnabled: res.jdiConfig.extensionEnabled ?? true,
-            videoOverlayEnabled: res.jdiConfig.videoOverlayEnabled ?? true,
-            disabledScanDomains: res.jdiConfig.disabledScanDomains || [],
-            disabledOverlayDomains: res.jdiConfig.disabledOverlayDomains || []
+            extensionEnabled: res.jdiV2Config.extensionEnabled ?? true,
+            videoOverlayEnabled: res.jdiV2Config.videoOverlayEnabled ?? true,
+            disabledScanDomains: res.jdiV2Config.disabledScanDomains || [],
+            disabledOverlayDomains: res.jdiV2Config.disabledOverlayDomains || []
           };
           if (!isOverlayAllowedHere()) {
             hideOverlay();
@@ -1137,8 +1137,8 @@
           }
         }
         const host = currentHost();
-        if (res && res.jdiOverlayCorners && res.jdiOverlayCorners[host]) {
-          cornerPref = res.jdiOverlayCorners[host];
+        if (res && res.jdiV2OverlayCorners && res.jdiV2OverlayCorners[host]) {
+          cornerPref = res.jdiV2OverlayCorners[host];
         }
       });
     } catch {
@@ -1147,8 +1147,8 @@
   }
 
   function onStorageChanged(changes, area) {
-    if (area === "local" && changes.jdiConfig && changes.jdiConfig.newValue) {
-      const s = changes.jdiConfig.newValue;
+    if (area === "local" && changes.jdiV2Config && changes.jdiV2Config.newValue) {
+      const s = changes.jdiV2Config.newValue;
       settings = {
         extensionEnabled: s.extensionEnabled ?? true,
         videoOverlayEnabled: s.videoOverlayEnabled ?? true,
@@ -1194,7 +1194,7 @@
   scheduleRescan(250);
   setTimeout(() => scheduleRescan(0), 1400);
 
-  globalThis.__jdiVideoOverlay = {
+  globalThis.__jdiV2VideoOverlay = {
     teardown() {
       destroyed = true;
       clearTimeout(rescanTimer);

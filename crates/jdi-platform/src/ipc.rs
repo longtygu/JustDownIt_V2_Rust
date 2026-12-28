@@ -3,7 +3,7 @@ use std::io::ErrorKind;
 use jdi_core::{CoreError, Result};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const DEFAULT_PIPE_NAME: &str = "JustDownItPipe";
+pub const DEFAULT_PIPE_NAME: &str = "JustDownItV2Pipe";
 pub const MAX_FRAME_BYTES: usize = 1_048_576;
 
 pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<String>> {
@@ -232,6 +232,13 @@ mod platform_ipc {
 
             let path = dir.join(format!("{endpoint}.sock"));
             if std::fs::symlink_metadata(&path).is_ok() {
+                // Never unlink and hijack a socket actively served by another live instance.
+                if std::os::unix::net::UnixStream::connect(&path).is_ok() {
+                    return Err(CoreError::Platform(format!(
+                        "IPC socket '{}' is already actively bound by another instance",
+                        path.display()
+                    )));
+                }
                 let _ = std::fs::remove_file(&path);
             }
             let listener = UnixListener::bind(&path)?;

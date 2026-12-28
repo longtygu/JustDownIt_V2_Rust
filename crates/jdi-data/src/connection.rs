@@ -1,13 +1,25 @@
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use jdi_core::{CoreError, Result};
 use rand::Rng;
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 
-#[derive(Debug, Clone)]
+/// Crash-safe SQLite WAL handle with a persistent reusable connection slot so frequent UI
+/// polls and chunk checkpoints don't re-open files and re-run 5 PRAGMAs on every single query.
+#[derive(Clone)]
 pub struct SqliteDatabase {
     path: PathBuf,
+    pooled: Arc<Mutex<Option<Connection>>>,
+}
+
+impl std::fmt::Debug for SqliteDatabase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SqliteDatabase")
+            .field("path", &self.path)
+            .finish()
+    }
 }
 
 impl SqliteDatabase {
@@ -19,13 +31,17 @@ impl SqliteDatabase {
         }
         let db = Self {
             path: path.to_path_buf(),
+            pooled: Arc::new(Mutex::new(None)),
         };
-        // Initialize WAL mode once on open so individual queries don't contend on journal mode changes.
+        // Initialize WAL mode once on open and seed the reusable connection.
         let conn = db
             .open_connection_raw()
             .map_err(|e| CoreError::Storage(e.to_string()))?;
         conn.execute_batch("PRAGMA journal_mode = WAL;")
             .map_err(|e| CoreError::Storage(e.to_string()))?;
+        if let Ok(mut slot) = db.pooled.lock() {
+            *slot = Some(conn);
+        }
         Ok(db)
     }
 
@@ -52,6 +68,23 @@ impl SqliteDatabase {
         Ok(conn)
     }
 
+    fn checkout_connection(&self) -> std::result::Result<Connection, rusqlite::Error> {
+        if let Ok(mut slot) = self.pooled.lock() {
+            if let Some(conn) = slot.take() {
+                return Ok(conn);
+            }
+        }
+        self.open_connection_raw()
+    }
+
+    fn checkin_connection(&self, conn: Connection) {
+        if let Ok(mut slot) = self.pooled.lock() {
+            if slot.is_none() {
+                *slot = Some(conn);
+            }
+        }
+    }
+
     pub async fn execute_with_retry<T, F>(&self, op: F) -> Result<T>
     where
         T: Send + 'static,
@@ -61,20 +94,32 @@ impl SqliteDatabase {
         tokio::task::spawn_blocking(move || {
             let mut delay_ms: u64 = 25;
             for attempt in 0..5 {
-                let res = db.open_connection_raw().and_then(|mut conn| op(&mut conn));
+                let mut conn = match db.checkout_connection() {
+                    Ok(c) => c,
+                    Err(e) => return Err(CoreError::Storage(e.to_string())),
+                };
+                let res = op(&mut conn);
                 match res {
-                    Ok(v) => return Ok(v),
+                    Ok(v) => {
+                        db.checkin_connection(conn);
+                        return Ok(v);
+                    }
                     Err(rusqlite::Error::SqliteFailure(err, _))
                         if matches!(
                             err.code,
                             ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked
                         ) && attempt < 4 =>
                     {
+                        db.checkin_connection(conn);
                         let jitter: u64 = rand::thread_rng().gen_range(0..=15);
                         std::thread::sleep(Duration::from_millis(delay_ms + jitter));
                         delay_ms = delay_ms.saturating_mul(2);
                     }
-                    Err(e) => return Err(CoreError::Storage(e.to_string())),
+                    Err(e) => {
+                        // Drop potentially broken connection rather than returning it to pool.
+                        drop(conn);
+                        return Err(CoreError::Storage(e.to_string()));
+                    }
                 }
             }
             Err(CoreError::Storage(

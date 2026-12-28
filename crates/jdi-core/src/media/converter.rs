@@ -843,28 +843,57 @@ where
         .kill_on_drop(true)
         .spawn()?;
 
-    if let Some(stdout) = child.stdout.take() {
-        let mut lines = BufReader::new(stdout).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            if let Some(val) = line.strip_prefix("out_time_us=") {
-                if total_us > 0 {
-                    if let Ok(us) = val.trim().parse::<u64>() {
-                        let pct = ((us as f64) / (total_us as f64) * 100.0).clamp(0.0, 99.9);
-                        on_progress_pct(pct);
-                    }
+    // Concurrently drain stderr in a bounded buffer so FFmpeg never deadlocks on a full OS pipe.
+    let stderr_handle = child.stderr.take().map(|mut stderr| {
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let mut tail = Vec::new();
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = stderr.read(&mut buf).await {
+                if n == 0 {
+                    break;
                 }
-            } else if line.trim() == "progress=end" {
-                on_progress_pct(100.0);
+                tail.extend_from_slice(&buf[..n]);
+                if tail.len() > 8192 {
+                    let excess = tail.len() - 4096;
+                    tail.drain(..excess);
+                }
+            }
+            String::from_utf8_lossy(&tail).into_owned()
+        })
+    });
+
+    let stdout_opt = child.stdout.take();
+    let run_fut = async {
+        if let Some(stdout) = stdout_opt {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if let Some(val) = line.strip_prefix("out_time_us=") {
+                    if total_us > 0 {
+                        if let Ok(us) = val.trim().parse::<u64>() {
+                            let pct = ((us as f64) / (total_us as f64) * 100.0).clamp(0.0, 99.9);
+                            on_progress_pct(pct);
+                        }
+                    }
+                } else if line.trim() == "progress=end" {
+                    on_progress_pct(100.0);
+                }
             }
         }
-    }
+        child.wait().await
+    };
 
-    let status = tokio::time::timeout(Duration::from_secs(3600), child.wait())
+    let status = tokio::time::timeout(Duration::from_secs(3600), run_fut)
         .await
         .map_err(|_| CoreError::Internal("FFmpeg conversion timed out".into()))??;
+    let stderr_tail = match stderr_handle {
+        Some(h) => h.await.unwrap_or_default(),
+        None => String::new(),
+    };
     if !status.success() {
         return Err(CoreError::Internal(format!(
-            "FFmpeg exited with status {status}"
+            "FFmpeg exited with status {status}: {}",
+            stderr_tail.trim()
         )));
     }
     Ok(())

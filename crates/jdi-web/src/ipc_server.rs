@@ -27,8 +27,8 @@ use crate::ipc_contracts::{
     is_allowed_extension_origin_with_ids, is_loopback_host_header, is_media_platform_or_stream_url,
     sanitize_user_headers, BrowserConfigSyncPayload, BrowserDownloadInterceptedEvent,
     BrowserMediaDownloadRequestedEvent, ExtensionFilterRules, IpcAckPayload, IpcEnvelope,
-    SniffedMediaIpcPayload, DEFAULT_LOOPBACK_PORT, DEFAULT_MONITORED_EXTENSIONS, EXT_CLIENT_HEADER,
-    EXT_CLIENT_HEADER_VALUE,
+    SniffedMediaIpcPayload, BUNDLED_EXTENSION_VERSION, DEFAULT_LOOPBACK_PORT,
+    DEFAULT_MONITORED_EXTENSIONS, EXT_CLIENT_HEADER, EXT_CLIENT_HEADER_VALUE,
 };
 use jdi_platform::browser_installer::{
     is_valid_chromium_extension_id, DEFAULT_DETERMINISTIC_EXTENSION_ID,
@@ -84,7 +84,7 @@ impl IpcProcessor {
                     "type": "pong",
                     "requestId": envelope.request_id,
                     "version": ver,
-                    "extensionVersion": ver
+                    "extensionVersion": BUNDLED_EXTENSION_VERSION
                 })
                 .to_string()
             }
@@ -653,7 +653,7 @@ struct RunningState {
 
 /// Dual-transport browser integration server listening on BOTH:
 /// 1. Local OS IPC (Windows Owner-SID Named Pipe / Unix `0600` Domain Socket)
-/// 2. Loopback HTTP Bridge (`127.0.0.1:17891/ipc`, strict browser extension `Origin` + `Host` allowlist)
+/// 2. Loopback HTTP Bridge (`127.0.0.1:17892/ipc`, strict browser extension `Origin` + `Host` allowlist)
 pub struct LocalIpcBridgeServer {
     endpoint: String,
     configured_loopback_port: Option<u16>,

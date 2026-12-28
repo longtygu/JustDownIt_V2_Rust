@@ -1,6 +1,9 @@
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
@@ -130,28 +133,162 @@ pub struct YtDlpDownloadRequest {
     pub sponsorblock_mode: SponsorBlockMode,
     /// When enabled (e.g. after HLS HTTP 400 retry), uses native HLS downloader without strict headers.
     pub hls_resilient_fallback: bool,
+    /// Optional yt-dlp `--extractor-args` override (e.g. `youtube:player_client=android_vr,tv_embedded,web`).
+    pub extractor_args: Option<String>,
+}
+
+/// Outcome returned after a `yt-dlp` download completes, capturing the real resolved file path
+/// on disk (after merging / audio extraction) so DB `final_path` and `filename` always match disk.
+#[derive(Debug, Clone, Default)]
+pub struct MediaDownloadOutcome {
+    pub final_path: Option<PathBuf>,
+    pub total_bytes: i64,
+}
+
+/// Parses yt-dlp stdout lines to extract the real output file path on disk (V1 parity).
+pub fn try_extract_destination_path(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    for prefix in [
+        "[download] Destination:",
+        "[ExtractAudio] Destination:",
+        "[VideoConvertor] Converting video from ",
+        "[FixupM3u8] Fixing MPEG-TS in MP4 container of ",
+        "[FixupM4a] Correcting container of ",
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let clean = rest.trim().trim_matches('"').trim_matches('\'');
+            if !clean.is_empty() {
+                return Some(clean.to_string());
+            }
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("[Merger] Merging formats into ") {
+        let clean = rest.trim().trim_matches('"').trim_matches('\'');
+        if !clean.is_empty() {
+            return Some(clean.to_string());
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("[VideoRemuxer] Remuxing video from ") {
+        if let Some((_, dst)) = rest.rsplit_once(" to ") {
+            let clean = dst.trim().trim_matches('"').trim_matches('\'');
+            if !clean.is_empty() {
+                return Some(clean.to_string());
+            }
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("[download] ") {
+        if let Some(path_part) = rest.strip_suffix(" has already been downloaded") {
+            let clean = path_part.trim().trim_matches('"').trim_matches('\'');
+            if !clean.is_empty() {
+                return Some(clean.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn is_direct_playlist_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.contains(".m3u8") || lower.contains(".mpd")
+}
+
+pub fn normalize_yt_dlp_format_id(raw: &str, is_audio_only: bool) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("picker")
+        || trimmed.eq_ignore_ascii_case("auto")
+    {
+        if is_audio_only {
+            "bestaudio/best".to_string()
+        } else {
+            "bestvideo*+bestaudio/best".to_string()
+        }
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn find_companion_deno(yt_dlp_path: &Path) -> Option<PathBuf> {
+    let bin_name = if cfg!(windows) { "deno.exe" } else { "deno" };
+    if let Some(dir) = yt_dlp_path.parent() {
+        let local = dir.join(bin_name);
+        if local.is_file() {
+            return Some(local);
+        }
+    }
+    None
+}
+
+fn apply_yt_dlp_process_env(cmd: &mut Command, yt_dlp_path: &Path) {
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
+    if let Some(bin_dir) = yt_dlp_path.parent() {
+        let cur_path = std::env::var_os("PATH").unwrap_or_default();
+        let mut paths = vec![bin_dir.to_path_buf()];
+        paths.extend(std::env::split_paths(&cur_path));
+        if let Ok(joined) = std::env::join_paths(paths) {
+            cmd.env("PATH", joined);
+        }
+    }
+}
+
+fn is_youtube_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.contains("youtube.com") || lower.contains("youtu.be")
 }
 
 pub fn build_yt_dlp_args(req: &YtDlpDownloadRequest) -> Vec<String> {
-    let default_fmt = if req.is_audio_only || req.audio_extract_format.is_some() {
-        "bestaudio/best"
-    } else {
-        "bestvideo+bestaudio/best"
-    };
-    let effective_fmt = if req.format_id.trim().is_empty() {
-        default_fmt.to_string()
-    } else {
-        req.format_id.trim().to_string()
-    };
+    let is_audio = req.is_audio_only || req.audio_extract_format.is_some();
+    let effective_fmt = normalize_yt_dlp_format_id(&req.format_id, is_audio);
 
     let mut args = vec![
+        "--encoding".to_string(),
+        "utf-8".to_string(),
         "--newline".to_string(),
         "--no-playlist".to_string(),
+        "--concurrent-fragments".to_string(),
+        "8".to_string(),
+        "--fragment-retries".to_string(),
+        "10".to_string(),
+        "--retries".to_string(),
+        "10".to_string(),
         "-f".to_string(),
         effective_fmt,
         "-o".to_string(),
         req.output_template.clone(),
     ];
+
+    if let Some(ffmpeg) = &req.ffmpeg_location {
+        if !is_audio {
+            args.push("--merge-output-format".to_string());
+            args.push("mkv".to_string());
+        }
+        if let Some(parent) = ffmpeg.parent() {
+            let deno_name = if cfg!(windows) { "deno.exe" } else { "deno" };
+            let deno_path = parent.join(deno_name);
+            if deno_path.is_file() {
+                args.push("--js-runtimes".to_string());
+                args.push(format!("deno:{}", deno_path.to_string_lossy()));
+            }
+        }
+    }
+
+    if let Some(ext_args) = req
+        .extractor_args
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        args.push("--extractor-args".to_string());
+        args.push(ext_args.to_string());
+    }
 
     if let Some(audio_fmt) = req
         .audio_extract_format
@@ -244,22 +381,63 @@ impl YtDlpMediaEngine {
             None => None,
         };
 
-        let mut cmd = Command::new(&self.yt_dlp_path);
-        cmd.args(["--dump-single-json", "--no-warnings", "--no-playlist"])
-            .stdin(Stdio::null())
-            .kill_on_drop(true);
-        if let Some(cf) = &_cookie_guard {
-            cmd.arg("--cookies").arg(cf.path());
-        }
-        cmd.arg("--").arg(url);
+        let deno_path = find_companion_deno(&self.yt_dlp_path);
+        let is_yt = is_youtube_url(url);
 
-        let output = cmd.output().await?;
-        if output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            return YtDlpParser::parse_info_json(&stdout, url);
+        // V1-parity multi-profile probe attempts (solves YouTube 2026 JS challenges & cookie issues).
+        let mut attempts: Vec<(bool, Option<&str>)> = Vec::new();
+        if is_yt {
+            attempts.push((false, None));
+            attempts.push((
+                false,
+                Some("youtube:player_client=android_vr,tv_embedded,web"),
+            ));
+            if _cookie_guard.is_some() {
+                attempts.push((true, None));
+            }
+        } else {
+            attempts.push((_cookie_guard.is_some(), None));
+            if _cookie_guard.is_some() {
+                attempts.push((false, None));
+            }
         }
 
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let mut last_err_msg = String::new();
+        for (use_cookies, extractor_args) in attempts {
+            let mut cmd = Command::new(&self.yt_dlp_path);
+            cmd.args(["--dump-single-json", "--no-warnings", "--no-playlist"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            apply_yt_dlp_process_env(&mut cmd, &self.yt_dlp_path);
+            if let Some(deno) = &deno_path {
+                cmd.arg("--js-runtimes")
+                    .arg(format!("deno:{}", deno.to_string_lossy()));
+            }
+            if let Some(ext) = extractor_args {
+                cmd.arg("--extractor-args").arg(ext);
+            }
+            if use_cookies {
+                if let Some(cf) = &_cookie_guard {
+                    cmd.arg("--cookies").arg(cf.path());
+                }
+            }
+            cmd.arg("--").arg(url);
+
+            let output = tokio::time::timeout(Duration::from_secs(45), cmd.output())
+                .await
+                .map_err(|_| {
+                    CoreError::Internal("yt-dlp media probe timed out after 45 seconds".to_string())
+                })??;
+            if output.status.success() {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                return YtDlpParser::parse_info_json(&stdout, url);
+            }
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            last_err_msg = format!("yt-dlp probe failed ({}): {}", output.status, stderr.trim());
+        }
+
         // v0.2.8 / v0.3.0 fallback: resolve embedded HLS/DASH/video/audio streams from generic pages.
         if let Some(resolved) =
             EmbeddedMediaStreamResolver::resolve(url, raw_cookies, None, None).await
@@ -305,11 +483,7 @@ impl YtDlpMediaEngine {
             }
         }
 
-        Err(CoreError::Internal(format!(
-            "yt-dlp probe failed ({}): {}",
-            output.status,
-            stderr.trim()
-        )))
+        Err(CoreError::Internal(last_err_msg))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -321,6 +495,34 @@ impl YtDlpMediaEngine {
         raw_cookies: Option<&str>,
         referer: Option<&str>,
         user_agent: Option<&str>,
+        on_progress: F,
+    ) -> Result<()>
+    where
+        F: FnMut(MediaProgressUpdate),
+    {
+        self.download_media_cancellable(
+            url,
+            format_id,
+            output_template,
+            raw_cookies,
+            referer,
+            user_agent,
+            None,
+            on_progress,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn download_media_cancellable<F>(
+        &self,
+        url: &str,
+        format_id: &str,
+        output_template: &str,
+        raw_cookies: Option<&str>,
+        referer: Option<&str>,
+        user_agent: Option<&str>,
+        cancel_flag: Option<Arc<AtomicBool>>,
         on_progress: F,
     ) -> Result<()>
     where
@@ -368,19 +570,121 @@ impl YtDlpMediaEngine {
             subtitle_languages: None,
             sponsorblock_mode,
             hls_resilient_fallback: false,
+            extractor_args: None,
         };
-        self.download_media_request(req, raw_cookies, on_progress)
+        self.download_media_request_cancellable(req, raw_cookies, cancel_flag, on_progress)
             .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn download_media_detailed<F, D>(
+        &self,
+        url: &str,
+        format_id: &str,
+        output_template: &str,
+        raw_cookies: Option<&str>,
+        referer: Option<&str>,
+        user_agent: Option<&str>,
+        cancel_flag: Option<Arc<AtomicBool>>,
+        on_progress: F,
+        on_destination: D,
+    ) -> Result<MediaDownloadOutcome>
+    where
+        F: FnMut(MediaProgressUpdate),
+        D: FnMut(PathBuf),
+    {
+        let mut audio_extract_format = None;
+        let mut is_audio_only = false;
+        let mut clean_format = format_id.trim().to_string();
+        let mut sponsorblock_mode = SponsorBlockMode::Off;
+
+        if clean_format.contains('|') {
+            let mut parts = clean_format.split('|');
+            let base = parts.next().unwrap_or_default().trim().to_string();
+            for opt in parts {
+                if let Some(af) = opt.strip_prefix("audio=") {
+                    if !af.trim().is_empty() {
+                        audio_extract_format = Some(af.trim().to_string());
+                        is_audio_only = true;
+                    }
+                } else if let Some(sb) = opt.strip_prefix("sb=") {
+                    sponsorblock_mode = match sb.trim() {
+                        "mark" => SponsorBlockMode::MarkChapters,
+                        "remove" => SponsorBlockMode::Remove,
+                        _ => SponsorBlockMode::Off,
+                    };
+                }
+            }
+            clean_format = base;
+        } else if clean_format.contains("bestaudio") && !clean_format.contains("bestvideo") {
+            is_audio_only = true;
+        }
+
+        let req = YtDlpDownloadRequest {
+            url: url.to_string(),
+            format_id: clean_format,
+            output_template: output_template.to_string(),
+            ffmpeg_location: self.ffmpeg_path.clone().filter(|p| p.exists()),
+            cookie_file: None,
+            referer: referer.map(ToOwned::to_owned),
+            user_agent: user_agent.map(ToOwned::to_owned),
+            audio_extract_format,
+            is_audio_only,
+            embed_subtitles: false,
+            subtitle_languages: None,
+            sponsorblock_mode,
+            hls_resilient_fallback: false,
+            extractor_args: None,
+        };
+        self.download_media_request_detailed(
+            req,
+            raw_cookies,
+            cancel_flag,
+            on_progress,
+            on_destination,
+        )
+        .await
     }
 
     pub async fn download_media_request<F>(
         &self,
-        mut req: YtDlpDownloadRequest,
+        req: YtDlpDownloadRequest,
         raw_cookies: Option<&str>,
-        mut on_progress: F,
+        on_progress: F,
     ) -> Result<()>
     where
         F: FnMut(MediaProgressUpdate),
+    {
+        self.download_media_request_cancellable(req, raw_cookies, None, on_progress)
+            .await
+    }
+
+    pub async fn download_media_request_cancellable<F>(
+        &self,
+        req: YtDlpDownloadRequest,
+        raw_cookies: Option<&str>,
+        cancel_flag: Option<Arc<AtomicBool>>,
+        on_progress: F,
+    ) -> Result<()>
+    where
+        F: FnMut(MediaProgressUpdate),
+    {
+        self.download_media_request_detailed(req, raw_cookies, cancel_flag, on_progress, |_| {})
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn download_media_request_detailed<F, D>(
+        &self,
+        mut req: YtDlpDownloadRequest,
+        raw_cookies: Option<&str>,
+        cancel_flag: Option<Arc<AtomicBool>>,
+        mut on_progress: F,
+        mut on_destination: D,
+    ) -> Result<MediaDownloadOutcome>
+    where
+        F: FnMut(MediaProgressUpdate),
+        D: FnMut(PathBuf),
     {
         if !self.is_available() {
             return Err(CoreError::NotFound(format!(
@@ -388,65 +692,159 @@ impl YtDlpMediaEngine {
                 self.yt_dlp_path.display()
             )));
         }
+        if cancel_flag
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Acquire))
+        {
+            return Err(CoreError::Canceled);
+        }
 
         let cookie_guard = match raw_cookies.filter(|s| !s.trim().is_empty()) {
             Some(c) => Some(write_ephemeral_cookie_file(&self.temp_dir, &req.url, c)?),
             None => None,
         };
-        if req.cookie_file.is_none() {
-            req.cookie_file = cookie_guard.as_ref().map(|c| c.path().to_path_buf());
-        }
         if req.ffmpeg_location.is_none() {
             req.ffmpeg_location = self.ffmpeg_path.clone().filter(|p| p.exists());
         }
 
-        let first_err = match self.run_yt_dlp_once(&req, &mut on_progress).await {
-            Ok(()) => {
-                drop(cookie_guard);
-                return Ok(());
-            }
-            Err(e) => e,
+        let is_yt = is_youtube_url(&req.url);
+        let is_playlist = is_direct_playlist_url(&req.url);
+        let is_audio = req.is_audio_only || req.audio_extract_format.is_some();
+        let relaxed_fmt = if is_audio {
+            "bestaudio/best".to_string()
+        } else {
+            "bv*+ba/b".to_string()
         };
 
-        // v0.3.0 HLS HTTP 400 resilience: retry once using native HLS downloader & clean headers.
-        let err_lower = first_err.to_string().to_ascii_lowercase();
-        let looks_like_hls_400 = err_lower.contains("http error 400")
-            || err_lower.contains("400 bad request")
-            || (err_lower.contains("m3u8") && err_lower.contains("403"));
-        if looks_like_hls_400 && !req.hls_resilient_fallback {
-            let mut retry_req = req.clone();
-            retry_req.hls_resilient_fallback = true;
-            if self
-                .run_yt_dlp_once(&retry_req, &mut on_progress)
+        // V1-parity multi-attempt strategy ladder:
+        // - YouTube tries WITHOUT cookies first (avoids PO-token / format-unavailable errors),
+        //   then android_vr/tv_embedded client, then with cookies as final fallback.
+        // - HLS/DASH tries clean referer first, then cookies, then headerless native HLS.
+        // - Other sites try with cookies first, then without cookies, then minimal relaxed.
+        let mut attempts: Vec<YtDlpDownloadRequest> = Vec::new();
+        let make_attempt = |use_cookies: bool,
+                            ext_args: Option<&str>,
+                            relaxed: bool,
+                            hls_fallback: bool|
+         -> YtDlpDownloadRequest {
+            let mut r = req.clone();
+            r.cookie_file = if use_cookies {
+                req.cookie_file
+                    .clone()
+                    .or_else(|| cookie_guard.as_ref().map(|c| c.path().to_path_buf()))
+            } else {
+                None
+            };
+            r.extractor_args = ext_args.map(ToOwned::to_owned);
+            if relaxed {
+                r.format_id = relaxed_fmt.clone();
+            }
+            if hls_fallback {
+                r.hls_resilient_fallback = true;
+            }
+            r
+        };
+
+        let has_cookies = req.cookie_file.is_some() || cookie_guard.is_some();
+        if is_yt {
+            attempts.push(make_attempt(false, None, false, false));
+            attempts.push(make_attempt(
+                false,
+                Some("youtube:player_client=android_vr,tv_embedded,web"),
+                true,
+                false,
+            ));
+            if has_cookies {
+                attempts.push(make_attempt(true, None, true, false));
+            }
+        } else if is_playlist {
+            attempts.push(make_attempt(false, None, false, false));
+            if has_cookies {
+                attempts.push(make_attempt(true, None, false, false));
+            }
+            attempts.push(make_attempt(false, None, true, true));
+        } else {
+            if has_cookies {
+                attempts.push(make_attempt(true, None, false, false));
+            }
+            attempts.push(make_attempt(false, None, false, false));
+            attempts.push(make_attempt(false, None, true, true));
+        }
+
+        let mut last_err: Option<CoreError> = None;
+        for (idx, attempt_req) in attempts.into_iter().enumerate() {
+            if idx > 0 {
+                crate::ActivityLog::record(
+                    "WARN",
+                    "Media",
+                    &format!(
+                        "yt-dlp retrying attempt #{} for {} (cookies={}, ext={:?})",
+                        idx + 1,
+                        attempt_req.url,
+                        attempt_req.cookie_file.is_some(),
+                        attempt_req.extractor_args
+                    ),
+                );
+            }
+            match self
+                .run_yt_dlp_once(
+                    &attempt_req,
+                    cancel_flag.as_ref(),
+                    &mut on_progress,
+                    &mut on_destination,
+                )
                 .await
-                .is_ok()
             {
-                drop(cookie_guard);
-                return Ok(());
+                Ok(outcome) => {
+                    drop(cookie_guard);
+                    return Ok(outcome);
+                }
+                Err(CoreError::Canceled) => {
+                    drop(cookie_guard);
+                    return Err(CoreError::Canceled);
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                }
             }
         }
 
         drop(cookie_guard);
-        Err(first_err)
+        Err(last_err.unwrap_or_else(|| CoreError::Internal("yt-dlp download failed".into())))
     }
 
-    async fn run_yt_dlp_once<F>(
+    async fn run_yt_dlp_once<F, D>(
         &self,
         req: &YtDlpDownloadRequest,
+        cancel_flag: Option<&Arc<AtomicBool>>,
         on_progress: &mut F,
-    ) -> Result<()>
+        on_destination: &mut D,
+    ) -> Result<MediaDownloadOutcome>
     where
         F: FnMut(MediaProgressUpdate),
+        D: FnMut(PathBuf),
     {
-        let args = build_yt_dlp_args(req);
+        if cancel_flag.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(CoreError::Canceled);
+        }
 
-        let mut child = Command::new(&self.yt_dlp_path)
-            .args(&args)
+        let mut args = build_yt_dlp_args(req);
+        if !args.iter().any(|a| a == "--js-runtimes") {
+            if let Some(deno) = find_companion_deno(&self.yt_dlp_path) {
+                let pos = args.iter().position(|a| a == "--").unwrap_or(args.len());
+                args.insert(pos, format!("deno:{}", deno.to_string_lossy()));
+                args.insert(pos, "--js-runtimes".to_string());
+            }
+        }
+
+        let mut cmd = Command::new(&self.yt_dlp_path);
+        cmd.args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
+            .kill_on_drop(true);
+        apply_yt_dlp_process_env(&mut cmd, &self.yt_dlp_path);
+        let mut child = cmd.spawn()?;
 
         let stderr_handle = child.stderr.take().map(|mut stderr| {
             tokio::spawn(async move {
@@ -466,16 +864,60 @@ impl YtDlpMediaEngine {
             })
         });
 
+        let mut resolved_path: Option<PathBuf> = None;
+        let mut last_total_bytes: i64 = -1;
+
         if let Some(stdout) = child.stdout.take() {
             let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if let Some(upd) = YtDlpParser::parse_progress_line(&line) {
-                    on_progress(upd);
+            loop {
+                if cancel_flag.is_some_and(|c| c.load(Ordering::Acquire)) {
+                    let _ = child.kill().await;
+                    if let Some(h) = stderr_handle {
+                        h.abort();
+                    }
+                    return Err(CoreError::Canceled);
+                }
+                tokio::select! {
+                    res = lines.next_line() => {
+                        match res {
+                            Ok(Some(line)) => {
+                                if let Some(dst) = try_extract_destination_path(&line) {
+                                    let p = PathBuf::from(&dst);
+                                    resolved_path = Some(p.clone());
+                                    on_destination(p);
+                                }
+                                if let Some(upd) = YtDlpParser::parse_progress_line(&line) {
+                                    if upd.total_bytes > 0 {
+                                        last_total_bytes = upd.total_bytes;
+                                    }
+                                    on_progress(upd);
+                                }
+                            }
+                            Ok(None) | Err(_) => break,
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(150)), if cancel_flag.is_some() => {}
                 }
             }
         }
 
-        let status = child.wait().await?;
+        let status = loop {
+            if cancel_flag.is_some_and(|c| c.load(Ordering::Acquire)) {
+                let _ = child.kill().await;
+                if let Some(h) = stderr_handle {
+                    h.abort();
+                }
+                return Err(CoreError::Canceled);
+            }
+            if let Some(s) = child.try_wait()? {
+                break s;
+            }
+            if cancel_flag.is_some() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            } else {
+                break child.wait().await?;
+            }
+        };
         let stderr_tail = match stderr_handle {
             Some(h) => h.await.unwrap_or_default(),
             None => String::new(),
@@ -487,6 +929,9 @@ impl YtDlpMediaEngine {
                 stderr_tail.trim()
             )));
         }
-        Ok(())
+        Ok(MediaDownloadOutcome {
+            final_path: resolved_path,
+            total_bytes: last_total_bytes,
+        })
     }
 }

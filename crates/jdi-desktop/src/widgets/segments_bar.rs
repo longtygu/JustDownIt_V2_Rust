@@ -1,77 +1,113 @@
-use iced::mouse;
-use iced::widget::canvas::{self, Frame, Geometry, Path, Stroke};
-use iced::{Color, Point, Rectangle, Renderer, Size, Theme};
+use iced::widget::{container, horizontal_space, row};
+use iced::{Background, Border, Color, Element, Length, Shadow};
 use jdi_core::models::{ChunkSnapshot, ChunkState};
 
 use crate::theme::with_alpha;
 
-/// Renders all dynamic segments proportionally across the entire file length in a single
-/// compact Canvas map (blue = active, green = completed, red = failed, subtle = pending).
-#[derive(Debug, Clone)]
-pub struct CompactSegmentsProgram {
-    pub total_bytes: i64,
-    pub chunks: Vec<ChunkSnapshot>,
-    pub bg_color: Color,
-    pub active_color: Color,
-    pub completed_color: Color,
-    pub failed_color: Color,
-    pub border_color: Color,
-}
+/// Pure-quad proportional segment map (zero `Canvas` dependency so it renders reliably
+/// on both `wgpu` and `tiny-skia`).
+pub fn compact_segments_bar<'a, M: 'a>(
+    chunks: &[ChunkSnapshot],
+    height: f32,
+    bg_color: Color,
+    active_color: Color,
+    completed_color: Color,
+    failed_color: Color,
+    border_color: Color,
+) -> Element<'a, M> {
+    let mut seg_row = row![].spacing(2).width(Length::Fill).height(Length::Fill);
 
-impl<M> canvas::Program<M> for CompactSegmentsProgram {
-    type State = ();
+    for ch in chunks.iter().take(32) {
+        let len = (ch.end_offset - ch.start_offset + 1).max(1);
+        let done = (ch.current_offset - ch.start_offset).clamp(0, len);
+        let pct = ((done as f64 / len as f64) * 100.0).round() as u16;
+        let fill_col = match ch.state {
+            ChunkState::Completed => completed_color,
+            ChunkState::Active => active_color,
+            ChunkState::Failed => failed_color,
+            ChunkState::Pending => with_alpha(active_color, 0.25),
+        };
 
-    fn draw(
-        &self,
-        _state: &Self::State,
-        renderer: &Renderer,
-        _theme: &Theme,
-        bounds: Rectangle,
-        _cursor: mouse::Cursor,
-    ) -> Vec<Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        let w = bounds.width.max(1.0);
-        let h = bounds.height.max(1.0);
+        let inner: Element<'a, M> = if pct >= 100 {
+            container(horizontal_space())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(fill_col)),
+                    text_color: None,
+                    border: Border::default(),
+                    shadow: Shadow::default(),
+                })
+                .into()
+        } else if pct == 0 {
+            container(horizontal_space())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(bg_color)),
+                    text_color: None,
+                    border: Border::default(),
+                    shadow: Shadow::default(),
+                })
+                .into()
+        } else {
+            let filled = pct.max(1);
+            let rem = (100 - filled).max(1);
+            row![
+                container(horizontal_space())
+                    .width(Length::FillPortion(filled))
+                    .height(Length::Fill)
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(fill_col)),
+                        text_color: None,
+                        border: Border::default(),
+                        shadow: Shadow::default(),
+                    }),
+                container(horizontal_space())
+                    .width(Length::FillPortion(rem))
+                    .height(Length::Fill)
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(bg_color)),
+                        text_color: None,
+                        border: Border::default(),
+                        shadow: Shadow::default(),
+                    }),
+            ]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+        };
 
-        frame.fill_rectangle(Point::ORIGIN, Size::new(w, h), self.bg_color);
-
-        let total = self.total_bytes.max(1) as f64;
-        for chunk in &self.chunks {
-            let seg_len = (chunk.end_offset - chunk.start_offset + 1).max(0) as f64;
-            if seg_len <= 0.0 {
-                continue;
-            }
-            let x0 = ((chunk.start_offset as f64) / total) as f32 * w;
-            let seg_w = ((seg_len / total) as f32 * w).max(1.0);
-
-            let done_bytes = (chunk.current_offset - chunk.start_offset)
-                .clamp(0, chunk.end_offset - chunk.start_offset + 1)
-                as f64;
-            let fill_w = ((done_bytes / total) as f32 * w).clamp(0.0, seg_w);
-
-            let fill_col = match chunk.state {
-                ChunkState::Completed => self.completed_color,
-                ChunkState::Active => self.active_color,
-                ChunkState::Failed => self.failed_color,
-                ChunkState::Pending => with_alpha(self.active_color, 0.25),
-            };
-
-            if fill_w > 0.0 {
-                frame.fill_rectangle(Point::new(x0, 1.0), Size::new(fill_w, h - 2.0), fill_col);
-            }
-
-            // Thin divider between segments so work-stealing splits are visibly clear.
-            if x0 > 0.5 {
-                let divider = Path::line(Point::new(x0, 0.0), Point::new(x0, h));
-                frame.stroke(
-                    &divider,
-                    Stroke::default()
-                        .with_color(with_alpha(self.border_color, 0.7))
-                        .with_width(1.0),
-                );
-            }
-        }
-
-        vec![frame.into_geometry()]
+        seg_row = seg_row.push(
+            container(inner)
+                .width(Length::FillPortion(1))
+                .height(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(bg_color)),
+                    text_color: None,
+                    border: Border {
+                        color: with_alpha(border_color, 0.65),
+                        width: 1.0,
+                        radius: 3.0.into(),
+                    },
+                    shadow: Shadow::default(),
+                }),
+        );
     }
+
+    container(seg_row)
+        .width(Length::Fill)
+        .height(Length::Fixed(height))
+        .padding(3)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(bg_color)),
+            text_color: None,
+            border: Border {
+                color: border_color,
+                width: 1.0,
+                radius: 6.0.into(),
+            },
+            shadow: Shadow::default(),
+        })
+        .into()
 }

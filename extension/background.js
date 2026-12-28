@@ -1,5 +1,11 @@
-const NATIVE_HOST_NAME = "com.justdownit.nativehost";
-const LOCAL_BRIDGE_URL = "http://127.0.0.1:17891/ipc";
+const NATIVE_HOST_NAME = "com.justdownit.v2.nativehost";
+const LOCAL_BRIDGE_URL = "http://127.0.0.1:17892/ipc";
+const CLIENT_HEADER_VALUE = "justdownit-v2-extension";
+const CONFIG_STORAGE_KEY = "jdiV2Config";
+const CONTEXT_MENU_LINK_ID = "jdi-v2-download-link";
+const MAX_URL_LENGTH = 8192;
+const MAX_CACHED_TABS = 60;
+const MAX_STREAMS_PER_TAB = 60;
 const DEFAULT_MIN_SIZE_BYTES = 5 * 1024 * 1024; // 5 MB
 const DEFAULT_EXTENSIONS = [
   ".zip", ".rar", ".7z", ".tar", ".gz", ".iso", ".exe", ".msi",
@@ -38,6 +44,56 @@ const tabStreams = new Map(); // tabId -> Map<streamUrl, streamEntry>
 const tabMetadata = new Map(); // tabId -> { pageUrl, host, title, thumbnail, duration, isKnownVideoPage, isYouTube, directSources }
 const headerMetadataCache = new Map(); // url -> { filename, mime, size, ts }
 const handledDownloadIds = new Set();
+
+function isSafeHttpUrl(raw) {
+  if (typeof raw !== "string") return false;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > MAX_URL_LENGTH || /[\r\n\0]/.test(trimmed)) {
+    return false;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+function sanitizeFilename(raw) {
+  if (typeof raw !== "string") return "";
+  const leaf = raw
+    .replace(/[\r\n\0<>:"|?*]/g, "_")
+    .split(/[\\/]/)
+    .pop()
+    ?.trim() || "";
+  if (!leaf || leaf === "." || leaf === "..") return "";
+  return leaf.slice(0, 240);
+}
+
+function sanitizeText(raw, maxLen = 240) {
+  if (typeof raw !== "string") return "";
+  return raw.replace(/[\r\n\0]/g, " ").trim().slice(0, maxLen);
+}
+
+function registerContextMenus() {
+  if (!chrome.contextMenus) return;
+  try {
+    chrome.contextMenus.removeAll(() => {
+      try {
+        chrome.contextMenus.create({
+          id: CONTEXT_MENU_LINK_ID,
+          title: "Tải bằng JustDownIt V2",
+          contexts: ["link", "video", "audio"],
+          targetUrlPatterns: ["http://*/*", "https://*/*"]
+        });
+      } catch {
+        // Ignore duplicate creation errors on rapid reloads.
+      }
+    });
+  } catch {
+    // Ignore if contextMenus unavailable.
+  }
+}
 
 function normalizeHost(input) {
   if (!input) {
@@ -150,7 +206,7 @@ function getCachedHeaderMetadata(url) {
 
 async function persistConfig() {
   try {
-    await chrome.storage.local.set({ jdiConfig: config });
+    await chrome.storage.local.set({ [CONFIG_STORAGE_KEY]: config });
   } catch {
     // Ignore storage write errors.
   }
@@ -176,9 +232,9 @@ async function ensureConfigLoaded() {
     return;
   }
   try {
-    const stored = await chrome.storage.local.get("jdiConfig");
-    if (stored && stored.jdiConfig) {
-      applyStoredConfig(stored.jdiConfig);
+    const stored = await chrome.storage.local.get(CONFIG_STORAGE_KEY);
+    if (stored && stored[CONFIG_STORAGE_KEY]) {
+      applyStoredConfig(stored[CONFIG_STORAGE_KEY]);
     }
   } catch {
     // Ignore storage read errors.
@@ -187,8 +243,8 @@ async function ensureConfigLoaded() {
 }
 
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === "local" && changes.jdiConfig && changes.jdiConfig.newValue) {
-    applyStoredConfig(changes.jdiConfig.newValue);
+  if (area === "local" && changes[CONFIG_STORAGE_KEY] && changes[CONFIG_STORAGE_KEY].newValue) {
+    applyStoredConfig(changes[CONFIG_STORAGE_KEY].newValue);
     configLoaded = true;
     updateGlobalBadge();
   }
@@ -214,7 +270,7 @@ async function sendViaLocalBridge(payload, timeoutMs = 1200) {
   try {
     const res = await fetch(LOCAL_BRIDGE_URL, {
       method: "POST",
-      headers: { "Content-Type": "application/json", "X-JDI-Client": "justdownit-extension" },
+      headers: { "Content-Type": "application/json", "X-JDI-Client": CLIENT_HEADER_VALUE },
       body: JSON.stringify(payload),
       signal: controller.signal
     });
@@ -303,27 +359,27 @@ async function runConnectionDiagnostics() {
   const nativeErr = (nativeRes.error || "").toLowerCase();
 
   let diagnosisCode = "connected";
-  let diagnosisSummary = "Đã kết nối ổn định với phần mềm JustDownIt.";
+  let diagnosisSummary = "Đã kết nối ổn định với phần mềm JustDownIt V2.";
   const steps = [];
 
   if (!connected) {
     if (nativeErr.includes("not found")) {
       diagnosisCode = "native_host_missing";
-      diagnosisSummary = "Chưa đăng ký Native Messaging Host hoặc JustDownIt chưa khởi chạy.";
-      steps.push("1. Mở ứng dụng JustDownIt trên Windows.");
+      diagnosisSummary = "Chưa đăng ký Native Messaging Host V2 hoặc JustDownIt V2 chưa khởi chạy.";
+      steps.push("1. Mở ứng dụng JustDownIt V2 trên máy.");
       steps.push("2. Vào Cài đặt → Trình duyệt & Web UI → bấm 'Tự dò & Cài đặt tự động'.");
-      steps.push("3. Quay lại đây và bấm 'Thử kết nối lại'.");
+      steps.push("3. Quay lại đây và bấm 'Thử lại'.");
     } else if (nativeErr.includes("forbidden") || nativeErr.includes("access")) {
       diagnosisCode = "origin_mismatch";
-      diagnosisSummary = "Extension ID chưa nằm trong danh sách được phép của NativeHost.";
-      steps.push("1. Mở JustDownIt → Cài đặt → Trình duyệt & Web UI.");
-      steps.push("2. Bấm 'Tự dò & Cài đặt tự động' để tự đồng bộ lại mã Extension ID.");
+      diagnosisSummary = "Extension ID V2 chưa nằm trong danh sách được phép của NativeHost V2.";
+      steps.push("1. Mở JustDownIt V2 → Cài đặt → Trình duyệt & Web UI.");
+      steps.push("2. Bấm 'Tự dò & Cài đặt tự động' để đồng bộ mã Extension ID V2.");
     } else {
       diagnosisCode = "app_not_running";
-      diagnosisSummary = "Không tìm thấy phần mềm JustDownIt đang chạy trên máy.";
-      steps.push("1. Hãy mở ứng dụng JustDownIt (hoặc kiểm tra biểu tượng dưới khay hệ thống).");
-      steps.push("2. Kiểm tra tường lửa/Antivirus không chặn cổng cục bộ 127.0.0.1:17891.");
-      steps.push("3. Bấm 'Thử kết nối lại' bên dưới.");
+      diagnosisSummary = "Không tìm thấy phần mềm JustDownIt V2 đang chạy trên máy.";
+      steps.push("1. Hãy mở ứng dụng JustDownIt V2 (hoặc kiểm tra biểu tượng dưới khay hệ thống).");
+      steps.push("2. Kiểm tra tường lửa/Antivirus không chặn cổng cục bộ 127.0.0.1:17892.");
+      steps.push("3. Bấm 'Thử lại' bên dưới.");
     }
   }
 
@@ -388,26 +444,43 @@ function getRootDomain(hostname) {
 async function getCookieHeaderForUrl(url) {
   try {
     const cookieMap = new Map();
+    // `chrome.cookies.getAll({ url })` already returns every cookie Chrome itself sends for
+    // `url` (respecting Domain, Path, Secure, and SameSite). Never merge arbitrary sibling
+    // subdomain cookies (e.g. Gmail/Docs/Calendar on `google.com`) into Google Takeout or CDN
+    // downloads, as oversized/foreign Cookie headers cause HTTP 400 Bad Request on GFE.
     const urlCookies = await chrome.cookies.getAll({ url });
     for (const c of urlCookies || []) {
-      if (c && c.name) {
+      if (c && c.name && !/[\r\n\0]/.test(c.name) && !/[\r\n\0]/.test(String(c.value || ""))) {
         cookieMap.set(c.name, c.value);
       }
     }
 
-    try {
-      const parsed = new URL(url);
-      const rootDomain = getRootDomain(parsed.hostname);
-      if (rootDomain) {
-        const domainCookies = await chrome.cookies.getAll({ domain: rootDomain });
-        for (const c of domainCookies || []) {
-          if (c && c.name && !cookieMap.has(c.name)) {
-            cookieMap.set(c.name, c.value);
+    if (cookieMap.size === 0) {
+      try {
+        const parsed = new URL(url);
+        const host = (parsed.hostname || "").toLowerCase();
+        const isGoogleDownloadHost =
+          host.endsWith(".usercontent.google.com") || host.endsWith(".googleusercontent.com");
+        const rootDomain = getRootDomain(host);
+        if (rootDomain && !isGoogleDownloadHost) {
+          const domainCookies = await chrome.cookies.getAll({ domain: rootDomain });
+          for (const c of domainCookies || []) {
+            if (
+              c &&
+              c.name &&
+              c.domain &&
+              c.domain.startsWith(".") &&
+              !cookieMap.has(c.name) &&
+              !/[\r\n\0]/.test(c.name) &&
+              !/[\r\n\0]/.test(String(c.value || ""))
+            ) {
+              cookieMap.set(c.name, c.value);
+            }
           }
         }
+      } catch {
+        // Ignore invalid URL domain extraction.
       }
-    } catch {
-      // Ignore invalid URL domain extraction.
     }
 
     if (cookieMap.size === 0) {
@@ -500,6 +573,7 @@ function updateGlobalBadge(tabId) {
 }
 
 chrome.runtime.onInstalled.addListener(() => {
+  registerContextMenus();
   ensureConfigLoaded().then(() => {
     updateGlobalBadge();
     syncConfigWithDesktop();
@@ -507,11 +581,34 @@ chrome.runtime.onInstalled.addListener(() => {
 });
 
 chrome.runtime.onStartup.addListener(() => {
+  registerContextMenus();
   ensureConfigLoaded().then(() => {
     updateGlobalBadge();
     syncConfigWithDesktop();
   });
 });
+
+if (chrome.contextMenus && chrome.contextMenus.onClicked) {
+  chrome.contextMenus.onClicked.addListener(async (info, tab) => {
+    if (info.menuItemId !== CONTEXT_MENU_LINK_ID) return;
+    const rawUrl = info.linkUrl || info.srcUrl || "";
+    if (!isSafeHttpUrl(rawUrl)) return;
+    const referer = isSafeHttpUrl(info.pageUrl || tab?.url || "") ? (info.pageUrl || tab?.url || "") : "";
+    const cookies = await getCookieHeaderForUrl(rawUrl);
+    await sendToDesktop({
+      type: "add_download",
+      requestId: crypto.randomUUID(),
+      url: rawUrl,
+      pageTitle: sanitizeText(tab?.title || ""),
+      filename: "",
+      cookies,
+      userAgent: navigator.userAgent,
+      referer,
+      mimeType: "",
+      fileSize: -1
+    });
+  });
+}
 
 async function interceptBrowserDownload(downloadItem, explicitFilename) {
   if (!downloadItem || handledDownloadIds.has(downloadItem.id)) {
@@ -848,6 +945,10 @@ chrome.webRequest.onHeadersReceived.addListener(
     }
 
     if (!tabStreams.has(details.tabId)) {
+      if (tabStreams.size >= MAX_CACHED_TABS) {
+        const oldestTab = tabStreams.keys().next().value;
+        if (oldestTab !== undefined) tabStreams.delete(oldestTab);
+      }
       tabStreams.set(details.tabId, new Map());
     }
 
@@ -859,6 +960,10 @@ chrome.webRequest.onHeadersReceived.addListener(
 
     const map = tabStreams.get(details.tabId);
     if (!map.has(normalizedUrl)) {
+      if (map.size >= MAX_STREAMS_PER_TAB) {
+        const oldestUrl = map.keys().next().value;
+        if (oldestUrl !== undefined) map.delete(oldestUrl);
+      }
       map.set(normalizedUrl, {
         url: normalizedUrl,
         type: streamType,
@@ -894,22 +999,46 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   }
 });
 
+const CONTENT_SCRIPT_ALLOWED_ACTIONS = new Set([
+  "MARK_BYPASS",
+  "PAGE_MEDIA_METADATA",
+  "GET_TAB_STREAMS",
+  "DOWNLOAD_VIDEO_OVERLAY",
+  "DISABLE_OVERLAY_SITE"
+]);
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  if (!msg || !msg.action) {
+  if (!msg || typeof msg.action !== "string") {
+    return false;
+  }
+  // Strict sender isolation: reject external extensions or untrusted pages.
+  if (sender?.id !== chrome.runtime.id) {
+    return false;
+  }
+  // Privilege separation: content scripts (sender.tab present) may only invoke content-scoped actions.
+  const isFromContentScript = Boolean(sender?.tab);
+  if (isFromContentScript && !CONTENT_SCRIPT_ALLOWED_ACTIONS.has(msg.action)) {
+    sendResponse({ ok: false, error: "Unauthorized action from content script" });
     return false;
   }
 
   if (msg.action === "MARK_BYPASS") {
-    bypassUntilMs = Date.now() + (msg.durationMs || 2500);
+    const rawDur = typeof msg.durationMs === "number" && Number.isFinite(msg.durationMs) ? msg.durationMs : 2500;
+    const clampedDur = Math.min(5000, Math.max(500, rawDur));
+    bypassUntilMs = Date.now() + clampedDur;
     sendResponse({ ok: true });
     return false;
   }
 
   if (msg.action === "PAGE_MEDIA_METADATA") {
     const tabId = sender?.tab?.id;
-    if (typeof tabId === "number" && tabId >= 0 && msg.metadata) {
+    if (typeof tabId === "number" && tabId >= 0 && msg.metadata && typeof msg.metadata === "object") {
       const host = normalizeHost(msg.metadata.pageUrl || msg.metadata.host);
       if (!isScanDisabledFor(host)) {
+        if (tabMetadata.size >= MAX_CACHED_TABS && !tabMetadata.has(tabId)) {
+          const oldestTab = tabMetadata.keys().next().value;
+          if (oldestTab !== undefined) tabMetadata.delete(oldestTab);
+        }
         tabMetadata.set(tabId, msg.metadata);
         updateGlobalBadge(tabId);
       }
@@ -1169,22 +1298,28 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.action === "DOWNLOAD_VIDEO_OVERLAY") {
     (async () => {
       try {
+        if (!isSafeHttpUrl(msg.url)) {
+          sendResponse({ ok: false, message: "Invalid or unsupported URL scheme" });
+          return;
+        }
+        const safeReferer = isSafeHttpUrl(msg.referer) ? msg.referer.trim() : "";
+        const safeTitle = sanitizeText(msg.title || "");
         const cached = getCachedHeaderMetadata(msg.url);
-        const cookies = await getMergedCookies(msg.url, msg.referer);
+        const cookies = await getMergedCookies(msg.url, safeReferer);
         const isDirect = msg.formatPreset === "direct";
         const ext = inferMediaExtension(msg.url, cached?.mime || "", msg.streamType || "");
         const ack = await sendToDesktop({
           type: isDirect ? "add_download" : "download_media",
           requestId: crypto.randomUUID(),
-          url: msg.url,
-          pageTitle: msg.title || "",
-          streamType: msg.streamType || (isDirect ? "video" : "media"),
-          formatPreset: msg.formatPreset || "picker",
-          filename: msg.title ? `${msg.title}${ext}` : ((cached && cached.filename) || ""),
+          url: msg.url.trim(),
+          pageTitle: safeTitle,
+          streamType: sanitizeText(msg.streamType || (isDirect ? "video" : "media"), 32),
+          formatPreset: sanitizeText(msg.formatPreset || "picker", 32),
+          filename: sanitizeFilename(safeTitle ? `${safeTitle}${ext}` : ((cached && cached.filename) || "")),
           cookies,
           userAgent: navigator.userAgent,
-          referer: msg.referer || "",
-          mimeType: (cached && cached.mime) || ""
+          referer: safeReferer,
+          mimeType: sanitizeText((cached && cached.mime) || "", 128)
         });
         sendResponse(ack);
       } catch (err) {
@@ -1197,19 +1332,24 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.action === "DOWNLOAD_STREAM") {
     (async () => {
       try {
+        if (!isSafeHttpUrl(msg.url)) {
+          sendResponse({ ok: false, message: "Invalid or unsupported URL scheme" });
+          return;
+        }
+        const safeReferer = isSafeHttpUrl(msg.referer) ? msg.referer.trim() : "";
         const cached = getCachedHeaderMetadata(msg.url);
-        const cookies = await getMergedCookies(msg.url, msg.referer);
+        const cookies = await getMergedCookies(msg.url, safeReferer);
         const ack = await sendToDesktop({
           type: "add_download",
           requestId: crypto.randomUUID(),
-          url: msg.url,
-          pageTitle: msg.title || "",
-          streamType: msg.streamType || "",
-          filename: msg.filename || (cached && cached.filename) || "",
+          url: msg.url.trim(),
+          pageTitle: sanitizeText(msg.title || ""),
+          streamType: sanitizeText(msg.streamType || "", 32),
+          filename: sanitizeFilename(msg.filename || (cached && cached.filename) || ""),
           cookies,
           userAgent: navigator.userAgent,
-          referer: msg.referer || "",
-          mimeType: msg.mimeType || (cached && cached.mime) || "",
+          referer: safeReferer,
+          mimeType: sanitizeText(msg.mimeType || (cached && cached.mime) || "", 128),
           fileSize: typeof msg.fileSize === "number" && msg.fileSize > 0
             ? msg.fileSize
             : (cached && cached.size > 0 ? cached.size : -1)

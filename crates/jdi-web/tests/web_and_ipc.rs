@@ -111,7 +111,7 @@ async fn test_local_ipc_and_loopback_http_bridge_enforce_strict_origin_host_and_
         .post(format!("http://127.0.0.1:{port}/ipc"))
         .header(
             "Origin",
-            "chrome-extension://lomdfpfjmjbepcoifmjbanlmkdojcgjh",
+            "chrome-extension://hajcejabcijcgaaokimkgeklfadhgkbb",
         )
         .body(r#"{"type":"ctl_stats","requestId":"st2"}"#)
         .send()
@@ -122,18 +122,21 @@ async fn test_local_ipc_and_loopback_http_bridge_enforce_strict_origin_host_and_
         .unwrap();
     assert_eq!(http_ctl_blocked["ok"], false);
 
-    // 2. Strict Origin & Host allowlist checks (C1).
+    // 2. Strict Origin & Host allowlist checks (C1) — V1 extension ID must be rejected on V2 bridge.
     assert!(!is_allowed_extension_origin(None));
     assert!(!is_allowed_extension_origin(Some("")));
     assert!(!is_allowed_extension_origin(Some("https://evil.com")));
     assert!(!is_allowed_extension_origin(Some(
         "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     ))); // unregistered extension ID
-    assert!(is_allowed_extension_origin(Some(
+    assert!(!is_allowed_extension_origin(Some(
         "chrome-extension://lomdfpfjmjbepcoifmjbanlmkdojcgjh"
+    ))); // legacy V1 extension ID must stay isolated from V2
+    assert!(is_allowed_extension_origin(Some(
+        "chrome-extension://hajcejabcijcgaaokimkgeklfadhgkbb"
     )));
-    assert!(!is_loopback_host_header(Some("rebind.attacker.test:17891")));
-    assert!(is_loopback_host_header(Some("127.0.0.1:17891")));
+    assert!(!is_loopback_host_header(Some("rebind.attacker.test:17892")));
+    assert!(is_loopback_host_header(Some("127.0.0.1:17892")));
 
     let http = reqwest::Client::new();
 
@@ -152,18 +155,18 @@ async fn test_local_ipc_and_loopback_http_bridge_enforce_strict_origin_host_and_
         .post(format!("http://127.0.0.1:{port}/ipc"))
         .header("Origin", "https://evil.com")
         .header("Content-Type", "application/json")
-        .header("X-JDI-Client", "justdownit-extension")
+        .header("X-JDI-Client", "justdownit-v2-extension")
         .body(r#"{"type":"ping"}"#)
         .send()
         .await
         .unwrap();
     assert_eq!(web_with_header.status(), reqwest::StatusCode::FORBIDDEN);
 
-    // MV3 background service worker omitting Origin WITH non-simple `X-JDI-Client` + JSON -> 200 OK.
+    // MV3 background service worker omitting Origin WITH non-simple V2 `X-JDI-Client` + JSON -> 200 OK.
     let sw_no_origin = http
         .post(format!("http://127.0.0.1:{port}/ipc"))
         .header("Content-Type", "application/json")
-        .header("X-JDI-Client", "justdownit-extension")
+        .header("X-JDI-Client", "justdownit-v2-extension")
         .body(r#"{"type":"ping","requestId":"sw1"}"#)
         .send()
         .await
@@ -215,7 +218,7 @@ async fn test_local_ipc_and_loopback_http_bridge_enforce_strict_origin_host_and_
         .post(format!("http://127.0.0.1:{port}/ipc"))
         .header(
             "Origin",
-            "chrome-extension://lomdfpfjmjbepcoifmjbanlmkdojcgjh",
+            "chrome-extension://hajcejabcijcgaaokimkgeklfadhgkbb",
         )
         .body(r#"{"type":"get_config","requestId":"c1"}"#)
         .send()
@@ -229,7 +232,7 @@ async fn test_local_ipc_and_loopback_http_bridge_enforce_strict_origin_host_and_
             .unwrap()
             .to_str()
             .unwrap(),
-        "chrome-extension://lomdfpfjmjbepcoifmjbanlmkdojcgjh"
+        "chrome-extension://hajcejabcijcgaaokimkgeklfadhgkbb"
     );
     let cfg_json: Value = ok_cfg.json().await.unwrap();
     assert_eq!(cfg_json["type"], "config_sync");
@@ -240,7 +243,7 @@ async fn test_local_ipc_and_loopback_http_bridge_enforce_strict_origin_host_and_
         .post(format!("http://127.0.0.1:{port}/ipc"))
         .header(
             "Origin",
-            "chrome-extension://lomdfpfjmjbepcoifmjbanlmkdojcgjh",
+            "chrome-extension://hajcejabcijcgaaokimkgeklfadhgkbb",
         )
         .body(r#"{"type":"sniffed_media","requestId":"s0","streamUrl":"file:///etc/passwd"}"#)
         .send()
@@ -255,7 +258,7 @@ async fn test_local_ipc_and_loopback_http_bridge_enforce_strict_origin_host_and_
         .post(format!("http://127.0.0.1:{port}/ipc"))
         .header(
             "Origin",
-            "chrome-extension://lomdfpfjmjbepcoifmjbanlmkdojcgjh",
+            "chrome-extension://hajcejabcijcgaaokimkgeklfadhgkbb",
         )
         .body(r#"{"type":"sniffed_media","requestId":"s1","pageUrl":"https://video.example/watch","pageTitle":"Demo","streamUrl":"https://cdn.example/master.m3u8","streamType":"hls"}"#)
         .send()

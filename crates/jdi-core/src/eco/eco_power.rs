@@ -302,7 +302,9 @@ fn compute_policy(
         AC_UI_REFRESH_INTERVAL_MS
     };
 
-    let eco_qos_enabled = active_downloads == 0 || mode_eco_qos || profile == PowerProfile::Battery;
+    // Only throttle the GUI process with OS EcoQoS / PRIO_DARWIN_BG when explicitly requested
+    // by Eco/Heavy24x7 mode or on battery — never throttle an interactive idle GUI on AC power.
+    let eco_qos_enabled = mode_eco_qos || profile == PowerProfile::Battery;
     let prevent_sleep = active_downloads > 0
         && (settings.prevent_sleep_while_downloading
             || effective == DownloadPerformanceMode::Heavy24x7);

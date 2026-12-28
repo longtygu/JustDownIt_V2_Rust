@@ -1,4 +1,5 @@
 use std::io::{ErrorKind, Read};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,6 +14,7 @@ use crate::models::ProbeResult;
 use crate::text::sanitize_filename;
 use crate::{CoreError, Result};
 
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CONSECUTIVE_TIMEOUTS: u32 = 12;
 
@@ -91,6 +93,42 @@ fn build_rustls_connector() -> Result<RustlsConnector> {
     Ok(RustlsConnector::from(Arc::new(config)))
 }
 
+fn connect_tcp_with_timeout(host: &str, port: u16) -> Result<TcpStream> {
+    let addrs: Vec<_> = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| CoreError::Http {
+            status: None,
+            message: format!("FTP DNS resolution failed for {host}:{port}: {e}"),
+        })?
+        .collect();
+    if addrs.is_empty() {
+        return Err(CoreError::Http {
+            status: None,
+            message: format!("FTP DNS returned no addresses for {host}:{port}"),
+        });
+    }
+    let mut last_err = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+            Ok(tcp) => {
+                let _ = tcp.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
+                let _ = tcp.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
+                return Ok(tcp);
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(CoreError::Http {
+        status: None,
+        message: format!(
+            "FTP TCP connect failed for {host}:{port}: {}",
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "unreachable".into())
+        ),
+    })
+}
+
 fn connect_ftp_stream(target: &FtpTarget) -> Result<RustlsFtpStream> {
     if target.use_tls {
         let connector = build_rustls_connector()?;
@@ -102,21 +140,20 @@ fn connect_ftp_stream(target: &FtpTarget) -> Result<RustlsFtpStream> {
             )
             .map_err(|e| CoreError::Security(format!("FTPS implicit TLS connect failed: {e}")))
         } else {
-            let plain =
-                RustlsFtpStream::connect((target.host.as_str(), target.port)).map_err(|e| {
-                    CoreError::Http {
-                        status: None,
-                        message: format!("FTPS TCP connect failed: {e}"),
-                    }
-                })?;
+            let tcp = connect_tcp_with_timeout(&target.host, target.port)?;
+            let plain = RustlsFtpStream::connect_with_stream(tcp).map_err(|e| CoreError::Http {
+                status: None,
+                message: format!("FTPS greeting failed: {e}"),
+            })?;
             plain
                 .into_secure(connector, &target.host)
                 .map_err(|e| CoreError::Security(format!("FTPS AUTH TLS negotiation failed: {e}")))
         }
     } else {
-        RustlsFtpStream::connect((target.host.as_str(), target.port)).map_err(|e| CoreError::Http {
+        let tcp = connect_tcp_with_timeout(&target.host, target.port)?;
+        RustlsFtpStream::connect_with_stream(tcp).map_err(|e| CoreError::Http {
             status: None,
-            message: format!("FTP connect failed: {e}"),
+            message: format!("FTP greeting failed: {e}"),
         })
     }
 }
@@ -213,6 +250,8 @@ fn download_stream(
             status: None,
             message: format!("FTP RETR failed: {e}"),
         })?;
+    let _ = reader.get_ref().set_read_timeout(Some(SOCKET_IO_TIMEOUT));
+    let _ = reader.get_ref().set_write_timeout(Some(SOCKET_IO_TIMEOUT));
 
     let mut offset = resume_offset;
     let mut consecutive_timeouts = 0u32;

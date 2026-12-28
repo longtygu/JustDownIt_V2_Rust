@@ -57,6 +57,7 @@ pub struct DesktopBackend {
     pub remote_zip: Arc<RemoteZipService>,
     pub torrent_engine: AsyncMutex<Option<Arc<TorrentEngine>>>,
     pub active_preview: AsyncMutex<Option<PreviewHandle>>,
+    remote_web_config: AsyncMutex<(bool, String, u16, String)>,
 }
 
 impl std::fmt::Debug for DesktopBackend {
@@ -205,6 +206,12 @@ impl DesktopBackend {
             remote_zip: Arc::new(RemoteZipService::new()),
             torrent_engine: AsyncMutex::new(None),
             active_preview: AsyncMutex::new(None),
+            remote_web_config: AsyncMutex::new((
+                settings.remote_web_api_enabled,
+                settings.remote_web_api_bind_address.clone(),
+                settings.remote_web_api_port,
+                settings.remote_web_api_key.clone(),
+            )),
         });
 
         Ok((backend, settings))
@@ -279,21 +286,35 @@ impl DesktopBackend {
             }
         };
         if let Some(exe) = autostart_exe {
-            let _ = jdi_platform::os_integration::set_autostart(settings.start_with_windows, &exe);
+            let start_with_os = settings.start_with_windows;
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = jdi_platform::os_integration::set_autostart(start_with_os, &exe);
+            })
+            .await;
         }
 
-        if self.remote_web.is_running().await {
-            self.remote_web.stop().await;
-        }
-        if settings.remote_web_api_enabled && !settings.remote_web_api_key.trim().is_empty() {
-            let _ = self
-                .remote_web
-                .start(
-                    &settings.remote_web_api_bind_address,
-                    settings.remote_web_api_port,
-                    &settings.remote_web_api_key,
-                )
-                .await;
+        let desired_web = (
+            settings.remote_web_api_enabled,
+            settings.remote_web_api_bind_address.clone(),
+            settings.remote_web_api_port,
+            settings.remote_web_api_key.clone(),
+        );
+        let mut prev_web = self.remote_web_config.lock().await;
+        if *prev_web != desired_web {
+            if self.remote_web.is_running().await {
+                self.remote_web.stop().await;
+            }
+            if settings.remote_web_api_enabled && !settings.remote_web_api_key.trim().is_empty() {
+                let _ = self
+                    .remote_web
+                    .start(
+                        &settings.remote_web_api_bind_address,
+                        settings.remote_web_api_port,
+                        &settings.remote_web_api_key,
+                    )
+                    .await;
+            }
+            *prev_web = desired_web;
         }
         Ok(())
     }
@@ -317,16 +338,46 @@ impl DesktopBackend {
             .unwrap_or_default()
     }
 
+    pub async fn load_chunks(&self, download_id: &str) -> Vec<jdi_core::models::ChunkSnapshot> {
+        self.download_repo
+            .get_chunks(download_id)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| jdi_core::models::ChunkSnapshot {
+                chunk_index: c.chunk_index,
+                start_offset: c.start_offset,
+                end_offset: c.end_offset,
+                current_offset: c.current_offset,
+                state: c.state,
+            })
+            .collect()
+    }
+
     pub async fn shutdown(&self) {
-        self.scheduler.stop().await;
-        self.ipc_bridge.stop().await;
-        self.remote_web.stop().await;
-        if let Some(preview) = self.active_preview.lock().await.take() {
-            preview.shutdown().await;
+        let _ = tokio::time::timeout(Duration::from_millis(250), self.scheduler.stop()).await;
+        // Gracefully pause active transfers so sparse writers flush and final checkpoints persist.
+        let _ = tokio::time::timeout(Duration::from_millis(800), self.engine.pause_all()).await;
+        let _ = tokio::time::timeout(Duration::from_millis(400), self.ipc_bridge.stop()).await;
+        let _ = tokio::time::timeout(Duration::from_millis(250), self.remote_web.stop()).await;
+        if let Ok(mut guard) =
+            tokio::time::timeout(Duration::from_millis(150), self.active_preview.lock()).await
+        {
+            if let Some(preview) = guard.take() {
+                let _ = tokio::time::timeout(Duration::from_millis(200), preview.shutdown()).await;
+            }
         }
-        if let Some(te) = self.torrent_engine.lock().await.as_ref() {
-            te.shutdown().await;
+        if let Ok(guard) =
+            tokio::time::timeout(Duration::from_millis(200), self.torrent_engine.lock()).await
+        {
+            if let Some(te) = guard.as_ref() {
+                let _ = tokio::time::timeout(Duration::from_millis(350), te.shutdown()).await;
+            }
         }
-        let _ = self.download_repo.checkpoint_wal().await;
+        let _ = tokio::time::timeout(
+            Duration::from_millis(300),
+            self.download_repo.checkpoint_wal(),
+        )
+        .await;
     }
 }

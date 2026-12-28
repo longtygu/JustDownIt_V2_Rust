@@ -47,14 +47,19 @@ fn test_manifest_builders_emit_exact_chromium_and_firefox_contracts() {
 fn test_preferences_scanner_and_extension_directory_sync() {
     let valid_discovered_id = "bcdefghijklmnopabcdefghijklmnopa";
     let spoof_id = "cdefghijklmnopabcdefghijklmnopab";
+    let legacy_v1_id = "lomdfpfjmjbepcoifmjbanlmkdojcgjh";
     let prefs = json!({
         "extensions": {
             "settings": {
                 "otherid": { "manifest": { "name": "Other Tool" } },
                 spoof_id: { "manifest": { "name": "JustDownIt Helper Spoof" } },
-                valid_discovered_id: {
+                legacy_v1_id: {
                     "path": "C:\\Users\\Me\\AppData\\Local\\JustDownIt\\extension",
                     "manifest": { "name": "JustDownIt Browser Integration" }
+                },
+                valid_discovered_id: {
+                    "path": "C:\\Users\\Me\\AppData\\Local\\JustDownIt\\extension-v2",
+                    "manifest": { "name": "JustDownIt V2 Browser Integration" }
                 }
             }
         }

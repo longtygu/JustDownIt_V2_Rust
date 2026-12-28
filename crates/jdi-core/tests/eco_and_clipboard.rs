@@ -52,8 +52,8 @@ fn test_eco_power_service_resolves_all_5_modes_and_auto_adaptation() {
     let power = Arc::new(FakePower::new(PowerSource::Ac));
     let svc = EcoPowerService::new(power.clone(), PortableSettings::default());
 
-    // Idle with 0 downloads enables EcoQoS and disables anti-sleep.
-    assert!(power.eco_enabled.load(Ordering::SeqCst));
+    // Idle on AC power keeps the interactive GUI responsive (no EcoQoS throttling) and disables anti-sleep.
+    assert!(!power.eco_enabled.load(Ordering::SeqCst));
     assert!(!power.prevent_sleep.load(Ordering::SeqCst));
 
     // Active downloads on AC with large file in Auto -> Turbo.

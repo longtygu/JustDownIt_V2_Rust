@@ -5,9 +5,12 @@ use jdi_core::{CoreError, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-pub const NATIVE_HOST_NAME: &str = "com.justdownit.nativehost";
-pub const DEFAULT_FIREFOX_ADDON_ID: &str = "justdownit@justdownit.local";
-pub const DEFAULT_DETERMINISTIC_EXTENSION_ID: &str = "lomdfpfjmjbepcoifmjbanlmkdojcgjh";
+pub const NATIVE_HOST_NAME: &str = "com.justdownit.v2.nativehost";
+pub const DEFAULT_FIREFOX_ADDON_ID: &str = "justdownit-v2@justdownit.local";
+/// Deterministic Chromium Extension ID derived from JustDownIt V2's dedicated RSA-2048 manifest key
+/// (completely isolated from V1's `lomdfpfjmjbepcoifmjbanlmkdojcgjh`).
+pub const DEFAULT_DETERMINISTIC_EXTENSION_ID: &str = "hajcejabcijcgaaokimkgeklfadhgkbb";
+const LEGACY_V1_EXTENSION_ID: &str = "lomdfpfjmjbepcoifmjbanlmkdojcgjh";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -135,11 +138,12 @@ pub fn build_firefox_manifest_json(
     Ok(serde_json::to_string_pretty(&manifest)?)
 }
 
-/// Scans a Chromium `Preferences` or `Secure Preferences` JSON document for the JustDownIt extension ID.
+/// Scans a Chromium `Preferences` or `Secure Preferences` JSON document for the JustDownIt V2 extension ID.
+/// Never matches legacy V1 ("JustDownIt Browser Integration") so V1 and V2 coexist without collisions.
 pub fn find_extension_id_in_preferences_json(root: &Value) -> Option<String> {
     let settings = root.get("extensions")?.get("settings")?.as_object()?;
     for (id, entry) in settings {
-        if !is_valid_chromium_extension_id(id) {
+        if !is_valid_chromium_extension_id(id) || id.eq_ignore_ascii_case(LEGACY_V1_EXTENSION_ID) {
             continue;
         }
         if id.eq_ignore_ascii_case(DEFAULT_DETERMINISTIC_EXTENSION_ID) {
@@ -148,16 +152,16 @@ pub fn find_extension_id_in_preferences_json(root: &Value) -> Option<String> {
         let Some(obj) = entry.as_object() else {
             continue;
         };
-        let has_exact_name = obj
+        let has_exact_v2_name = obj
             .get("manifest")
             .and_then(|m| m.get("name"))
             .and_then(Value::as_str)
-            .is_some_and(|n| n.eq_ignore_ascii_case("JustDownIt Browser Integration"));
+            .is_some_and(|n| n.eq_ignore_ascii_case("JustDownIt V2 Browser Integration"));
         let has_staged_path = obj
             .get("path")
             .and_then(Value::as_str)
             .is_some_and(|p| p.to_ascii_lowercase().contains("justdownit"));
-        if has_exact_name && has_staged_path {
+        if has_exact_v2_name && has_staged_path {
             return Some(id.to_ascii_lowercase());
         }
     }
@@ -209,13 +213,13 @@ pub fn discover_extension_id_in_user_data(user_data_dir: &Path) -> Option<String
     None
 }
 
-/// Stages/synchronizes the bundled MV3 browser extension into `<writable_data_dir>/extension`
-/// so updates replace changed files cleanly without touching unchanged files.
+/// Stages/synchronizes the bundled MV3 browser extension into `<writable_data_dir>/extension-v2`
+/// (isolated from V1's `extension` folder) so updates replace changed files cleanly.
 pub fn ensure_extension_directory_synchronized(
     install_dir: &Path,
     writable_data_dir: &Path,
 ) -> Result<PathBuf> {
-    let staged_dir = writable_data_dir.join("extension");
+    let staged_dir = writable_data_dir.join("extension-v2");
     let source_dir = resolve_source_extension_dir(install_dir);
 
     if let Some(src) = source_dir {
@@ -535,14 +539,14 @@ mod platform_impl {
     }
 
     const CHROMIUM_REG_KEYS: &[&str] = &[
-        r"Software\Google\Chrome\NativeMessagingHosts\com.justdownit.nativehost",
-        r"Software\Microsoft\Edge\NativeMessagingHosts\com.justdownit.nativehost",
-        r"Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.justdownit.nativehost",
-        r"Software\CocCoc\Browser\NativeMessagingHosts\com.justdownit.nativehost",
-        r"Software\Vivaldi\NativeMessagingHosts\com.justdownit.nativehost",
+        r"Software\Google\Chrome\NativeMessagingHosts\com.justdownit.v2.nativehost",
+        r"Software\Microsoft\Edge\NativeMessagingHosts\com.justdownit.v2.nativehost",
+        r"Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.justdownit.v2.nativehost",
+        r"Software\CocCoc\Browser\NativeMessagingHosts\com.justdownit.v2.nativehost",
+        r"Software\Vivaldi\NativeMessagingHosts\com.justdownit.v2.nativehost",
     ];
     const FIREFOX_REG_KEY: &str =
-        r"Software\Mozilla\NativeMessagingHosts\com.justdownit.nativehost";
+        r"Software\Mozilla\NativeMessagingHosts\com.justdownit.v2.nativehost";
 
     const BROWSERS: &[WinBrowserSpec] = &[
         WinBrowserSpec {

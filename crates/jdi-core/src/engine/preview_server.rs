@@ -49,6 +49,14 @@ impl PreviewHandle {
     }
 }
 
+impl Drop for PreviewHandle {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
 pub struct HttpPartPreviewServer;
 
 impl HttpPartPreviewServer {

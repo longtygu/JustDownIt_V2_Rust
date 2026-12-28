@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use semver::Version;
@@ -44,12 +46,35 @@ pub struct AppUpdateInfo {
     pub is_update_available: bool,
     pub release_title: String,
     pub release_notes: String,
+    #[serde(default)]
+    pub published_at: String,
     pub release_page_url: String,
     pub download_url: Option<String>,
     pub asset_name: Option<String>,
     pub asset_size_bytes: u64,
     pub expected_sha256: Option<String>,
     pub status_message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateTransferStage {
+    Idle,
+    Checking,
+    Downloading,
+    VerifyingSha256,
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpdateDownloadProgress {
+    pub stage: UpdateTransferStage,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub speed_bps: f64,
+    pub eta_seconds: Option<u64>,
+    pub message: String,
 }
 
 pub fn parse_sha256_sums(raw: &str) -> HashMap<String, String> {
@@ -252,6 +277,7 @@ impl GitHubAppUpdater {
                 is_update_available: false,
                 release_title: String::new(),
                 release_notes: String::new(),
+                published_at: String::new(),
                 release_page_url: format!("{DEFAULT_REPO_URL}/releases"),
                 download_url: None,
                 asset_name: None,
@@ -338,6 +364,11 @@ impl GitHubAppUpdater {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string(),
+            published_at: val
+                .get("published_at")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
             release_page_url: val
                 .get("html_url")
                 .and_then(Value::as_str)
@@ -364,6 +395,23 @@ impl GitHubAppUpdater {
         info: &AppUpdateInfo,
         dest_dir: &Path,
     ) -> Result<PathBuf> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.download_and_verify_with_progress(info, dest_dir, cancel, |_| {})
+            .await
+    }
+
+    /// Streams the release artifact to disk with live progress, transfer speed (B/s), ETA,
+    /// cancellation support, and strict SHA-256 verification.
+    pub async fn download_and_verify_with_progress<F>(
+        &self,
+        info: &AppUpdateInfo,
+        dest_dir: &Path,
+        cancel: Arc<AtomicBool>,
+        mut on_progress: F,
+    ) -> Result<PathBuf>
+    where
+        F: FnMut(UpdateDownloadProgress) + Send,
+    {
         let download_url = info
             .download_url
             .as_deref()
@@ -397,16 +445,66 @@ impl GitHubAppUpdater {
             });
         }
 
+        let total_bytes = resp.content_length().unwrap_or(info.asset_size_bytes);
+        on_progress(UpdateDownloadProgress {
+            stage: UpdateTransferStage::Downloading,
+            downloaded_bytes: 0,
+            total_bytes,
+            speed_bps: 0.0,
+            eta_seconds: None,
+            message: format!("Downloading {filename}..."),
+        });
+
+        let started = Instant::now();
+        let mut last_report = Instant::now();
+        let mut last_bytes = 0u64;
+        let mut downloaded_bytes = 0u64;
+        let mut smoothed_speed = 0.0f64;
+
         // Stream directly to disk instead of buffering entire binary in RAM.
         let write_result: Result<()> = async {
             let mut file = tokio::fs::File::create(&temp).await?;
             let mut stream = resp.bytes_stream();
             while let Some(chunk) = stream.next().await {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(CoreError::Canceled);
+                }
                 let data = chunk.map_err(|e| CoreError::Http {
                     status: None,
                     message: e.to_string(),
                 })?;
                 file.write_all(&data).await?;
+                downloaded_bytes = downloaded_bytes.saturating_add(data.len() as u64);
+
+                let now = Instant::now();
+                let dt = now.duration_since(last_report).as_secs_f64();
+                if dt >= 0.12 {
+                    let delta_b = downloaded_bytes.saturating_sub(last_bytes) as f64;
+                    let inst_speed = delta_b / dt.max(0.001);
+                    smoothed_speed = if smoothed_speed <= 0.0 {
+                        inst_speed
+                    } else {
+                        smoothed_speed * 0.65 + inst_speed * 0.35
+                    };
+                    let eta_seconds = if total_bytes > downloaded_bytes && smoothed_speed > 1.0 {
+                        Some(
+                            ((total_bytes - downloaded_bytes) as f64 / smoothed_speed).ceil()
+                                as u64,
+                        )
+                    } else {
+                        None
+                    };
+                    on_progress(UpdateDownloadProgress {
+                        stage: UpdateTransferStage::Downloading,
+                        downloaded_bytes,
+                        total_bytes,
+                        speed_bps: smoothed_speed,
+                        eta_seconds,
+                        message: format!("Downloading {filename}..."),
+                    });
+                    last_report = now;
+                    last_bytes = downloaded_bytes;
+                }
             }
             file.flush().await?;
             Ok(())
@@ -415,8 +513,31 @@ impl GitHubAppUpdater {
 
         if let Err(e) = write_result {
             let _ = tokio::fs::remove_file(&temp).await;
+            let stage = if matches!(e, CoreError::Canceled) {
+                UpdateTransferStage::Cancelled
+            } else {
+                UpdateTransferStage::Failed
+            };
+            on_progress(UpdateDownloadProgress {
+                stage,
+                downloaded_bytes,
+                total_bytes,
+                speed_bps: 0.0,
+                eta_seconds: None,
+                message: e.to_string(),
+            });
             return Err(e);
         }
+
+        let avg_speed = downloaded_bytes as f64 / started.elapsed().as_secs_f64().max(0.05);
+        on_progress(UpdateDownloadProgress {
+            stage: UpdateTransferStage::VerifyingSha256,
+            downloaded_bytes,
+            total_bytes: total_bytes.max(downloaded_bytes),
+            speed_bps: avg_speed,
+            eta_seconds: Some(0),
+            message: "Verifying SHA-256 checksum...".to_string(),
+        });
 
         let check = match HashVerifier::verify(&temp, HashAlgorithmType::Sha256, expected_sha).await
         {
@@ -441,6 +562,15 @@ impl GitHubAppUpdater {
             let _ = tokio::fs::remove_file(&temp).await;
             return Err(CoreError::Io(e));
         }
+
+        on_progress(UpdateDownloadProgress {
+            stage: UpdateTransferStage::Completed,
+            downloaded_bytes,
+            total_bytes: total_bytes.max(downloaded_bytes),
+            speed_bps: avg_speed,
+            eta_seconds: Some(0),
+            message: format!("Verified & ready: {}", dest.display()),
+        });
         Ok(dest)
     }
 }

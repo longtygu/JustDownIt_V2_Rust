@@ -370,6 +370,7 @@ async fn test_c11_github_updater_enforces_https_and_trusted_github_hosts() {
         is_update_available: true,
         release_title: "v1.1.0".into(),
         release_notes: String::new(),
+        published_at: String::new(),
         release_page_url: String::new(),
         download_url: Some("https://evil.attacker.com/payload.zip".into()),
         asset_name: Some("payload.zip".into()),

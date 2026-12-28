@@ -45,7 +45,19 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
-  const LOCAL_BRIDGE_URL = "http://127.0.0.1:17891/ipc";
+  const LOCAL_BRIDGE_URL = "http://127.0.0.1:17892/ipc";
+  const CLIENT_HEADER_VALUE = "justdownit-v2-extension";
+  const CONFIG_STORAGE_KEY = "jdiV2Config";
+
+  function isSafeHttpUrl(raw) {
+    if (typeof raw !== "string") return false;
+    try {
+      const u = new URL(raw.trim());
+      return u.protocol === "http:" || u.protocol === "https:";
+    } catch {
+      return false;
+    }
+  }
 
   function sendBgMessage(payload, timeoutMs = 3000) {
     return new Promise((resolve) => {
@@ -83,7 +95,10 @@ document.addEventListener("DOMContentLoaded", () => {
     try {
       const res = await fetch(LOCAL_BRIDGE_URL, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "X-JDI-Client": CLIENT_HEADER_VALUE
+        },
         body: JSON.stringify({ type: "ping", requestId: "popup-fallback-" + started }),
         signal: controller.signal
       });
@@ -105,8 +120,8 @@ document.addEventListener("DOMContentLoaded", () => {
 
   async function loadStoredConfig() {
     try {
-      const stored = await chrome.storage.local.get("jdiConfig");
-      return stored?.jdiConfig || {};
+      const stored = await chrome.storage.local.get(CONFIG_STORAGE_KEY);
+      return stored?.[CONFIG_STORAGE_KEY] || {};
     } catch {
       return {};
     }
@@ -123,7 +138,7 @@ document.addEventListener("DOMContentLoaded", () => {
         ...current
       };
       patchFn(next);
-      await chrome.storage.local.set({ jdiConfig: next });
+      await chrome.storage.local.set({ [CONFIG_STORAGE_KEY]: next });
     } catch {
       // Ignore storage write errors.
     }
@@ -203,7 +218,7 @@ document.addEventListener("DOMContentLoaded", () => {
     diagNative.textContent = diag.nativeHost?.detail || "—";
     diagNative.className = `diag-pill ${diag.nativeHost?.ok ? "ok" : "fail"}`;
 
-    diagSteps.innerHTML = "";
+    diagSteps.replaceChildren();
     const steps = Array.isArray(diag.steps) ? diag.steps : [];
     diagSteps.style.display = steps.length > 0 ? "block" : "none";
     for (const step of steps) {
@@ -223,7 +238,7 @@ document.addEventListener("DOMContentLoaded", () => {
           return activeMediaFilter === "audio" ? isAudio : !isAudio;
         });
     streamsCount.textContent = String(items.length);
-    list.innerHTML = "";
+    list.replaceChildren();
 
     if (!isMasterEnabled) {
       empty.textContent = "Tiện ích đang tắt. Bật công tắc ở góc trên phải để kích hoạt lại.";
@@ -257,9 +272,10 @@ document.addEventListener("DOMContentLoaded", () => {
       const thumbWrap = document.createElement("div");
       thumbWrap.className = "thumb-wrap";
 
-      if (s.thumbnail) {
+      if (isSafeHttpUrl(s.thumbnail)) {
         const img = document.createElement("img");
         img.className = "thumb-img";
+        img.referrerPolicy = "no-referrer";
         img.src = s.thumbnail;
         img.alt = s.title || (isAudio ? "Audio" : "Video");
         img.addEventListener("error", () => {

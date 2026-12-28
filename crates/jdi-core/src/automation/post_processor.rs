@@ -76,13 +76,18 @@ pub struct TokioProcessRunner;
 #[async_trait]
 impl ProcessRunner for TokioProcessRunner {
     async fn run(&self, program: &str, args: &[String]) -> Result<i32> {
-        let status = tokio::process::Command::new(program)
+        let mut child = tokio::process::Command::new(program)
             .args(args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .status()
-            .await?;
+            .kill_on_drop(true)
+            .spawn()?;
+        let status = tokio::time::timeout(std::time::Duration::from_secs(600), child.wait())
+            .await
+            .map_err(|_| {
+                CoreError::Internal(format!("post-process command '{program}' timed out"))
+            })??;
         Ok(status.code().unwrap_or(-1))
     }
 }
@@ -544,7 +549,9 @@ impl PostProcessor {
 
     fn resolve_ffmpeg(&self) -> Option<PathBuf> {
         if let Some(p) = &self.ffmpeg_override {
-            return Some(p.clone());
+            if p.is_file() {
+                return Some(p.clone());
+            }
         }
         #[cfg(windows)]
         let names = ["ffmpeg.exe", "ffmpeg"];

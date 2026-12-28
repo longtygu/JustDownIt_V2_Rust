@@ -152,9 +152,34 @@ impl DownloadRepository for SqliteDownloadRepository {
                 rows.collect()
             })
             .await?;
-        rows.into_iter()
-            .map(|item| self.unprotect_item(item))
-            .collect()
+        let secrets = self.secrets.clone();
+        // Run DPAPI/keyring unprotection off the Tokio async workers, and never wipe the whole
+        // download list if a single row has an unreadable legacy secret.
+        tokio::task::spawn_blocking(move || {
+            let unprotect_field = |opt: Option<String>| -> Option<String> {
+                match (opt, &secrets) {
+                    (Some(v), Some(s)) if !v.is_empty() => match s.unprotect(&v) {
+                        Ok(plain) => plain,
+                        Err(e) => {
+                            tracing::warn!(error = %e, "Failed to decrypt download secret field; omitting secret for row");
+                            None
+                        }
+                    },
+                    (other, _) => other,
+                }
+            };
+            rows.into_iter()
+                .map(|mut item| {
+                    item.headers_json = unprotect_field(item.headers_json);
+                    item.cookies_json = unprotect_field(item.cookies_json);
+                    item.auth_payload = unprotect_field(item.auth_payload);
+                    item.proxy_json = unprotect_field(item.proxy_json);
+                    item
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .map_err(|e| jdi_core::CoreError::Internal(format!("unprotect task join error: {e}")))
     }
 
     async fn upsert(&self, item: &DownloadItem) -> Result<()> {
@@ -287,7 +312,7 @@ impl DownloadRepository for SqliteDownloadRepository {
                 conn.execute(
                     "UPDATE downloads
                      SET downloaded_bytes = ?1, status = ?2, updated_at = ?3
-                     WHERE id = ?4 AND status NOT IN (7, 8, 9);",
+                     WHERE id = ?4 AND status NOT IN (3, 7, 8, 9);",
                     params![downloaded_bytes, status.as_i32(), &now, &id],
                 )?;
                 Ok(())

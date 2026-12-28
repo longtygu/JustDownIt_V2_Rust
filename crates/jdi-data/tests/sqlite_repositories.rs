@@ -296,4 +296,16 @@ async fn test_repository_protects_credentials_at_rest_and_guards_terminal_status
         .unwrap();
     let after = repo.get_by_id("dl-sec").await.unwrap().unwrap();
     assert_eq!(after.status, DownloadStatus::Completed);
+
+    // Late checkpointer progress update must ALSO NEVER overwrite Paused back to Downloading.
+    let mut paused = sample_download("dl-paused");
+    paused.status = DownloadStatus::Paused;
+    paused.downloaded_bytes = 500;
+    repo.upsert(&paused).await.unwrap();
+    repo.update_progress("dl-paused", 550, DownloadStatus::Downloading)
+        .await
+        .unwrap();
+    let after_paused = repo.get_by_id("dl-paused").await.unwrap().unwrap();
+    assert_eq!(after_paused.status, DownloadStatus::Paused);
+    assert_eq!(after_paused.downloaded_bytes, 500);
 }

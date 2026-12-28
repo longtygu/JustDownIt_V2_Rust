@@ -3,7 +3,10 @@ use jdi_core::models::{
     AuthType, DownloadItem, DownloadProtocol, DownloadStatus, PortableSettings,
 };
 use jdi_desktop::backend::DesktopBackend;
-use jdi_desktop::format::{file_type_badge, format_bytes, format_eta, format_speed};
+use jdi_desktop::format::{
+    extract_url_host, file_type_badge, format_bytes, format_eta, format_size_pair, format_speed,
+    format_speed_cell, protocol_label,
+};
 use jdi_desktop::i18n::{Language, Localization};
 use jdi_desktop::state::{
     CategoryKind, JustDownItApp, Message, SidebarFilter, ThemeCategoryFilter,
@@ -69,8 +72,8 @@ fn make_item(
 }
 
 #[test]
-fn test_all_25_theme_presets_and_palette_builder_math() {
-    assert_eq!(BUILT_IN_PRESETS.len(), 25);
+fn test_all_26_theme_presets_and_palette_builder_math() {
+    assert_eq!(BUILT_IN_PRESETS.len(), 26);
     let os_count = BUILT_IN_PRESETS
         .iter()
         .filter(|p| p.category == "OS Skin")
@@ -80,7 +83,14 @@ fn test_all_25_theme_presets_and_palette_builder_math() {
         .filter(|p| p.category == "Style")
         .count();
     assert_eq!(os_count, 15);
-    assert_eq!(style_count, 10);
+    assert_eq!(style_count, 11);
+
+    let braun = AppearancePaletteBuilder::resolve_preset(Some("BraunTactile"));
+    assert_eq!(braun.id, "BraunTactile");
+    assert_eq!(braun.chrome_style, OsChromeStyle::BraunTactile);
+    assert_eq!(braun.recommended_mode, "Light");
+    assert_eq!(braun.accent_hex, "#F05819");
+    assert!(braun.chrome_style.is_tactile_hardware());
 
     for preset in BUILT_IN_PRESETS {
         let dark_pal = AppearancePaletteBuilder::build(
@@ -175,6 +185,8 @@ base0D: "268BD2" # accent
 
 #[test]
 fn test_localization_runtime_switching_across_all_languages() {
+    use jdi_desktop::i18n::lookup_exact;
+
     let mut loc = Localization::new("vi");
     assert_eq!(loc.effective(), Language::Vi);
     assert_eq!(loc.tr("Nav_AddUrl"), "Thêm URL");
@@ -182,22 +194,74 @@ fn test_localization_runtime_switching_across_all_languages() {
     loc.set_language(Language::En);
     assert_eq!(loc.tr("Nav_AddUrl"), "Add URL");
 
-    for &lang in Language::ALL {
+    let concrete_langs = [
+        Language::En,
+        Language::Vi,
+        Language::Ru,
+        Language::Ja,
+        Language::Ko,
+        Language::Th,
+        Language::De,
+    ];
+    let core_keys = [
+        "Nav_AddUrl",
+        "Nav_Settings",
+        "Sidebar_Status",
+        "Inspector_Title",
+        "BrowserPopup_DownloadNow",
+        "BrowserPopup_MinimizeToMain",
+        "Settings_Tab_Appearance",
+        "Settings_Diag_DetailedLog",
+        "Tools_Section_Title",
+        "Tray_Quit",
+        "Donate_WindowTitle",
+        "Glass_Ios26LiquidGlass",
+        "Update_BtnDownloadNow",
+        "About_Summary",
+    ];
+    for &lang in &concrete_langs {
         loc.set_language(lang);
-        assert!(!loc.tr("Nav_Settings").is_empty());
-        // Missing keys in partial packs fall back cleanly to English.
-        assert!(!loc.tr("Inspector_Title").is_empty());
+        for &key in &core_keys {
+            let exact = lookup_exact(lang, key)
+                .unwrap_or_else(|| panic!("Missing i18n key '{key}' for {lang:?}"));
+            assert!(!exact.trim().is_empty());
+            assert_eq!(loc.tr(key), exact);
+        }
     }
+
+    // Verify Japanese, Korean, and Thai resolve to full-glyph fonts instead of Latin-only Arial
+    jdi_desktop::theme::set_active_font_family("Arial");
+    for &cjk_or_th in &[Language::Ja, Language::Ko, Language::Th] {
+        jdi_desktop::theme::set_active_language(cjk_or_th);
+        let f = jdi_desktop::theme::ui_regular();
+        assert_ne!(f.family, iced::font::Family::Name("Arial"));
+    }
+    jdi_desktop::theme::set_active_language(Language::En);
 }
 
 #[test]
 fn test_format_helpers_and_headless_ui_filtering_state() {
     assert_eq!(format_bytes(1536), "1.5 KiB");
+    assert_eq!(format_size_pair(0, -1), "0 B");
+    assert_eq!(format_size_pair(0, 0), "0 B");
     assert_eq!(format_speed(2.0 * 1024.0 * 1024.0), "2.00 MB/s");
+    assert_eq!(format_speed_cell(0.0), "—");
+    assert_eq!(format_speed_cell(2.0 * 1024.0 * 1024.0), "2.00 MB/s");
+    assert_eq!(
+        extract_url_host("https://release-assets.githubusercontent.com/foo/bar.exe"),
+        "release-assets.githubusercontent.com"
+    );
+    assert_eq!(protocol_label(DownloadProtocol::Http), "Http");
+    assert_eq!(protocol_label(DownloadProtocol::Media), "Media");
+    assert_eq!(protocol_label(DownloadProtocol::Torrent), "Torrent");
     assert_eq!(format_eta(Some(3661.0)), "1:01:01");
     assert_eq!(
         file_type_badge("movie.mp4", DownloadProtocol::Http).0,
-        "VID"
+        "MP4"
+    );
+    assert_eq!(
+        file_type_badge("JustDownIt_Setup.exe", DownloadProtocol::Http).0,
+        "EXE"
     );
     assert_eq!(
         file_type_badge("linux.iso", DownloadProtocol::Torrent).0,
@@ -205,6 +269,8 @@ fn test_format_helpers_and_headless_ui_filtering_state() {
     );
 
     let mut app = JustDownItApp::new_headless(PortableSettings::default());
+    assert!(!app.categories_expanded);
+    assert!(app.segment_tray_expanded);
     app.downloads = vec![
         make_item(
             "1",
@@ -230,15 +296,57 @@ fn test_format_helpers_and_headless_ui_filtering_state() {
             DownloadStatus::Completed,
             "night",
         ),
+        make_item(
+            "4",
+            "queued.bin",
+            "General",
+            DownloadProtocol::Http,
+            DownloadStatus::Queued,
+            "main",
+        ),
     ];
 
     let counts = app.sidebar_counts();
-    assert_eq!(counts.all, 3);
+    assert_eq!(counts.all, 4);
     assert_eq!(counts.active, 1);
     assert_eq!(counts.completed, 1);
+    assert_eq!(counts.queued, 1);
     assert_eq!(counts.media_all, 1);
     assert_eq!(counts.torrent_all, 1);
     assert_eq!(counts.torrent_seeding, 1);
+
+    let _ = app.update(Message::SetSidebarFilter(SidebarFilter::Queued));
+    assert_eq!(app.filtered_downloads().len(), 1);
+    assert_eq!(app.filtered_downloads()[0].id, "4");
+
+    // Inline Dynamic Segments tray toggles cleanly and falls back to stored chunks when idle.
+    let _ = app.update(Message::ToggleSegmentTray);
+    assert!(!app.segment_tray_expanded);
+    let _ = app.update(Message::ToggleSegmentTray);
+    assert!(app.segment_tray_expanded);
+    let _ = app.update(Message::SelectDownload("3".into()));
+    let _ = app.update(Message::ChunksLoaded(
+        "3".into(),
+        vec![jdi_core::models::ChunkSnapshot {
+            chunk_index: 0,
+            start_offset: 0,
+            end_offset: 999,
+            current_offset: 1000,
+            state: jdi_core::models::ChunkState::Completed,
+        }],
+    ));
+    assert_eq!(app.selected_chunks().len(), 1);
+    assert_eq!(app.selected_chunks()[0].current_offset, 1000);
+
+    // V1 Vietnamese localization checks
+    let vi = Localization::new("vi");
+    assert_eq!(vi.tr("Filter_All"), "Tất cả tác vụ");
+    assert_eq!(vi.tr("Filter_Failed"), "Thất bại");
+    assert_eq!(vi.tr("Filter_Queued"), "Đang chờ");
+    assert_eq!(vi.tr("Mode_Single"), "Chọn 1");
+    assert_eq!(vi.tr("Mode_Bulk"), "Chọn hàng loạt");
+    assert_eq!(vi.tr("Inspector_CopyUrl"), "Sao chép link");
+    assert_eq!(vi.tr("Donate_Tier_10k"), "Bánh mì");
 
     let _ = app.update(Message::SetSidebarFilter(SidebarFilter::Category(
         CategoryKind::Archives,
@@ -397,4 +505,391 @@ fn test_first_run_legal_notice_acceptance_and_doc_tab_switching() {
         app.draft_settings.accepted_legal_notice_version,
         LEGAL_NOTICE_VERSION
     );
+}
+
+#[test]
+fn test_ui_polish_filename_truncation_status_i18n_and_shadow_free_cards() {
+    use jdi_desktop::format::{status_label, truncate_filename};
+
+    // Short names are untouched; long names preserve their extension.
+    assert_eq!(truncate_filename("short.zip", 44), "short.zip");
+    let long_name = "COAST BREEZE - LUNA'S JOURNEY (EPISODE 73) DIRECTOR CUT.mp4";
+    let truncated = truncate_filename(long_name, 44);
+    assert!(truncated.chars().count() <= 44);
+    assert!(truncated.ends_with(".mp4"));
+    assert!(truncated.contains("..."));
+
+    // Status pill localization in Vietnamese & English.
+    let loc_vi = Localization::new("vi");
+    assert_eq!(status_label(&loc_vi, DownloadStatus::Completed), "Hoàn tất");
+    assert_eq!(
+        status_label(&loc_vi, DownloadStatus::Downloading),
+        "Đang tải"
+    );
+    let loc_en = Localization::new("en");
+    assert_eq!(
+        status_label(&loc_en, DownloadStatus::Completed),
+        "Completed"
+    );
+
+    // Card containers stay shadow-free to avoid iced_wgpu 0.13 quad-shadow corruption.
+    for preset in BUILT_IN_PRESETS {
+        let s = PortableSettings {
+            theme_preset: preset.id.to_string(),
+            ..Default::default()
+        };
+        let pal = AppearancePaletteBuilder::from_settings(&s);
+        let style = pal.card_container();
+        assert_eq!(style.shadow.blur_radius, 0.0);
+        let row_hover = pal.download_row_button(true, iced::widget::button::Status::Hovered);
+        assert_ne!(
+            row_hover.background,
+            Some(iced::Background::Color(pal.accent)),
+            "selected+hovered row must stay subtly tinted, never solid neon accent"
+        );
+        let _ = pal.pick_list_menu_style();
+        let _ = pal.tooltip_container();
+    }
+}
+
+#[test]
+fn test_sdf_icons_settings_cancel_and_mini_widget_opt_in() {
+    use jdi_desktop::i18n::Language;
+    use jdi_desktop::state::WindowKind;
+    use jdi_desktop::widgets::icons::{icon, IconKind};
+
+    // Mini widget is opt-in by default so no ghost AlwaysOnTop popup appears unexpectedly.
+    let defaults = PortableSettings::default();
+    assert!(!defaults.enable_mini_widget);
+
+    // Every analytic-SDF icon rasterizes and caches cleanly without fontdb or SVG dependencies.
+    let all_icons = [
+        IconKind::Minimize,
+        IconKind::Maximize,
+        IconKind::Close,
+        IconKind::Plus,
+        IconKind::Play,
+        IconKind::Pause,
+        IconKind::Stop,
+        IconKind::Settings,
+        IconKind::ChevronDown,
+        IconKind::ChevronRight,
+        IconKind::ChevronUp,
+        IconKind::Info,
+        IconKind::Folder,
+        IconKind::Refresh,
+        IconKind::Trash,
+        IconKind::Heart,
+        IconKind::Activity,
+        IconKind::Layers,
+        IconKind::Download,
+        IconKind::CheckCircle,
+        IconKind::AlertCircle,
+        IconKind::Film,
+        IconKind::Magnet,
+        IconKind::Archive,
+        IconKind::Swap,
+        IconKind::Clock,
+        IconKind::Tag,
+        IconKind::Copy,
+        IconKind::Palette,
+        IconKind::Sparkle,
+        IconKind::Plug,
+        IconKind::Terminal,
+        IconKind::Leaf,
+        IconKind::Sliders,
+        IconKind::Bolt,
+        IconKind::Search,
+    ];
+    for kind in all_icons {
+        let _elem: iced::Element<'_, Message> = icon(kind, 14.0, iced::Color::WHITE);
+    }
+
+    // Closing Settings without saving reverts unsaved language preview back to saved settings.
+    let mut app = JustDownItApp::new_headless(PortableSettings {
+        language: "en".to_string(),
+        ..PortableSettings::default()
+    });
+    let settings_id = iced::window::Id::unique();
+    app.windows.insert(settings_id, WindowKind::Settings);
+    assert_eq!(app.loc.effective(), Language::En);
+    let _ = app.update(Message::SettingsSelectLanguage(Language::Vi));
+    assert_eq!(app.loc.effective(), Language::Vi);
+    let _ = app.update(Message::WindowCloseRequested(settings_id));
+    assert_eq!(app.loc.effective(), Language::En);
+    assert_eq!(app.draft_settings.language, "en");
+    let _ = app.update(Message::WindowClosed(settings_id));
+    assert_eq!(app.loc.effective(), Language::En);
+}
+
+#[test]
+fn test_brand_assets_mode_toast_donate_tiers_and_tray_i18n() {
+    use jdi_core::models::DownloadPerformanceMode;
+    use jdi_desktop::widgets::brand::{app_icon_handle, app_window_icon, donate_qr_handle};
+
+    // Embedded brand AppIcon and all 5 VietQR handles initialize cleanly.
+    let _ = app_icon_handle();
+    assert!(app_window_icon().is_some());
+    for i in 0..5 {
+        let _ = donate_qr_handle(i);
+    }
+
+    // Switching download mode spawns floating ModeToast (NOT layout-shifting status_banner)
+    // using the configured duration from Settings.
+    let mut app = JustDownItApp::new_headless(PortableSettings {
+        language: "vi".to_string(),
+        mode_toast_duration_ms: 3000,
+        ..PortableSettings::default()
+    });
+    let _ = app.update(Message::SetPerformanceMode(DownloadPerformanceMode::Turbo));
+    assert!(app.status_banner.is_none());
+    let toast = app.mode_toast.as_ref().expect("mode toast should open");
+    assert_eq!(toast.mode, DownloadPerformanceMode::Turbo);
+    assert_eq!(toast.duration_ms, 3000);
+    assert!(app.has_active_animation());
+
+    // Changing toast duration preset in Settings updates draft & text buffer.
+    let _ = app.update(Message::SettingsModeToastPreset(1500));
+    assert_eq!(app.draft_settings.mode_toast_duration_ms, 1500);
+    assert_eq!(app.draft_mode_toast_secs_text, "1.5");
+
+    // Donate tier selection & copy feedback work cleanly.
+    let _ = app.update(Message::DonateSelectTier(3));
+    assert_eq!(app.donate_selected_tier, 3);
+    let _ = app.update(Message::DonateCopyField("59182087777".into()));
+    assert!(app
+        .donate_copied_feedback
+        .as_deref()
+        .is_some_and(|s| s.contains("59182087777")));
+
+    // Tray & About & Donate localization keys exist in Vietnamese.
+    assert_eq!(app.loc.tr("Tray_ModeSubmenu"), "Chuyển nhanh chế độ tải");
+    assert_eq!(app.loc.tr("Donate_Tier_500k"), "Ban phước ban lộc");
+    assert_eq!(app.loc.tr("About_DonateBtn"), "Ủng hộ tác giả (Donate)");
+}
+
+#[test]
+fn test_arial_font_glass_materials_layout_browser_tools_and_update_dialog() {
+    use jdi_core::media::updater::ManagedToolId;
+    use jdi_core::updates::github_updater::UpdateTransferStage;
+    use jdi_desktop::theme::GlassMaterial;
+
+    // 1. Default font is Arial and updates live via Settings messages.
+    let def = PortableSettings::default();
+    assert_eq!(def.font_family_name, "Arial");
+    let mut app = JustDownItApp::new_headless(def);
+    assert_eq!(app.palette.font_family, "Arial");
+
+    let _ = app.update(Message::SettingsSelectFont("Verdana".into()));
+    assert_eq!(app.draft_settings.font_family_name, "Verdana");
+    assert_eq!(app.palette.font_family, "Verdana");
+
+    // 2. Layout sliders & custom colors update palette live.
+    let _ = app.update(Message::SettingsSidebarWidthChanged(280.0));
+    let _ = app.update(Message::SettingsNavWidthChanged(260.0));
+    let _ = app.update(Message::SettingsCardMaxWidthChanged(1200.0));
+    let _ = app.update(Message::SettingsTabPaddingChanged(20.0));
+    let _ = app.update(Message::SettingsCardPaddingChanged(18.0));
+    let _ = app.update(Message::SettingsSurfaceColorChanged("#112233".into()));
+    assert!((app.palette.sidebar_width - 280.0).abs() < 0.01);
+    assert!((app.palette.settings_nav_width - 260.0).abs() < 0.01);
+    assert!((app.palette.card_max_width - 1200.0).abs() < 0.01);
+    assert!((app.palette.tab_padding_x - 20.0).abs() < 0.01);
+    assert!((app.palette.card_padding - 18.0).abs() < 0.01);
+
+    // 3. All 5 Glass Materials (Solid, Win7Aero, Win10Acrylic, Ios26LiquidGlass, MacOsTahoeGlass).
+    for &mat in GlassMaterial::ALL {
+        let _ = app.update(Message::SettingsSelectGlassMaterial(mat));
+        assert_eq!(app.palette.glass_material, mat);
+        assert_eq!(app.draft_settings.window_backdrop, mat.id());
+        // Must remain shadow-free for iced_wgpu safety.
+        assert_eq!(app.palette.card_container().shadow.blur_radius, 0.0);
+    }
+
+    // Reset restores Arial & Solid defaults.
+    let _ = app.update(Message::SettingsResetAppearance);
+    assert_eq!(app.draft_settings.font_family_name, "Arial");
+    assert_eq!(app.palette.font_family, "Arial");
+    assert_eq!(app.palette.glass_material, GlassMaterial::Solid);
+
+    // 4. Browser extension interception rules update cleanly.
+    let _ = app.update(Message::SettingsExtMinSizeChanged("15".into()));
+    let _ = app.update(Message::SettingsExtIgnoredChanged(
+        "localhost, internal.lan".into(),
+    ));
+    assert_eq!(app.draft_settings.extension_intercept_min_size_mb, 15);
+    assert_eq!(
+        app.draft_settings.extension_ignored_domains,
+        "localhost, internal.lan"
+    );
+
+    // 5. Companion tools catalog has 6 distinct tools.
+    assert_eq!(ManagedToolId::ALL.len(), 6);
+
+    // 6. AppUpdateUiState computes transfer progress cleanly.
+    app.app_update_ui.stage = UpdateTransferStage::Downloading;
+    app.app_update_ui.downloaded_bytes = 25_000_000;
+    app.app_update_ui.total_bytes = 50_000_000;
+    assert!((app.app_update_ui.progress_fraction() - 0.5).abs() < 0.001);
+}
+
+#[test]
+fn test_tool_transfer_mini_drawer_auto_hides_and_detailed_log_toggle() {
+    use jdi_core::media::updater::{ManagedToolId, ToolDownloadProgress, ToolTransferStage};
+    use jdi_desktop::state::ToolTransferUiState;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let mut app = JustDownItApp::new_headless(PortableSettings::default());
+
+    // Simulate 5 tools downloading concurrently — EVERY tool must keep its own independent drawer!
+    let five_tools = [
+        ManagedToolId::YtDlp,
+        ManagedToolId::Ffmpeg,
+        ManagedToolId::Ffprobe,
+        ManagedToolId::Deno,
+        ManagedToolId::Aria2c,
+    ];
+    for &tool in &five_tools {
+        let init =
+            ToolDownloadProgress::initial(tool, ToolTransferStage::Downloading, "Downloading...");
+        let mut ui = ToolTransferUiState::new(tool, init);
+        for i in 1..=50 {
+            ui.update(ToolDownloadProgress {
+                tool_id: tool,
+                stage: ToolTransferStage::Downloading,
+                downloaded_bytes: i * 1024,
+                total_bytes: 50 * 1024,
+                speed_bps: (i as f64) * 1000.0,
+                percent: (i as f32) * 2.0,
+                message: "Downloading...".into(),
+            });
+        }
+        assert_eq!(ui.speed_samples().len(), ToolTransferUiState::MAX_SAMPLES);
+        app.active_tool_transfers.insert(tool, ui);
+        app.tool_busy.insert(tool, "Downloading...".into());
+        app.tool_cancel_flags
+            .insert(tool, Arc::new(AtomicBool::new(false)));
+    }
+    assert_eq!(app.active_tool_transfers.len(), 5);
+
+    // Finishing tool #1 MUST collapse ONLY tool #1 while tools #2..#5 stay open & untouched!
+    let _ = app.update(Message::SettingsToolOpFinished(
+        ManagedToolId::YtDlp,
+        Ok("Installed yt-dlp".into()),
+    ));
+    assert!(!app
+        .active_tool_transfers
+        .contains_key(&ManagedToolId::YtDlp));
+    assert_eq!(app.active_tool_transfers.len(), 4);
+    assert!(!app.tool_busy.contains_key(&ManagedToolId::YtDlp));
+    assert!(app.tool_busy.contains_key(&ManagedToolId::Ffmpeg));
+
+    // Failing tool #2 MUST record an inline error for tool #2 only, while tools #3..#5 remain active.
+    let _ = app.update(Message::SettingsToolOpFinished(
+        ManagedToolId::Ffmpeg,
+        Err("HTTP 503".into()),
+    ));
+    assert_eq!(
+        app.tool_errors
+            .get(&ManagedToolId::Ffmpeg)
+            .map(String::as_str),
+        Some("HTTP 503")
+    );
+    assert_eq!(app.active_tool_transfers.len(), 3);
+    let _ = app.update(Message::SettingsToolDismissError(ManagedToolId::Ffmpeg));
+    assert!(!app.tool_errors.contains_key(&ManagedToolId::Ffmpeg));
+
+    // Cancelling tool #3 flips ONLY tool #3's cancel flag and clears cleanly without an error banner.
+    let _ = app.update(Message::SettingsToolCancel(ManagedToolId::Deno));
+    assert!(app
+        .tool_cancel_flags
+        .get(&ManagedToolId::Deno)
+        .unwrap()
+        .load(Ordering::Acquire));
+    let _ = app.update(Message::SettingsToolOpFinished(
+        ManagedToolId::Deno,
+        Err("operation canceled".into()),
+    ));
+    assert!(!app.active_tool_transfers.contains_key(&ManagedToolId::Deno));
+    assert!(!app.tool_errors.contains_key(&ManagedToolId::Deno));
+    assert_eq!(app.active_tool_transfers.len(), 2);
+
+    // Detailed activity log toggle updates settings and refreshes preview.
+    let _ = app.update(Message::SettingsToggleDetailedLog(true));
+    assert!(app.settings.enable_detailed_activity_log);
+    assert!(app.draft_settings.enable_detailed_activity_log);
+    assert!(app
+        .activity_log_preview
+        .contains("Detailed file activity logging enabled"));
+    let _ = app.update(Message::SettingsToggleDetailedLog(false));
+    assert!(!app.settings.enable_detailed_activity_log);
+}
+
+#[test]
+fn test_browser_popup_live_progress_minimize_and_60fps_drawer_animations() {
+    use jdi_desktop::state::BrowserPopupForm;
+    use jdi_desktop::theme::{ease_out_expo, ease_out_quint, smooth_damp};
+    use std::collections::{HashMap, VecDeque};
+
+    // 1. Easing & smooth_damp math invariants
+    assert_eq!(ease_out_expo(0.0), 0.0);
+    assert_eq!(ease_out_expo(1.0), 1.0);
+    assert!(ease_out_expo(0.5) > 0.9);
+    assert_eq!(ease_out_quint(0.0), 0.0);
+    assert_eq!(ease_out_quint(1.0), 1.0);
+    let stepped = smooth_damp(0.0, 1.0, 16.0, 0.016);
+    assert!(stepped > 0.15 && stepped < 0.40);
+    assert_eq!(smooth_damp(0.999, 1.0, 16.0, 0.016), 1.0);
+
+    // 2. Headless app drawer animations (categories, segment tray, sidebar view transition)
+    let mut app = JustDownItApp::new_headless(PortableSettings::default());
+    app.settings.enable_animations = true;
+    assert!(!app.categories_expanded);
+    assert_eq!(app.categories_anim_t, 0.0);
+
+    let _ = app.update(Message::ToggleCategoriesExpanded);
+    assert!(app.categories_expanded);
+    assert!(app.has_active_animation());
+    for _ in 0..80 {
+        app.last_anim_tick = Some(std::time::Instant::now() - std::time::Duration::from_millis(16));
+        let _ = app.update(Message::AnimTick);
+    }
+    assert!((app.categories_anim_t - 1.0).abs() < 0.01);
+
+    let _ = app.update(Message::SetSidebarFilter(SidebarFilter::Completed));
+    assert_eq!(app.sidebar_view_anim_t, 0.0);
+    assert!(app.has_active_animation());
+
+    // 3. BrowserPopup: Phase 1 (Confirm) -> Phase 2 (Integrated Live Progress) -> Minimize to Main
+    app.browser_popup = Some(BrowserPopupForm {
+        url: "https://example.com/archive.zip".into(),
+        filename: "archive.zip".into(),
+        save_dir: "C:\\Downloads".into(),
+        category: "Archives".into(),
+        reported_size: 42_000_000,
+        headers: HashMap::new(),
+        cookies: None,
+        active_download_id: None,
+        starting: true,
+        error: None,
+        speed_samples: VecDeque::from(vec![0.0; 42]),
+    });
+
+    let _ = app.update(Message::BrowserPopupEnqueued(Ok((
+        "dl-popup-1".into(),
+        "archive.zip".into(),
+    ))));
+    let bp = app
+        .browser_popup
+        .as_ref()
+        .expect("popup stays open in live progress mode");
+    assert_eq!(bp.active_download_id.as_deref(), Some("dl-popup-1"));
+    assert!(!bp.starting);
+    assert_eq!(app.selected_download_id.as_deref(), Some("dl-popup-1"));
+
+    // Minimize to Main closes popup state and keeps the task selected for Main Window
+    let _ = app.update(Message::BrowserPopupMinimizeToMain);
+    assert!(app.browser_popup.is_none());
+    assert_eq!(app.selected_download_id.as_deref(), Some("dl-popup-1"));
 }

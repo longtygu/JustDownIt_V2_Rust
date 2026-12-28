@@ -62,7 +62,7 @@
         out.push(m);
       }
       for (const el of root.querySelectorAll("*")) {
-        if (el.shadowRoot && el.tagName !== "JDI-VIDEO-OVERLAY") {
+        if (el.shadowRoot && el.tagName !== "JDI-V2-VIDEO-OVERLAY" && el.tagName !== "JDI-VIDEO-OVERLAY") {
           collectMediaDeep(el.shadowRoot, out, depth + 1);
         }
       }

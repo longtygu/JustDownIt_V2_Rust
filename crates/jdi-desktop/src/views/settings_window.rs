@@ -1,16 +1,48 @@
 use iced::alignment::Vertical;
+use iced::font::Weight;
 use iced::widget::{
-    button, checkbox, column, container, horizontal_space, pick_list, progress_bar, row,
-    scrollable, text, text_input, Column,
+    button, checkbox, column, container, horizontal_space, image, pick_list, progress_bar, row,
+    scrollable, slider, text, text_input, Column, Row, Rule,
 };
-use iced::{window, Element, Length};
+use iced::{window, Background, Border, Color, ContentFit, Element, Length, Padding, Shadow};
+use jdi_core::media::updater::{ManagedToolId, ToolCompatibility, ToolTransferStage};
 
+use crate::format::format_bytes;
 use crate::i18n::Language;
 use crate::state::{
     JustDownItApp, LegalDocTab, Message, SettingsTab, ThemeCategoryFilter, WindowKind,
 };
-use crate::theme::{AppearancePaletteBuilder, BUILT_IN_PRESETS};
+use crate::theme::{
+    ease_out_expo, ease_out_quint, mono_font, parse_hex, try_parse_hex, ui_bold, ui_medium,
+    ui_regular, ui_semibold, with_alpha, AppearancePalette, AppearancePaletteBuilder,
+    GlassMaterial, OsChromeStyle, BUILT_IN_PRESETS, FONT_MD, FONT_PRESETS, FONT_SM, FONT_SUBTITLE,
+    FONT_XS,
+};
+use crate::widgets::brand::app_icon_handle;
+use crate::widgets::icons::{icon, IconKind};
+use crate::widgets::speed_graph::grid_speed_graph;
 use crate::widgets::titlebar::themed_titlebar;
+
+fn card_heading<'a>(
+    p: AppearancePalette,
+    kind: IconKind,
+    title: impl Into<String>,
+) -> Element<'a, Message> {
+    row![
+        icon(kind, 16.0, p.accent_vivid),
+        text(title.into())
+            .font(ui_semibold())
+            .size(FONT_SUBTITLE)
+            .color(p.text_primary),
+    ]
+    .spacing(8)
+    .align_y(Vertical::Center)
+    .into()
+}
+
+fn h_divider<'a>(p: AppearancePalette) -> Element<'a, Message> {
+    Rule::horizontal(1).style(move |_| p.divider_rule()).into()
+}
 
 pub fn view(app: &JustDownItApp, window_id: window::Id) -> Element<'_, Message> {
     let p = app.palette;
@@ -19,7 +51,7 @@ pub fn view(app: &JustDownItApp, window_id: window::Id) -> Element<'_, Message> 
     let titlebar = themed_titlebar(
         &p,
         loc.tr("Settings_Title").to_string(),
-        false,
+        true,
         true,
         None,
         Message::DragWindow(window_id),
@@ -29,36 +61,85 @@ pub fn view(app: &JustDownItApp, window_id: window::Id) -> Element<'_, Message> 
     );
 
     let tabs = [
-        (SettingsTab::General, loc.tr("Settings_Tab_General")),
-        (SettingsTab::Appearance, loc.tr("Settings_Tab_Appearance")),
-        (SettingsTab::Downloads, loc.tr("Settings_Tab_Downloads")),
+        (
+            SettingsTab::General,
+            IconKind::Sliders,
+            loc.tr("Settings_Tab_General"),
+        ),
+        (
+            SettingsTab::Appearance,
+            IconKind::Palette,
+            loc.tr("Settings_Tab_Appearance"),
+        ),
+        (
+            SettingsTab::Downloads,
+            IconKind::Download,
+            loc.tr("Settings_Tab_Downloads"),
+        ),
         (
             SettingsTab::PostProcessing,
+            IconKind::Sparkle,
             loc.tr("Settings_Tab_PostProcessing"),
         ),
         (
             SettingsTab::Integrations,
+            IconKind::Plug,
             loc.tr("Settings_Tab_Integrations"),
         ),
-        (SettingsTab::Updates, loc.tr("Settings_Tab_Updates")),
-        (SettingsTab::Diagnostics, loc.tr("Settings_Tab_Diagnostics")),
-        (SettingsTab::About, loc.tr("Settings_Tab_About")),
+        (
+            SettingsTab::Updates,
+            IconKind::Refresh,
+            loc.tr("Settings_Tab_Updates"),
+        ),
+        (
+            SettingsTab::Diagnostics,
+            IconKind::Terminal,
+            loc.tr("Settings_Tab_Diagnostics"),
+        ),
+        (
+            SettingsTab::About,
+            IconKind::Info,
+            loc.tr("Settings_Tab_About"),
+        ),
     ];
 
-    let mut nav_col = Column::new().spacing(4);
-    for (tab, label) in tabs {
+    let mut nav_col = Column::new().spacing(3);
+    let nav_pad_x = p.tab_padding_x.clamp(8.0, 22.0);
+    for (tab, kind, label) in tabs {
         let active = app.settings_tab == tab;
         nav_col = nav_col.push(
-            button(text(label).size(12.5))
-                .width(Length::Fill)
-                .padding([8, 10])
-                .style(move |_, st| p.sidebar_item_button(active, st))
-                .on_press(Message::SetSettingsTab(tab)),
+            button(
+                row![
+                    icon(
+                        kind,
+                        14.5,
+                        if active {
+                            p.accent_vivid
+                        } else {
+                            p.text_secondary
+                        }
+                    ),
+                    text(label)
+                        .font(if active { ui_semibold() } else { ui_medium() })
+                        .size(p.sz(FONT_MD)),
+                ]
+                .spacing(10)
+                .align_y(Vertical::Center),
+            )
+            .width(Length::Fill)
+            .padding(Padding {
+                top: 9.0,
+                right: nav_pad_x,
+                bottom: 9.0,
+                left: nav_pad_x,
+            })
+            .style(move |_, st| p.sidebar_item_button(active, st))
+            .on_press(Message::SetSettingsTab(tab)),
         );
     }
 
     let left_rail = container(nav_col)
-        .width(Length::Fixed(210.0))
+        .width(Length::Fixed(p.settings_nav_width))
         .height(Length::Fill)
         .padding(10)
         .style(move |_| p.card_container());
@@ -74,93 +155,190 @@ pub fn view(app: &JustDownItApp, window_id: window::Id) -> Element<'_, Message> 
         SettingsTab::About => tab_about(app),
     };
 
-    let main_area = row![
-        left_rail,
-        scrollable(container(content).width(Length::Fill).padding([4, 8]))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(move |_, st| p.scrollable_style(st)),
-    ]
-    .spacing(12)
-    .padding(14)
-    .height(Length::Fill);
+    let tab_slide_top = ((1.0 - ease_out_quint(app.tab_transition_t)) * 14.0).max(0.0);
+    let right_pane: Element<'_, Message> = scrollable(
+        container(
+            container(content)
+                .width(Length::Fill)
+                .max_width(p.card_max_width),
+        )
+        .width(Length::Fill)
+        .padding(Padding {
+            top: 2.0 + tab_slide_top,
+            right: 8.0,
+            bottom: 12.0,
+            left: 6.0,
+        }),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .style(move |_, st| p.scrollable_style(st))
+    .into();
+
+    let main_area = row![left_rail, right_pane]
+        .spacing(14)
+        .padding(16)
+        .height(Length::Fill);
 
     let footer = container(
         row![
-            text("JustDownIt V2 — Settings")
+            text(loc.tr("Settings_Footer"))
                 .size(11.5)
                 .color(p.text_muted),
             horizontal_space(),
-            button(text(loc.tr("Settings_Cancel")).size(12.5))
-                .padding([7, 16])
-                .style(move |_, st| p.secondary_button(false, st))
-                .on_press(Message::WindowCloseRequested(window_id)),
-            button(text(loc.tr("Settings_Save")).size(12.5))
-                .padding([7, 18])
-                .style(move |_, st| p.primary_button(st))
-                .on_press(Message::SettingsSave),
+            button(
+                text(loc.tr("Settings_Cancel"))
+                    .font(ui_medium())
+                    .size(FONT_MD)
+            )
+            .padding([8, 18])
+            .style(move |_, st| p.secondary_button(false, st))
+            .on_press(Message::WindowCloseRequested(window_id)),
+            button(
+                text(loc.tr("Settings_Save"))
+                    .font(ui_semibold())
+                    .size(FONT_MD)
+            )
+            .padding([8, 20])
+            .style(move |_, st| p.primary_button(st))
+            .on_press(Message::SettingsSave),
         ]
-        .spacing(8)
+        .spacing(10)
         .align_y(Vertical::Center),
     )
-    .padding([10, 14])
+    .padding([10, 16])
     .width(Length::Fill)
-    .style(move |_| p.panel_container());
+    .style(move |_| p.flat_panel(p.toolbar_bg));
 
-    container(column![titlebar, main_area, footer])
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(move |_| p.surface_container())
-        .into()
+    container(column![
+        titlebar,
+        h_divider(p),
+        main_area,
+        h_divider(p),
+        footer,
+    ])
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .style(move |_| p.surface_container())
+    .into()
 }
 
 fn tab_general(app: &JustDownItApp) -> Element<'_, Message> {
     let p = app.palette;
     let s = &app.draft_settings;
+    let loc = &app.loc;
 
     container(
         column![
-            text("General & Desktop Integration")
-                .size(15)
-                .color(p.text_primary),
-            checkbox("Enable floating Taskbar Mini Widget", s.enable_mini_widget)
+            card_heading(p, IconKind::Sliders, loc.tr("Settings_General_Title")),
+            h_divider(p),
+            checkbox(loc.tr("Settings_General_MiniWidget"), s.enable_mini_widget)
+                .size(18)
+                .text_size(13.0)
+                .spacing(10)
+                .style(move |_, st| p.checkbox_style(st))
                 .on_toggle(Message::SettingsToggleMiniWidget),
-            checkbox("Enable always-on-top Drag & Drop Zone", s.enable_drop_zone)
+            checkbox(loc.tr("Settings_General_DropZone"), s.enable_drop_zone)
+                .size(18)
+                .text_size(13.0)
+                .spacing(10)
+                .style(move |_, st| p.checkbox_style(st))
                 .on_toggle(Message::SettingsToggleDropZone),
             checkbox(
-                "Prompt confirmation popup on browser download capture",
+                loc.tr("Settings_General_PromptBrowser"),
                 s.prompt_on_browser_download
             )
+            .size(18)
+            .text_size(13.0)
+            .spacing(10)
+            .style(move |_, st| p.checkbox_style(st))
             .on_toggle(Message::SettingsTogglePromptBrowser),
             checkbox(
-                "Monitor clipboard automatically for URLs & magnet links",
+                loc.tr("Settings_General_Clipboard"),
                 s.enable_clipboard_monitor
             )
+            .size(18)
+            .text_size(13.0)
+            .spacing(10)
+            .style(move |_, st| p.checkbox_style(st))
             .on_toggle(Message::SettingsToggleClipboard),
             checkbox(
-                "Show native OS toast notifications on completion",
+                loc.tr("Settings_General_Toasts"),
                 s.enable_toast_notifications
             )
+            .size(18)
+            .text_size(13.0)
+            .spacing(10)
+            .style(move |_, st| p.checkbox_style(st))
             .on_toggle(Message::SettingsToggleToasts),
             checkbox(
-                "Minimize to System Tray when closing main window",
+                loc.tr("Settings_General_MinimizeTray"),
                 s.minimize_to_tray_on_close
             )
+            .size(18)
+            .text_size(13.0)
+            .spacing(10)
+            .style(move |_, st| p.checkbox_style(st))
             .on_toggle(Message::SettingsToggleMinimizeTray),
+            checkbox(loc.tr("Settings_General_Autostart"), s.start_with_windows)
+                .size(18)
+                .text_size(13.0)
+                .spacing(10)
+                .style(move |_, st| p.checkbox_style(st))
+                .on_toggle(Message::SettingsToggleAutostart),
             checkbox(
-                "Launch JustDownIt V2 automatically on OS startup (--minimized)",
-                s.start_with_windows
-            )
-            .on_toggle(Message::SettingsToggleAutostart),
-            checkbox(
-                "Automatically check GitHub Releases for updates on startup",
+                loc.tr("Settings_General_AutoUpdate"),
                 s.auto_check_for_updates
             )
+            .size(18)
+            .text_size(13.0)
+            .spacing(10)
+            .style(move |_, st| p.checkbox_style(st))
             .on_toggle(Message::SettingsToggleAutoUpdates),
+            h_divider(p),
+            checkbox(loc.tr("Settings_General_Animations"), s.enable_animations)
+                .size(18)
+                .text_size(13.0)
+                .spacing(10)
+                .style(move |_, st| p.checkbox_style(st))
+                .on_toggle(Message::SettingsToggleAnimations),
+            row![
+                text(loc.tr("Settings_General_ModeToastDuration"))
+                    .font(ui_medium())
+                    .size(FONT_SM)
+                    .color(p.text_secondary),
+                horizontal_space(),
+                button(text("1.0s").font(ui_semibold()).size(11.0))
+                    .padding([5, 9])
+                    .style(move |_, st| p.secondary_button(s.mode_toast_duration_ms == 1000, st))
+                    .on_press(Message::SettingsModeToastPreset(1000)),
+                button(text("2.0s").font(ui_semibold()).size(11.0))
+                    .padding([5, 9])
+                    .style(move |_, st| p.secondary_button(s.mode_toast_duration_ms == 2000, st))
+                    .on_press(Message::SettingsModeToastPreset(2000)),
+                button(text("3.0s").font(ui_semibold()).size(11.0))
+                    .padding([5, 9])
+                    .style(move |_, st| p.secondary_button(s.mode_toast_duration_ms == 3000, st))
+                    .on_press(Message::SettingsModeToastPreset(3000)),
+                button(text("5.0s").font(ui_semibold()).size(11.0))
+                    .padding([5, 9])
+                    .style(move |_, st| p.secondary_button(s.mode_toast_duration_ms == 5000, st))
+                    .on_press(Message::SettingsModeToastPreset(5000)),
+                text_input("2.2", &app.draft_mode_toast_secs_text)
+                    .on_input(Message::SettingsModeToastDurationChanged)
+                    .width(Length::Fixed(64.0))
+                    .padding([5, 8])
+                    .size(FONT_SM)
+                    .font(mono_font(Weight::Normal))
+                    .style(move |_, st| p.text_input_style(st)),
+                text("s").size(FONT_SM).color(p.text_muted),
+            ]
+            .spacing(6)
+            .align_y(Vertical::Center),
         ]
-        .spacing(10),
+        .spacing(12),
     )
-    .padding(14)
+    .padding(16)
     .width(Length::Fill)
     .style(move |_| p.card_container())
     .into()
@@ -174,37 +352,49 @@ fn tab_appearance(app: &JustDownItApp) -> Element<'_, Message> {
     let lang_card = container(
         row![
             column![
-                text("Language / Ngôn ngữ").size(14).color(p.text_primary),
-                text("Instant live switching across 7 languages without restart.")
-                    .size(11.5)
+                card_heading(p, IconKind::Info, loc.tr("Settings_Lang_Title")),
+                text(loc.tr("Settings_Lang_Subtitle"))
+                    .size(FONT_SM)
                     .color(p.text_secondary),
             ]
-            .spacing(3),
+            .spacing(4),
             horizontal_space(),
             pick_list(
                 Language::ALL,
                 Some(Language::from_code(&s.language)),
                 Message::SettingsSelectLanguage
             )
-            .width(Length::Fixed(240.0)),
+            .font(iced::Font::DEFAULT)
+            .padding([7, 12])
+            .text_size(FONT_MD)
+            .width(Length::Fixed(250.0))
+            .style(move |_, st| p.pick_list_style(st))
+            .menu_style(move |_| p.pick_list_menu_style()),
         ]
         .align_y(Vertical::Center),
     )
-    .padding(14)
+    .padding([12, 16])
     .width(Length::Fill)
     .style(move |_| p.card_container());
 
     let renderer_card = container(
-        column![
+        row![
             text(loc.tr("Settings_Renderer_Title"))
-                .size(14)
+                .font(ui_semibold())
+                .size(13.0)
                 .color(p.text_primary),
+            horizontal_space(),
             checkbox(loc.tr("Settings_Renderer_Gpu"), s.enable_gpu_acceleration)
+                .size(17)
+                .text_size(12.0)
+                .spacing(8)
+                .style(move |_, st| p.checkbox_style(st))
                 .on_toggle(Message::SettingsToggleGpu),
         ]
-        .spacing(8),
+        .spacing(12)
+        .align_y(Vertical::Center),
     )
-    .padding(14)
+    .padding([11, 16])
     .width(Length::Fill)
     .style(move |_| p.card_container());
 
@@ -212,261 +402,1312 @@ fn tab_appearance(app: &JustDownItApp) -> Element<'_, Message> {
     let active_preset = AppearancePaletteBuilder::resolve_preset(Some(&s.theme_preset));
     let preview_palette = AppearancePaletteBuilder::from_settings(s);
 
-    let mut preset_list = Column::new().spacing(4);
+    // Preset List with authentic 3-color Swatches (TitleBar, Accent, Progress) per preset
+    let mut preset_list = Column::new().spacing(3).padding([3, 4]);
     for preset in filtered {
         let selected = preset.id.eq_ignore_ascii_case(&s.theme_preset);
+        let sw_title = parse_hex(if p.is_dark {
+            preset.dark_title_bar_start_hex
+        } else {
+            preset.light_title_bar_start_hex
+        });
+        let sw_accent = parse_hex(preset.accent_hex);
+        let sw_prog = parse_hex(preset.progress_hex);
+        let label_color = if selected && p.is_dark {
+            Color::WHITE
+        } else {
+            p.text_primary
+        };
+
         preset_list = preset_list.push(
             button(
                 row![
-                    text(preset.picker_label()).size(12),
+                    container(horizontal_space())
+                        .width(Length::Fixed(10.0))
+                        .height(Length::Fixed(10.0))
+                        .style(move |_| p.swatch_container(sw_title)),
+                    container(horizontal_space())
+                        .width(Length::Fixed(10.0))
+                        .height(Length::Fixed(10.0))
+                        .style(move |_| p.swatch_container(sw_accent)),
+                    container(horizontal_space())
+                        .width(Length::Fixed(10.0))
+                        .height(Length::Fixed(10.0))
+                        .style(move |_| p.swatch_container(sw_prog)),
+                    text(preset.picker_label())
+                        .font(if selected { ui_semibold() } else { ui_medium() })
+                        .size(FONT_SM)
+                        .color(label_color),
                     horizontal_space(),
-                    text(preset.recommended_mode).size(10.5).color(p.text_muted),
+                    container(
+                        text(preset.recommended_mode)
+                            .font(ui_semibold())
+                            .size(9.5)
+                            .color(if selected {
+                                p.accent_vivid
+                            } else {
+                                p.text_muted
+                            })
+                    )
+                    .padding([1, 6])
+                    .style(move |_| p.count_badge_container(selected)),
                 ]
+                .spacing(5)
                 .align_y(Vertical::Center),
             )
             .width(Length::Fill)
-            .padding([6, 8])
+            .padding([7, 8])
             .style(move |_, st| p.sidebar_item_button(selected, st))
             .on_press(Message::SettingsSelectThemePreset(preset.id.to_string())),
         );
     }
 
-    // Side-by-Side Live Preview card
-    let live_preview = container(
-        column![
-            text("Live Theme & OS Chrome Preview")
-                .size(12.5)
-                .color(preview_palette.text_primary),
-            container(
+    let preset_panel = container(
+        scrollable(preset_list)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(move |_, st| p.scrollable_style(st)),
+    )
+    .padding(6)
+    .width(Length::FillPortion(5))
+    .height(Length::Fill)
+    .style(move |_| p.inner_card_container());
+
+    // Side-by-Side Miniature OS Window Live Preview (authentic per-OS chrome & titlebar)
+    let p_chrome = preview_palette.chrome_style;
+    let is_mac_preview = p_chrome.is_left_traffic_lights();
+    let is_graphite_preview = p_chrome == OsChromeStyle::MacOsGraphite;
+    let mini_caption: Element<'_, Message> = if is_mac_preview {
+        let (c1, c2, c3) = if is_graphite_preview {
+            (
+                Color::from_rgb8(0x8E, 0x8E, 0x93),
+                Color::from_rgb8(0x8E, 0x8E, 0x93),
+                Color::from_rgb8(0x8E, 0x8E, 0x93),
+            )
+        } else {
+            (
+                Color::from_rgb8(0xFF, 0x5F, 0x56),
+                Color::from_rgb8(0xFF, 0xBD, 0x2E),
+                Color::from_rgb8(0x27, 0xC9, 0x3F),
+            )
+        };
+        row![
+            container(horizontal_space())
+                .width(Length::Fixed(9.0))
+                .height(Length::Fixed(9.0))
+                .style(move |_| preview_palette.status_dot_container(c1)),
+            container(horizontal_space())
+                .width(Length::Fixed(9.0))
+                .height(Length::Fixed(9.0))
+                .style(move |_| preview_palette.status_dot_container(c2)),
+            container(horizontal_space())
+                .width(Length::Fixed(9.0))
+                .height(Length::Fixed(9.0))
+                .style(move |_| preview_palette.status_dot_container(c3)),
+        ]
+        .spacing(5)
+        .align_y(Vertical::Center)
+        .into()
+    } else if matches!(
+        p_chrome,
+        OsChromeStyle::WinXP | OsChromeStyle::WinXPOlive | OsChromeStyle::WinXPRoyale
+    ) {
+        row![
+            container(icon(IconKind::Minimize, 7.5, Color::WHITE))
+                .padding([2, 4])
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(preview_palette.accent)),
+                    border: Border {
+                        color: Color::WHITE,
+                        width: 1.0,
+                        radius: 2.0.into(),
+                    },
+                    ..Default::default()
+                }),
+            container(icon(IconKind::Close, 7.5, Color::WHITE))
+                .padding([2, 4])
+                .style(|_| container::Style {
+                    background: Some(Background::Color(Color::from_rgb8(0xE0, 0x4A, 0x2E))),
+                    border: Border {
+                        color: Color::WHITE,
+                        width: 1.0,
+                        radius: 2.0.into(),
+                    },
+                    ..Default::default()
+                }),
+        ]
+        .spacing(3)
+        .align_y(Vertical::Center)
+        .into()
+    } else if p_chrome == OsChromeStyle::Win98Classic {
+        row![
+            container(icon(IconKind::Minimize, 7.0, Color::BLACK))
+                .padding([2, 4])
+                .style(|_| container::Style {
+                    background: Some(Background::Color(Color::from_rgb8(0xD4, 0xD0, 0xC8))),
+                    border: Border {
+                        color: Color::from_rgb8(0x40, 0x40, 0x40),
+                        width: 1.0,
+                        radius: 0.0.into(),
+                    },
+                    ..Default::default()
+                }),
+            container(icon(IconKind::Close, 7.0, Color::BLACK))
+                .padding([2, 4])
+                .style(|_| container::Style {
+                    background: Some(Background::Color(Color::from_rgb8(0xD4, 0xD0, 0xC8))),
+                    border: Border {
+                        color: Color::from_rgb8(0x40, 0x40, 0x40),
+                        width: 1.0,
+                        radius: 0.0.into(),
+                    },
+                    ..Default::default()
+                }),
+        ]
+        .spacing(2)
+        .align_y(Vertical::Center)
+        .into()
+    } else if p_chrome == OsChromeStyle::UbuntuYaru {
+        row![
+            icon(IconKind::Minimize, 8.0, preview_palette.title_bar_text),
+            container(icon(IconKind::Close, 7.5, Color::WHITE))
+                .padding(3)
+                .style(|_| container::Style {
+                    background: Some(Background::Color(Color::from_rgb8(0xE9, 0x54, 0x20))),
+                    border: Border {
+                        color: Color::TRANSPARENT,
+                        width: 0.0,
+                        radius: 999.0.into(),
+                    },
+                    ..Default::default()
+                }),
+        ]
+        .spacing(5)
+        .align_y(Vertical::Center)
+        .into()
+    } else if p_chrome == OsChromeStyle::BraunTactile {
+        let key_bg = if preview_palette.is_dark {
+            Color::from_rgb8(0x2A, 0x2D, 0x35)
+        } else {
+            Color::from_rgb8(0xF1, 0xF2, 0xF4)
+        };
+        let key_border = if preview_palette.is_dark {
+            Color::from_rgb8(0x3B, 0x3F, 0x49)
+        } else {
+            Color::from_rgb8(0xB0, 0xB3, 0xBA)
+        };
+        row![
+            container(horizontal_space())
+                .width(Length::Fixed(7.0))
+                .height(Length::Fixed(7.0))
+                .style(move |_| preview_palette.status_dot_container(preview_palette.accent)),
+            container(icon(
+                IconKind::Minimize,
+                7.0,
+                preview_palette.title_bar_text
+            ))
+            .padding([2, 4])
+            .style(move |_| container::Style {
+                background: Some(Background::Color(key_bg)),
+                border: Border {
+                    color: key_border,
+                    width: 1.0,
+                    radius: 3.0.into(),
+                },
+                ..Default::default()
+            }),
+            container(icon(IconKind::Close, 7.0, Color::WHITE))
+                .padding([2, 4])
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(preview_palette.accent)),
+                    border: Border {
+                        color: key_border,
+                        width: 1.0,
+                        radius: 3.0.into(),
+                    },
+                    ..Default::default()
+                }),
+        ]
+        .spacing(4)
+        .align_y(Vertical::Center)
+        .into()
+    } else if p_chrome == OsChromeStyle::Win7Aero {
+        row![
+            icon(IconKind::Minimize, 8.0, preview_palette.title_bar_text),
+            icon(IconKind::Maximize, 8.0, preview_palette.title_bar_text),
+            container(icon(IconKind::Close, 7.5, Color::WHITE))
+                .padding([2, 8])
+                .style(|_| container::Style {
+                    background: Some(Background::Color(Color::from_rgb8(0xC9, 0x48, 0x3D))),
+                    border: Border {
+                        color: with_alpha(Color::WHITE, 0.7),
+                        width: 1.0,
+                        radius: 3.0.into(),
+                    },
+                    ..Default::default()
+                }),
+        ]
+        .spacing(4)
+        .align_y(Vertical::Center)
+        .into()
+    } else {
+        row![
+            icon(IconKind::Minimize, 8.5, preview_palette.title_bar_text),
+            icon(IconKind::Maximize, 8.5, preview_palette.title_bar_text),
+            icon(IconKind::Close, 8.5, preview_palette.title_bar_text),
+        ]
+        .spacing(8)
+        .align_y(Vertical::Center)
+        .into()
+    };
+
+    let mini_bar_body = container(
+        if is_mac_preview || p_chrome == OsChromeStyle::GnomeAdwaita {
+            if is_mac_preview {
                 row![
-                    text(active_preset.display_name)
-                        .size(11.5)
+                    mini_caption,
+                    horizontal_space(),
+                    text("JustDownIt V2")
+                        .font(ui_semibold())
+                        .size(10.5)
                         .color(preview_palette.title_bar_text),
                     horizontal_space(),
-                    text(active_preset.chrome_style.chrome_badge_label())
-                        .size(10)
-                        .color(preview_palette.title_bar_text),
                 ]
                 .align_y(Vertical::Center)
-            )
-            .padding([6, 10])
-            .width(Length::Fill)
-            .style(move |_| iced::widget::container::Style {
-                background: Some(iced::Background::Color(preview_palette.title_bar_start)),
-                text_color: Some(preview_palette.title_bar_text),
-                border: iced::Border {
-                    color: preview_palette.card_border,
-                    width: 1.0,
-                    radius: preview_palette.card_radius.into(),
-                },
-                shadow: iced::Shadow::default(),
-            }),
-            text(active_preset.description)
-                .size(11.5)
-                .color(preview_palette.text_secondary),
-            container(
-                column![
-                    text("ubuntu-24.04-desktop-amd64.iso — 72.4%")
-                        .size(11.5)
-                        .color(preview_palette.text_primary),
-                    progress_bar(0.0..=100.0, 72.4)
-                        .height(Length::Fixed(10.0))
-                        .style(move |_| preview_palette.progress_bar_style()),
+            } else {
+                row![
+                    horizontal_space(),
+                    text("JustDownIt V2")
+                        .font(ui_semibold())
+                        .size(10.5)
+                        .color(preview_palette.title_bar_text),
+                    horizontal_space(),
+                    mini_caption,
                 ]
-                .spacing(6),
-            )
-            .padding(10)
-            .width(Length::Fill)
-            .style(move |_| preview_palette.inner_card_container()),
+                .align_y(Vertical::Center)
+            }
+        } else {
             row![
-                text("Mode:").size(12).color(p.text_secondary),
-                button(text("Dark").size(11.5))
-                    .padding([4, 12])
-                    .style(move |_, st| {
-                        p.secondary_button(!s.theme.eq_ignore_ascii_case("Light"), st)
-                    })
-                    .on_press(Message::SettingsSetThemeMode("Dark".into())),
-                button(text("Light").size(11.5))
-                    .padding([4, 12])
-                    .style(move |_, st| {
-                        p.secondary_button(s.theme.eq_ignore_ascii_case("Light"), st)
-                    })
-                    .on_press(Message::SettingsSetThemeMode("Light".into())),
+                image::Image::new(app_icon_handle())
+                    .width(Length::Fixed(12.0))
+                    .height(Length::Fixed(12.0))
+                    .content_fit(ContentFit::Contain),
+                text("JustDownIt V2")
+                    .font(ui_semibold())
+                    .size(10.5)
+                    .color(preview_palette.title_bar_text),
                 horizontal_space(),
-                text("Accent:").size(11.5).color(p.text_secondary),
-                text_input("#2563EB", &s.accent_color_hex)
-                    .on_input(Message::SettingsAccentChanged)
-                    .width(Length::Fixed(96.0))
-                    .padding([4, 8])
-                    .size(11.5)
-                    .style(move |_, st| p.text_input_style(st)),
+                mini_caption,
             ]
             .spacing(6)
-            .align_y(Vertical::Center),
+            .align_y(Vertical::Center)
+        },
+    )
+    .padding([5, 10])
+    .width(Length::Fill)
+    .style(move |_| {
+        let g = iced::gradient::Linear::new(iced::Radians(std::f32::consts::FRAC_PI_2))
+            .add_stop(0.0, preview_palette.title_bar_start)
+            .add_stop(1.0, preview_palette.title_bar_end);
+        container::Style {
+            background: Some(Background::Gradient(iced::Gradient::Linear(g))),
+            text_color: Some(preview_palette.title_bar_text),
+            border: Border::default(),
+            shadow: Shadow::default(),
+        }
+    });
+
+    let mini_titlebar: Element<'_, Message> = if p_chrome == OsChromeStyle::KdeBreeze {
+        column![
+            mini_bar_body,
+            container(horizontal_space())
+                .width(Length::Fill)
+                .height(Length::Fixed(2.0))
+                .style(|_| container::Style {
+                    background: Some(Background::Color(Color::from_rgb8(0x3D, 0xAE, 0xE9))),
+                    ..Default::default()
+                }),
         ]
-        .spacing(10),
+        .into()
+    } else if p_chrome == OsChromeStyle::KaliXfce {
+        column![
+            mini_bar_body,
+            container(horizontal_space())
+                .width(Length::Fill)
+                .height(Length::Fixed(2.0))
+                .style(|_| container::Style {
+                    background: Some(Background::Color(Color::from_rgb8(0x00, 0xC2, 0xFF))),
+                    ..Default::default()
+                }),
+        ]
+        .into()
+    } else {
+        mini_bar_body.into()
+    };
+
+    let mini_toolbar = container(
+        row![
+            container(
+                text("+ URL")
+                    .font(ui_semibold())
+                    .size(9.5)
+                    .color(preview_palette.primary_button_fg())
+            )
+            .padding([2, 7])
+            .style(move |_| container::Style {
+                background: Some(Background::Color(preview_palette.accent)),
+                text_color: Some(preview_palette.primary_button_fg()),
+                border: Border {
+                    color: Color::TRANSPARENT,
+                    width: 0.0,
+                    radius: preview_palette.button_radius.min(6.0).into(),
+                },
+                shadow: Shadow::default(),
+            }),
+            container(icon(IconKind::Play, 8.0, Color::WHITE))
+                .padding([3, 6])
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(Color::from_rgb8(0x16, 0xA3, 0x4A))),
+                    text_color: None,
+                    border: Border {
+                        color: Color::TRANSPARENT,
+                        width: 0.0,
+                        radius: preview_palette.button_radius.min(5.0).into(),
+                    },
+                    shadow: Shadow::default(),
+                }),
+            container(icon(IconKind::Pause, 8.0, Color::WHITE))
+                .padding([3, 6])
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(Color::from_rgb8(0xEA, 0x58, 0x0C))),
+                    text_color: None,
+                    border: Border {
+                        color: Color::TRANSPARENT,
+                        width: 0.0,
+                        radius: preview_palette.button_radius.min(5.0).into(),
+                    },
+                    shadow: Shadow::default(),
+                }),
+            container(
+                text("Search...")
+                    .size(9.0)
+                    .color(preview_palette.text_muted)
+            )
+            .padding([2, 7])
+            .width(Length::Fill)
+            .style(move |_| preview_palette.inner_card_container()),
+        ]
+        .spacing(5)
+        .align_y(Vertical::Center),
+    )
+    .padding([5, 8])
+    .width(Length::Fill)
+    .style(move |_| preview_palette.flat_panel(preview_palette.toolbar_bg));
+
+    let mini_sidebar = container(
+        column![
+            container(text("All (2)").font(ui_semibold()).size(9.5).color(
+                if preview_palette.is_dark {
+                    Color::WHITE
+                } else {
+                    preview_palette.accent
+                }
+            ))
+            .padding([3, 6])
+            .width(Length::Fill)
+            .style(move |_| preview_palette.count_badge_container(true)),
+            text("Active (1)")
+                .size(9.0)
+                .color(preview_palette.text_secondary),
+            text("Done (1)")
+                .size(9.0)
+                .color(preview_palette.text_secondary),
+            text("Torrent (0)")
+                .size(9.0)
+                .color(preview_palette.text_muted),
+        ]
+        .spacing(5),
+    )
+    .padding(7)
+    .width(Length::Fixed(78.0))
+    .height(Length::Fill)
+    .style(move |_| preview_palette.flat_panel(preview_palette.sidebar_bg));
+
+    let mini_content = container(
+        column![
+            container(
+                column![
+                    row![
+                        text("ubuntu-24.04-desktop.iso")
+                            .font(ui_semibold())
+                            .size(10.0)
+                            .color(preview_palette.text_primary),
+                        horizontal_space(),
+                        text("72.4%")
+                            .font(ui_bold())
+                            .size(9.5)
+                            .color(preview_palette.accent_vivid),
+                    ],
+                    progress_bar(0.0..=100.0, 72.4)
+                        .height(Length::Fixed(7.0))
+                        .style(move |_| preview_palette.progress_bar_style()),
+                ]
+                .spacing(5)
+            )
+            .padding([7, 8])
+            .width(Length::Fill)
+            .style(move |_| preview_palette.card_container()),
+            container(
+                row![
+                    text("rust-1.85-x86_64.tar.gz")
+                        .font(ui_medium())
+                        .size(9.5)
+                        .color(preview_palette.text_secondary),
+                    horizontal_space(),
+                    container(horizontal_space())
+                        .width(Length::Fixed(6.0))
+                        .height(Length::Fixed(6.0))
+                        .style(
+                            move |_| preview_palette.status_dot_container(preview_palette.success)
+                        ),
+                    text("Done")
+                        .font(ui_semibold())
+                        .size(9.0)
+                        .color(preview_palette.text_primary),
+                ]
+                .spacing(5)
+                .align_y(Vertical::Center)
+            )
+            .padding([6, 8])
+            .width(Length::Fill)
+            .style(move |_| preview_palette.inner_card_container()),
+        ]
+        .spacing(6),
+    )
+    .padding(8)
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .style(move |_| preview_palette.flat_panel(preview_palette.window_surface));
+
+    let mini_window_frame = container(column![
+        mini_titlebar,
+        Rule::horizontal(1).style(move |_| preview_palette.divider_rule()),
+        mini_toolbar,
+        Rule::horizontal(1).style(move |_| preview_palette.divider_rule()),
+        row![
+            mini_sidebar,
+            Rule::vertical(1).style(move |_| preview_palette.divider_rule()),
+            mini_content,
+        ]
+        .height(Length::Fill),
+    ])
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .style(move |_| container::Style {
+        background: Some(Background::Color(preview_palette.window_surface)),
+        text_color: Some(preview_palette.text_primary),
+        border: Border {
+            color: preview_palette.card_border,
+            width: 1.0,
+            radius: preview_palette.card_radius.min(10.0).into(),
+        },
+        shadow: Shadow::default(),
+    });
+
+    let preview_box = container(
+        column![
+            row![
+                text(loc.tr("Settings_Studio_Preview"))
+                    .font(ui_semibold())
+                    .size(FONT_SM)
+                    .color(p.text_primary),
+                horizontal_space(),
+                container(
+                    text(active_preset.chrome_style.chrome_badge_label())
+                        .font(ui_semibold())
+                        .size(10.0)
+                        .color(p.accent_vivid)
+                )
+                .padding([2, 8])
+                .style(move |_| p.count_badge_container(true)),
+            ]
+            .align_y(Vertical::Center),
+            mini_window_frame,
+            text(active_preset.description)
+                .size(11.0)
+                .color(p.text_secondary),
+        ]
+        .spacing(8),
     )
     .padding(12)
-    .width(Length::FillPortion(5))
-    .style(move |_| preview_palette.card_container());
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .style(move |_| p.inner_card_container());
+
+    let is_light = s.theme.eq_ignore_ascii_case("Light");
+    let mode_capsule = container(
+        row![
+            button(
+                text(loc.tr("Settings_Studio_Dark"))
+                    .font(ui_semibold())
+                    .size(11.5)
+            )
+            .padding([4, 12])
+            .style(move |_, st| p.segmented_pill_button(!is_light, p.accent, 6.0, st))
+            .on_press(Message::SettingsSetThemeMode("Dark".into())),
+            button(
+                text(loc.tr("Settings_Studio_Light"))
+                    .font(ui_semibold())
+                    .size(11.5)
+            )
+            .padding([4, 12])
+            .style(move |_, st| p.segmented_pill_button(is_light, p.accent, 6.0, st))
+            .on_press(Message::SettingsSetThemeMode("Light".into())),
+        ]
+        .spacing(2),
+    )
+    .padding(2)
+    .style(move |_| p.segmented_track_container(8.0));
+
+    let cur_accent_color = preview_palette.accent;
+    let mode_controls = container(
+        row![
+            text(loc.tr("Settings_Studio_Mode"))
+                .font(ui_medium())
+                .size(FONT_SM)
+                .color(p.text_secondary),
+            mode_capsule,
+            horizontal_space(),
+            text(loc.tr("Settings_Studio_Accent"))
+                .font(ui_medium())
+                .size(11.5)
+                .color(p.text_secondary),
+            container(horizontal_space())
+                .width(Length::Fixed(22.0))
+                .height(Length::Fixed(22.0))
+                .style(move |_| p.swatch_container(cur_accent_color)),
+            text_input("#2563EB", &s.accent_color_hex)
+                .on_input(Message::SettingsAccentChanged)
+                .width(Length::Fixed(88.0))
+                .padding([5, 8])
+                .size(11.5)
+                .font(mono_font(Weight::Normal))
+                .style(move |_, st| p.text_input_style(st)),
+        ]
+        .spacing(7)
+        .align_y(Vertical::Center),
+    )
+    .padding([8, 12])
+    .width(Length::Fill)
+    .style(move |_| p.inner_card_container());
+
+    let right_preview_col = column![preview_box, mode_controls]
+        .spacing(8)
+        .width(Length::FillPortion(5))
+        .height(Length::Fill);
+
+    let total_presets = BUILT_IN_PRESETS.len();
+    let os_presets = BUILT_IN_PRESETS
+        .iter()
+        .filter(|pr| pr.category == "OS Skin")
+        .count();
+    let style_presets = BUILT_IN_PRESETS
+        .iter()
+        .filter(|pr| pr.category == "Style")
+        .count();
+
+    let filter_capsule = container(
+        row![
+            button(
+                text(format!(
+                    "{} ({})",
+                    loc.tr("Settings_Studio_FilterAll"),
+                    total_presets
+                ))
+                .font(ui_semibold())
+                .size(11.5)
+            )
+            .padding([4, 11])
+            .style(move |_, st| {
+                p.segmented_pill_button(
+                    app.theme_category_filter == ThemeCategoryFilter::All,
+                    p.accent,
+                    6.0,
+                    st,
+                )
+            })
+            .on_press(Message::SetThemeCategoryFilter(ThemeCategoryFilter::All)),
+            button(
+                text(format!(
+                    "{} ({})",
+                    loc.tr("Settings_Studio_FilterOs"),
+                    os_presets
+                ))
+                .font(ui_semibold())
+                .size(11.5)
+            )
+            .padding([4, 11])
+            .style(move |_, st| {
+                p.segmented_pill_button(
+                    app.theme_category_filter == ThemeCategoryFilter::OsSkin,
+                    p.accent,
+                    6.0,
+                    st,
+                )
+            })
+            .on_press(Message::SetThemeCategoryFilter(ThemeCategoryFilter::OsSkin)),
+            button(
+                text(format!(
+                    "{} ({})",
+                    loc.tr("Settings_Studio_FilterStyles"),
+                    style_presets
+                ))
+                .font(ui_semibold())
+                .size(11.5)
+            )
+            .padding([4, 11])
+            .style(move |_, st| {
+                p.segmented_pill_button(
+                    app.theme_category_filter == ThemeCategoryFilter::Style,
+                    p.accent,
+                    6.0,
+                    st,
+                )
+            })
+            .on_press(Message::SetThemeCategoryFilter(ThemeCategoryFilter::Style)),
+        ]
+        .spacing(2),
+    )
+    .padding(2)
+    .style(move |_| p.segmented_track_container(8.0));
 
     let studio_card = container(
         column![
             row![
-                text(format!(
-                    "Theme & OS Skin Studio ({} Built-in Presets)",
-                    BUILT_IN_PRESETS.len()
-                ))
-                .size(14.5)
-                .color(p.text_primary),
+                card_heading(
+                    p,
+                    IconKind::Palette,
+                    format!(
+                        "{} ({})",
+                        loc.tr("Settings_Studio_Title"),
+                        BUILT_IN_PRESETS.len()
+                    )
+                ),
                 horizontal_space(),
-                button(text("Import (JSON / Base16 / pywal)").size(11.5))
-                    .padding([5, 10])
-                    .style(move |_, st| p.secondary_button(false, st))
-                    .on_press(Message::SettingsImportTheme),
-                button(text("Export JSON").size(11.5))
-                    .padding([5, 10])
-                    .style(move |_, st| p.secondary_button(false, st))
-                    .on_press(Message::SettingsExportTheme),
-                button(text(loc.tr("Settings_Reset")).size(11.5))
-                    .padding([5, 10])
+                button(
+                    text(loc.tr("Settings_Studio_Import"))
+                        .font(ui_medium())
+                        .size(11.5)
+                )
+                .padding([5, 11])
+                .style(move |_, st| p.secondary_button(false, st))
+                .on_press(Message::SettingsImportTheme),
+                button(
+                    text(loc.tr("Settings_Studio_Export"))
+                        .font(ui_medium())
+                        .size(11.5)
+                )
+                .padding([5, 11])
+                .style(move |_, st| p.secondary_button(false, st))
+                .on_press(Message::SettingsExportTheme),
+                button(text(loc.tr("Settings_Reset")).font(ui_medium()).size(11.5))
+                    .padding([5, 11])
                     .style(move |_, st| p.secondary_button(false, st))
                     .on_press(Message::SettingsResetAppearance),
             ]
             .spacing(6)
             .align_y(Vertical::Center),
-            row![
-                button(text("All (25)").size(11.5))
-                    .padding([4, 10])
-                    .style(move |_, st| {
-                        p.secondary_button(
-                            app.theme_category_filter == ThemeCategoryFilter::All,
-                            st,
-                        )
-                    })
-                    .on_press(Message::SetThemeCategoryFilter(ThemeCategoryFilter::All)),
-                button(text("OS Skins (15)").size(11.5))
-                    .padding([4, 10])
-                    .style(move |_, st| {
-                        p.secondary_button(
-                            app.theme_category_filter == ThemeCategoryFilter::OsSkin,
-                            st,
-                        )
-                    })
-                    .on_press(Message::SetThemeCategoryFilter(ThemeCategoryFilter::OsSkin)),
-                button(text("Styles (10)").size(11.5))
-                    .padding([4, 10])
-                    .style(move |_, st| {
-                        p.secondary_button(
-                            app.theme_category_filter == ThemeCategoryFilter::Style,
-                            st,
-                        )
-                    })
-                    .on_press(Message::SetThemeCategoryFilter(ThemeCategoryFilter::Style)),
-            ]
-            .spacing(6),
-            row![
-                scrollable(preset_list)
-                    .width(Length::FillPortion(4))
-                    .height(Length::Fixed(270.0))
-                    .style(move |_, st| p.scrollable_style(st)),
-                live_preview,
-            ]
-            .spacing(12),
+            filter_capsule,
+            row![preset_panel, right_preview_col]
+                .spacing(12)
+                .height(Length::Fixed(272.0)),
         ]
         .spacing(10),
     )
-    .padding(14)
+    .padding(p.card_padding)
     .width(Length::Fill)
     .style(move |_| p.card_container());
 
-    column![lang_card, studio_card, renderer_card]
-        .spacing(12)
+    // 2. Typography & Global Font Studio Card (Arial default + live switch)
+    let font_presets_vec: Vec<String> = FONT_PRESETS.iter().map(|f| (*f).to_string()).collect();
+    let selected_font_preset = FONT_PRESETS
+        .iter()
+        .find(|f| f.eq_ignore_ascii_case(&s.font_family_name))
+        .map(|f| (*f).to_string());
+    let base_font_val = (s.base_font_size as f32).clamp(11.0, 18.0);
+    let typography_card = container(
+        column![
+            card_heading(p, IconKind::Tag, loc.tr("Appearance_Font_Title")),
+            h_divider(p),
+            row![
+                text(loc.tr("Appearance_Font_Preset"))
+                    .font(ui_medium())
+                    .size(p.sz(FONT_SM))
+                    .color(p.text_secondary)
+                    .width(Length::Fixed(140.0)),
+                pick_list(
+                    font_presets_vec,
+                    selected_font_preset,
+                    Message::SettingsSelectFont
+                )
+                .font(ui_regular())
+                .placeholder("Arial")
+                .padding([6, 10])
+                .text_size(FONT_SM)
+                .width(Length::Fixed(190.0))
+                .style(move |_, st| p.pick_list_style(st))
+                .menu_style(move |_| p.pick_list_menu_style()),
+                text_input(loc.tr("Appearance_Font_Custom"), &s.font_family_name)
+                    .font(ui_regular())
+                    .on_input(Message::SettingsCustomFontChanged)
+                    .padding([6, 10])
+                    .size(FONT_SM)
+                    .width(Length::Fill)
+                    .style(move |_, st| p.text_input_style(st)),
+            ]
+            .spacing(10)
+            .align_y(Vertical::Center),
+            row![
+                text(loc.tr("Appearance_Font_Size"))
+                    .font(ui_medium())
+                    .size(p.sz(FONT_SM))
+                    .color(p.text_secondary)
+                    .width(Length::Fixed(140.0)),
+                slider(
+                    11.0..=18.0,
+                    base_font_val,
+                    Message::SettingsBaseFontSizeChanged
+                )
+                .step(0.5_f32)
+                .width(Length::Fill),
+                text(format!("{base_font_val:.1} px"))
+                    .font(ui_semibold())
+                    .size(FONT_SM)
+                    .color(p.accent_vivid)
+                    .width(Length::Fixed(58.0)),
+            ]
+            .spacing(10)
+            .align_y(Vertical::Center),
+            container(
+                text(loc.tr("Appearance_Font_Preview"))
+                    .font(ui_regular())
+                    .size(base_font_val)
+                    .color(p.text_primary)
+            )
+            .padding([8, 12])
+            .width(Length::Fill)
+            .style(move |_| p.inner_card_container()),
+        ]
+        .spacing(10),
+    )
+    .padding(p.card_padding)
+    .width(Length::Fill)
+    .style(move |_| p.card_container());
+
+    // 3. Cards, Tabs & Layout Dimensions Studio
+    let sidebar_w_val = (s.sidebar_width as f32).clamp(180.0, 340.0);
+    let nav_w_val = (s.settings_nav_width as f32).clamp(170.0, 320.0);
+    let card_max_val = (s.card_max_width as f32).clamp(640.0, 1600.0);
+    let tab_px_val = (s.tab_padding_x as f32).clamp(6.0, 28.0);
+    let card_pad_val = (s.card_padding as f32).clamp(8.0, 24.0);
+    let card_rad_val = (s.card_corner_radius as f32).clamp(0.0, 22.0);
+    let btn_rad_val = (s.button_corner_radius as f32).clamp(0.0, 18.0);
+
+    let dim_row = |label: String,
+                   val: f32,
+                   range: std::ops::RangeInclusive<f32>,
+                   step: f32,
+                   unit: &'static str,
+                   msg: fn(f32) -> Message|
+     -> Element<'_, Message> {
+        row![
+            text(label)
+                .font(ui_medium())
+                .size(p.sz(FONT_SM))
+                .color(p.text_secondary)
+                .width(Length::Fixed(205.0)),
+            slider(range, val, msg).step(step).width(Length::Fill),
+            text(format!("{val:.0} {unit}"))
+                .font(ui_semibold())
+                .size(FONT_SM)
+                .color(p.accent_vivid)
+                .width(Length::Fixed(58.0)),
+        ]
+        .spacing(10)
+        .align_y(Vertical::Center)
         .into()
+    };
+
+    let layout_card = container(
+        column![
+            card_heading(p, IconKind::Sliders, loc.tr("Appearance_Layout_Title")),
+            h_divider(p),
+            dim_row(
+                loc.tr("Appearance_Layout_SidebarW").to_string(),
+                sidebar_w_val,
+                180.0..=340.0,
+                4.0,
+                "px",
+                Message::SettingsSidebarWidthChanged
+            ),
+            dim_row(
+                loc.tr("Appearance_Layout_SettingsNavW").to_string(),
+                nav_w_val,
+                170.0..=320.0,
+                4.0,
+                "px",
+                Message::SettingsNavWidthChanged
+            ),
+            dim_row(
+                loc.tr("Appearance_Layout_CardMaxW").to_string(),
+                card_max_val,
+                640.0..=1600.0,
+                20.0,
+                "px",
+                Message::SettingsCardMaxWidthChanged
+            ),
+            dim_row(
+                loc.tr("Appearance_Layout_TabPadX").to_string(),
+                tab_px_val,
+                6.0..=28.0,
+                1.0,
+                "px",
+                Message::SettingsTabPaddingChanged
+            ),
+            dim_row(
+                loc.tr("Appearance_Layout_CardPad").to_string(),
+                card_pad_val,
+                8.0..=24.0,
+                1.0,
+                "px",
+                Message::SettingsCardPaddingChanged
+            ),
+            dim_row(
+                loc.tr("Appearance_Layout_CardRadius").to_string(),
+                card_rad_val,
+                0.0..=22.0,
+                1.0,
+                "px",
+                Message::SettingsCardRadiusChanged
+            ),
+            dim_row(
+                loc.tr("Appearance_Layout_BtnRadius").to_string(),
+                btn_rad_val,
+                0.0..=18.0,
+                1.0,
+                "px",
+                Message::SettingsButtonRadiusChanged
+            ),
+        ]
+        .spacing(8),
+    )
+    .padding(p.card_padding)
+    .width(Length::Fill)
+    .style(move |_| p.card_container());
+
+    // 4. Custom Color Studio Card (Accent swatches + Surface, Card, Progress hex overrides)
+    let quick_accents: &[&str] = &[
+        "#2563EB", "#0EA5E9", "#10B981", "#8B5CF6", "#E11D48", "#F59E0B", "#EC4899", "#14B8A6",
+    ];
+    let mut accent_swatches = Row::new().spacing(5).align_y(Vertical::Center);
+    for &hex in quick_accents {
+        let sw_color = parse_hex(hex);
+        let active_sw = s.accent_color_hex.eq_ignore_ascii_case(hex);
+        accent_swatches = accent_swatches.push(
+            button(
+                container(horizontal_space())
+                    .width(Length::Fixed(18.0))
+                    .height(Length::Fixed(18.0))
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(sw_color)),
+                        text_color: None,
+                        border: Border {
+                            color: if active_sw {
+                                Color::WHITE
+                            } else {
+                                with_alpha(Color::WHITE, 0.25)
+                            },
+                            width: if active_sw { 2.0 } else { 1.0 },
+                            radius: 999.0.into(),
+                        },
+                        shadow: Shadow::default(),
+                    }),
+            )
+            .padding(1)
+            .style(|_, _| button::Style {
+                background: None,
+                ..Default::default()
+            })
+            .on_press(Message::SettingsAccentChanged(hex.to_string())),
+        );
+    }
+
+    let surface_preview =
+        try_parse_hex(&s.custom_surface_color_hex).unwrap_or(preview_palette.window_surface);
+    let card_preview = try_parse_hex(&s.custom_card_color_hex).unwrap_or(preview_palette.card);
+    let progress_preview =
+        try_parse_hex(&s.custom_progress_color_hex).unwrap_or(preview_palette.progress_fill);
+
+    let color_card = container(
+        column![
+            card_heading(p, IconKind::Sparkle, loc.tr("Appearance_Color_Title")),
+            h_divider(p),
+            row![
+                text(loc.tr("Appearance_Color_Accent"))
+                    .font(ui_medium())
+                    .size(p.sz(FONT_SM))
+                    .color(p.text_secondary)
+                    .width(Length::Fixed(150.0)),
+                accent_swatches,
+                horizontal_space(),
+                text_input("#2563EB", &s.accent_color_hex)
+                    .font(mono_font(Weight::Normal))
+                    .on_input(Message::SettingsAccentChanged)
+                    .width(Length::Fixed(96.0))
+                    .padding([5, 8])
+                    .size(FONT_SM)
+                    .style(move |_, st| p.text_input_style(st)),
+            ]
+            .spacing(8)
+            .align_y(Vertical::Center),
+            row![
+                text(loc.tr("Appearance_Color_Surface"))
+                    .font(ui_medium())
+                    .size(p.sz(FONT_SM))
+                    .color(p.text_secondary)
+                    .width(Length::Fixed(150.0)),
+                container(horizontal_space())
+                    .width(Length::Fixed(22.0))
+                    .height(Length::Fixed(22.0))
+                    .style(move |_| p.swatch_container(surface_preview)),
+                text_input("#0F131A (Auto)", &s.custom_surface_color_hex)
+                    .font(mono_font(Weight::Normal))
+                    .on_input(Message::SettingsSurfaceColorChanged)
+                    .width(Length::Fixed(140.0))
+                    .padding([5, 8])
+                    .size(FONT_SM)
+                    .style(move |_, st| p.text_input_style(st)),
+                button(
+                    text(loc.tr("Appearance_Color_Reset"))
+                        .font(ui_medium())
+                        .size(11.0)
+                )
+                .padding([4, 9])
+                .style(move |_, st| p.secondary_button(false, st))
+                .on_press(Message::SettingsClearCustomColor(0)),
+                horizontal_space(),
+                text(loc.tr("Appearance_Color_Card"))
+                    .font(ui_medium())
+                    .size(p.sz(FONT_SM))
+                    .color(p.text_secondary),
+                container(horizontal_space())
+                    .width(Length::Fixed(22.0))
+                    .height(Length::Fixed(22.0))
+                    .style(move |_| p.swatch_container(card_preview)),
+                text_input("#1B2230 (Auto)", &s.custom_card_color_hex)
+                    .font(mono_font(Weight::Normal))
+                    .on_input(Message::SettingsCardColorChanged)
+                    .width(Length::Fixed(130.0))
+                    .padding([5, 8])
+                    .size(FONT_SM)
+                    .style(move |_, st| p.text_input_style(st)),
+                button(
+                    text(loc.tr("Appearance_Color_Reset"))
+                        .font(ui_medium())
+                        .size(11.0)
+                )
+                .padding([4, 9])
+                .style(move |_, st| p.secondary_button(false, st))
+                .on_press(Message::SettingsClearCustomColor(1)),
+            ]
+            .spacing(8)
+            .align_y(Vertical::Center),
+            row![
+                text(loc.tr("Appearance_Color_Progress"))
+                    .font(ui_medium())
+                    .size(p.sz(FONT_SM))
+                    .color(p.text_secondary)
+                    .width(Length::Fixed(150.0)),
+                container(horizontal_space())
+                    .width(Length::Fixed(22.0))
+                    .height(Length::Fixed(22.0))
+                    .style(move |_| p.swatch_container(progress_preview)),
+                text_input("#38BDF8 (Auto)", &s.custom_progress_color_hex)
+                    .font(mono_font(Weight::Normal))
+                    .on_input(Message::SettingsProgressColorChanged)
+                    .width(Length::Fixed(140.0))
+                    .padding([5, 8])
+                    .size(FONT_SM)
+                    .style(move |_, st| p.text_input_style(st)),
+                button(
+                    text(loc.tr("Appearance_Color_Reset"))
+                        .font(ui_medium())
+                        .size(11.0)
+                )
+                .padding([4, 9])
+                .style(move |_, st| p.secondary_button(false, st))
+                .on_press(Message::SettingsClearCustomColor(2)),
+            ]
+            .spacing(8)
+            .align_y(Vertical::Center),
+        ]
+        .spacing(9),
+    )
+    .padding(p.card_padding)
+    .width(Length::Fill)
+    .style(move |_| p.card_container());
+
+    // 5. Transparency & OS Glass Material Studio (Win 7 Aero, Win 10 Acrylic, iOS 26 Liquid Glass, macOS Latest)
+    let active_glass = GlassMaterial::from_id(Some(&s.window_backdrop));
+    let mut glass_pills = Row::new().spacing(6).align_y(Vertical::Center);
+    for &mat in GlassMaterial::ALL {
+        let selected = active_glass == mat;
+        glass_pills = glass_pills.push(
+            button(
+                column![text(loc.tr(mat.i18n_label_key()))
+                    .font(if selected { ui_bold() } else { ui_medium() })
+                    .size(11.5)
+                    .color(if selected {
+                        Color::WHITE
+                    } else {
+                        p.text_primary
+                    }),]
+                .spacing(2),
+            )
+            .padding([7, 10])
+            .style(move |_, st| p.segmented_pill_button(selected, p.accent, 7.0, st))
+            .on_press(Message::SettingsSelectGlassMaterial(mat)),
+        );
+    }
+
+    let win_op_val = (s.window_opacity as f32).clamp(0.55, 1.0);
+    let card_op_val = (s.card_opacity as f32).clamp(0.45, 1.0);
+    let blur_val = s.backdrop_blur_strength.clamp(0, 100);
+
+    let glass_card = container(
+        column![
+            card_heading(p, IconKind::Sparkle, loc.tr("Appearance_Glass_Title")),
+            h_divider(p),
+            container(glass_pills)
+                .padding(4)
+                .width(Length::Fill)
+                .style(move |_| p.segmented_track_container(10.0)),
+            text(loc.tr(active_glass.i18n_desc_key()))
+                .font(ui_regular())
+                .size(FONT_SM)
+                .color(p.accent_vivid),
+            if cfg!(windows)
+                && active_glass != GlassMaterial::Solid
+                && !jdi_platform::os_integration::is_windows_transparency_enabled()
+            {
+                container(
+                    row![
+                        icon(IconKind::Info, 13.0, p.warning),
+                        text(loc.tr("Appearance_Glass_WinOffHint"))
+                            .font(ui_regular())
+                            .size(11.0)
+                            .color(p.text_primary)
+                            .width(Length::Fill),
+                        button(
+                            text(loc.tr("Appearance_Glass_OpenWinSettings"))
+                                .font(ui_semibold())
+                                .size(11.0)
+                        )
+                        .padding([4, 10])
+                        .style(move |_, st| p.secondary_button(false, st))
+                        .on_press(Message::OpenExternalUrl(
+                            "ms-settings:personalization-colors".into()
+                        )),
+                    ]
+                    .spacing(8)
+                    .align_y(Vertical::Center),
+                )
+                .padding([7, 10])
+                .width(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(with_alpha(p.warning, 0.14))),
+                    border: Border {
+                        color: with_alpha(p.warning, 0.45),
+                        width: 1.0,
+                        radius: 8.0.into(),
+                    },
+                    ..Default::default()
+                })
+                .into()
+            } else {
+                Element::from(horizontal_space().height(Length::Fixed(0.0)))
+            },
+            row![
+                text(loc.tr("Appearance_Glass_WinOpacity"))
+                    .font(ui_medium())
+                    .size(p.sz(FONT_SM))
+                    .color(p.text_secondary)
+                    .width(Length::Fixed(190.0)),
+                slider(
+                    0.55..=1.0,
+                    win_op_val,
+                    Message::SettingsWindowOpacityChanged
+                )
+                .step(0.01_f32)
+                .width(Length::Fill),
+                text(format!("{:.0}%", win_op_val * 100.0))
+                    .font(ui_semibold())
+                    .size(FONT_SM)
+                    .color(p.accent_vivid)
+                    .width(Length::Fixed(52.0)),
+            ]
+            .spacing(10)
+            .align_y(Vertical::Center),
+            row![
+                text(loc.tr("Appearance_Glass_CardOpacity"))
+                    .font(ui_medium())
+                    .size(p.sz(FONT_SM))
+                    .color(p.text_secondary)
+                    .width(Length::Fixed(190.0)),
+                slider(0.45..=1.0, card_op_val, Message::SettingsCardOpacityChanged)
+                    .step(0.01_f32)
+                    .width(Length::Fill),
+                text(format!("{:.0}%", card_op_val * 100.0))
+                    .font(ui_semibold())
+                    .size(FONT_SM)
+                    .color(p.accent_vivid)
+                    .width(Length::Fixed(52.0)),
+            ]
+            .spacing(10)
+            .align_y(Vertical::Center),
+            row![
+                text(loc.tr("Appearance_Glass_Blur"))
+                    .font(ui_medium())
+                    .size(p.sz(FONT_SM))
+                    .color(p.text_secondary)
+                    .width(Length::Fixed(190.0)),
+                slider(0..=100, blur_val, Message::SettingsBackdropBlurChanged)
+                    .step(2)
+                    .width(Length::Fill),
+                text(format!("{blur_val}%"))
+                    .font(ui_semibold())
+                    .size(FONT_SM)
+                    .color(p.accent_vivid)
+                    .width(Length::Fixed(52.0)),
+            ]
+            .spacing(10)
+            .align_y(Vertical::Center),
+        ]
+        .spacing(9),
+    )
+    .padding(p.card_padding)
+    .width(Length::Fill)
+    .style(move |_| p.card_container());
+
+    column![
+        lang_card,
+        studio_card,
+        typography_card,
+        layout_card,
+        color_card,
+        glass_card,
+        renderer_card
+    ]
+    .spacing(12)
+    .into()
 }
 
 fn tab_downloads(app: &JustDownItApp) -> Element<'_, Message> {
     let p = app.palette;
     let s = &app.draft_settings;
+    let loc = &app.loc;
 
     container(
         column![
-            text("Downloads & Adaptive Engine")
-                .size(15)
-                .color(p.text_primary),
+            card_heading(p, IconKind::Download, loc.tr("Settings_Dl_Title")),
+            h_divider(p),
             row![
-                text("Default Save Directory:")
-                    .size(12)
+                text(loc.tr("Settings_Dl_SaveDir"))
+                    .font(ui_medium())
+                    .size(FONT_MD)
                     .color(p.text_secondary)
-                    .width(Length::Fixed(180.0)),
+                    .width(Length::Fixed(230.0)),
                 text_input("Download directory", &s.default_download_directory)
                     .on_input(Message::SettingsDownloadDirChanged)
-                    .padding([6, 8])
+                    .padding([7, 10])
+                    .size(FONT_MD)
                     .width(Length::Fill)
                     .style(move |_, st| p.text_input_style(st)),
-                button(text("Browse...").size(12))
-                    .padding([6, 12])
-                    .style(move |_, st| p.secondary_button(false, st))
-                    .on_press(Message::SettingsBrowseDownloadDir),
+                button(
+                    text(loc.tr("Common_Browse"))
+                        .font(ui_medium())
+                        .size(FONT_SM)
+                )
+                .padding([7, 14])
+                .style(move |_, st| p.secondary_button(false, st))
+                .on_press(Message::SettingsBrowseDownloadDir),
             ]
-            .spacing(8)
+            .spacing(10)
             .align_y(Vertical::Center),
             row![
-                text("Max Connections / File (1-32):")
-                    .size(12)
+                text(loc.tr("Settings_Dl_MaxConn"))
+                    .font(ui_medium())
+                    .size(FONT_MD)
                     .color(p.text_secondary)
-                    .width(Length::Fixed(220.0)),
+                    .width(Length::Fixed(260.0)),
                 text_input("16", &app.draft_max_conn_text)
                     .on_input(Message::SettingsMaxConnChanged)
-                    .width(Length::Fixed(100.0))
-                    .padding([6, 8])
+                    .width(Length::Fixed(110.0))
+                    .padding([7, 10])
+                    .size(FONT_MD)
                     .style(move |_, st| p.text_input_style(st)),
             ]
-            .spacing(8)
+            .spacing(10)
             .align_y(Vertical::Center),
             row![
-                text("Max Concurrent Downloads (1-16):")
-                    .size(12)
+                text(loc.tr("Settings_Dl_MaxConcurrent"))
+                    .font(ui_medium())
+                    .size(FONT_MD)
                     .color(p.text_secondary)
-                    .width(Length::Fixed(220.0)),
+                    .width(Length::Fixed(260.0)),
                 text_input("3", &app.draft_max_concurrent_text)
                     .on_input(Message::SettingsMaxConcurrentChanged)
-                    .width(Length::Fixed(100.0))
-                    .padding([6, 8])
+                    .width(Length::Fixed(110.0))
+                    .padding([7, 10])
+                    .size(FONT_MD)
                     .style(move |_, st| p.text_input_style(st)),
             ]
-            .spacing(8)
+            .spacing(10)
             .align_y(Vertical::Center),
             row![
-                text("Global Speed Limit (KiB/s, 0=Unlimited):")
-                    .size(12)
+                text(loc.tr("Settings_Dl_SpeedLimit"))
+                    .font(ui_medium())
+                    .size(FONT_MD)
                     .color(p.text_secondary)
-                    .width(Length::Fixed(220.0)),
+                    .width(Length::Fixed(260.0)),
                 text_input("0", &app.draft_global_limit_text)
                     .on_input(Message::SettingsGlobalLimitChanged)
-                    .width(Length::Fixed(120.0))
-                    .padding([6, 8])
+                    .width(Length::Fixed(130.0))
+                    .padding([7, 10])
+                    .size(FONT_MD)
                     .style(move |_, st| p.text_input_style(st)),
             ]
-            .spacing(8)
+            .spacing(10)
             .align_y(Vertical::Center),
             row![
-                text("Disk Backpressure RAM Cap (MiB):")
-                    .size(12)
+                text(loc.tr("Settings_Dl_RamCap"))
+                    .font(ui_medium())
+                    .size(FONT_MD)
                     .color(p.text_secondary)
-                    .width(Length::Fixed(220.0)),
+                    .width(Length::Fixed(260.0)),
                 text_input("128", &app.draft_ram_cap_text)
                     .on_input(Message::SettingsRamCapChanged)
-                    .width(Length::Fixed(100.0))
-                    .padding([6, 8])
+                    .width(Length::Fixed(110.0))
+                    .padding([7, 10])
+                    .size(FONT_MD)
                     .style(move |_, st| p.text_input_style(st)),
             ]
-            .spacing(8)
+            .spacing(10)
             .align_y(Vertical::Center),
         ]
-        .spacing(12),
+        .spacing(14),
     )
-    .padding(14)
+    .padding(16)
     .width(Length::Fill)
     .style(move |_| p.card_container())
     .into()
@@ -475,42 +1716,45 @@ fn tab_downloads(app: &JustDownItApp) -> Element<'_, Message> {
 fn tab_post_processing(app: &JustDownItApp) -> Element<'_, Message> {
     let p = app.palette;
     let s = &app.draft_settings;
+    let loc = &app.loc;
 
     let base_card = container(
         column![
-            text("Post-Download Automation & Security")
-                .size(15)
-                .color(p.text_primary),
+            card_heading(p, IconKind::Sparkle, loc.tr("Settings_Pp_Title")),
+            h_divider(p),
+            checkbox(loc.tr("Settings_Pp_AutoExtract"), s.auto_extract_archives)
+                .size(18)
+                .text_size(13.0)
+                .spacing(10)
+                .style(move |_, st| p.checkbox_style(st))
+                .on_toggle(Message::SettingsToggleAutoExtract),
             checkbox(
-                "Auto-extract archives (.zip, .7z, .tar.gz, .rar) with Zip-Slip & Zip-Bomb guard",
-                s.auto_extract_archives
-            )
-            .style(move |_, st| p.checkbox_style(st))
-            .on_toggle(Message::SettingsToggleAutoExtract),
-            checkbox(
-                "Scan completed downloads with OS antivirus (Defender / ClamAV)",
+                loc.tr("Settings_Pp_VirusScan"),
                 s.scan_with_windows_defender
             )
+            .size(18)
+            .text_size(13.0)
+            .spacing(10)
             .style(move |_, st| p.checkbox_style(st))
             .on_toggle(Message::SettingsToggleVirusScan),
-            checkbox(
-                "Auto-convert downloaded media with FFmpeg",
-                s.auto_convert_media
-            )
-            .style(move |_, st| p.checkbox_style(st))
-            .on_toggle(Message::SettingsToggleAutoConvert),
+            checkbox(loc.tr("Settings_Pp_AutoConvert"), s.auto_convert_media)
+                .size(18)
+                .text_size(13.0)
+                .spacing(10)
+                .style(move |_, st| p.checkbox_style(st))
+                .on_toggle(Message::SettingsToggleAutoConvert),
         ]
-        .spacing(10),
+        .spacing(12),
     )
-    .padding(14)
+    .padding(16)
     .width(Length::Fill)
     .style(move |_| p.card_container());
 
     let mut rules_col = Column::new().spacing(6);
     if s.custom_post_process_rules.is_empty() {
         rules_col = rules_col.push(
-            text("No custom domain rules configured yet. Example: domain 'youtube.com, tiktok.com' -> convert .webm to .mp4.")
-                .size(11.5)
+            text(loc.tr("Settings_Pp_RulesEmpty"))
+                .size(FONT_SM)
                 .color(p.text_muted),
         );
     } else {
@@ -521,23 +1765,29 @@ fn tab_post_processing(app: &JustDownItApp) -> Element<'_, Message> {
                 container(
                     row![
                         checkbox("", rule.is_enabled)
+                            .size(17)
                             .style(move |_, st| p.checkbox_style(st))
                             .on_toggle(move |_| Message::SettingsTogglePpRule(id_toggle.clone())),
                         column![
-                            text(&rule.name).size(12).color(p.text_primary),
-                            text(rule.summary_text()).size(11).color(p.text_secondary),
+                            text(&rule.name)
+                                .font(ui_semibold())
+                                .size(FONT_SM)
+                                .color(p.text_primary),
+                            text(rule.summary_text())
+                                .size(FONT_XS)
+                                .color(p.text_secondary),
                         ]
                         .spacing(2)
                         .width(Length::Fill),
-                        button(text("Delete").size(11))
-                            .padding([4, 9])
+                        button(text(loc.tr("Common_Delete")).font(ui_semibold()).size(11.0))
+                            .padding([5, 10])
                             .style(move |_, st| p.colored_button(p.danger, st))
                             .on_press(Message::SettingsRemovePpRule(id_remove)),
                     ]
-                    .spacing(8)
+                    .spacing(10)
                     .align_y(Vertical::Center),
                 )
-                .padding([6, 10])
+                .padding([8, 12])
                 .width(Length::Fill)
                 .style(move |_| p.inner_card_container()),
             );
@@ -546,14 +1796,13 @@ fn tab_post_processing(app: &JustDownItApp) -> Element<'_, Message> {
 
     let domain_rules_card = container(
         column![
-            text("Domain-Scoped Custom Post-Processing Rules (v0.3.1)")
-                .size(14.5)
-                .color(p.text_primary),
+            card_heading(p, IconKind::Tag, loc.tr("Settings_Pp_RulesTitle")),
             row![
                 text_input("Rule name (optional)", &app.pp_rule_draft_name)
                     .on_input(Message::SettingsPpRuleNameChanged)
                     .width(Length::FillPortion(2))
-                    .padding([5, 8])
+                    .padding([6, 9])
+                    .size(FONT_SM)
                     .style(move |_, st| p.text_input_style(st)),
                 text_input(
                     "Domain (e.g. youtube.com, *.tiktok.com)",
@@ -561,376 +1810,1404 @@ fn tab_post_processing(app: &JustDownItApp) -> Element<'_, Message> {
                 )
                 .on_input(Message::SettingsPpRuleDomainChanged)
                 .width(Length::FillPortion(3))
-                .padding([5, 8])
+                .padding([6, 9])
+                .size(FONT_SM)
                 .style(move |_, st| p.text_input_style(st)),
                 text_input("Exts (.webm,.mkv)", &app.pp_rule_draft_exts)
                     .on_input(Message::SettingsPpRuleExtsChanged)
-                    .width(Length::Fixed(110.0))
-                    .padding([5, 8])
+                    .width(Length::Fixed(116.0))
+                    .padding([6, 9])
+                    .size(FONT_SM)
                     .style(move |_, st| p.text_input_style(st)),
                 text_input("To (mp4/mp3)", &app.pp_rule_draft_format)
                     .on_input(Message::SettingsPpRuleFormatChanged)
-                    .width(Length::Fixed(84.0))
-                    .padding([5, 8])
+                    .width(Length::Fixed(88.0))
+                    .padding([6, 9])
+                    .size(FONT_SM)
                     .style(move |_, st| p.text_input_style(st)),
-                button(text("+ Add").size(12))
-                    .padding([5, 12])
+                button(text(loc.tr("Common_Add")).font(ui_semibold()).size(FONT_SM))
+                    .padding([6, 14])
                     .style(move |_, st| p.primary_button(st))
                     .on_press(Message::SettingsAddPpRule),
             ]
-            .spacing(6)
+            .spacing(8)
             .align_y(Vertical::Center),
             rules_col,
         ]
-        .spacing(10),
+        .spacing(12),
     )
-    .padding(14)
+    .padding(16)
     .width(Length::Fill)
     .style(move |_| p.card_container());
 
-    column![base_card, domain_rules_card].spacing(12).into()
+    column![base_card, domain_rules_card].spacing(14).into()
 }
 
 fn tab_integrations(app: &JustDownItApp) -> Element<'_, Message> {
     let p = app.palette;
     let s = &app.draft_settings;
+    let loc = &app.loc;
+
+    let mut browsers_row = Row::new().spacing(6).align_y(Vertical::Center);
+    if app.detected_browsers.is_empty() {
+        browsers_row = browsers_row.push(
+            text(loc.tr("Browser_NoneDetected"))
+                .font(ui_regular())
+                .size(FONT_SM)
+                .color(p.text_muted),
+        );
+    } else {
+        for b in &app.detected_browsers {
+            let dot_color = if b.is_extension_loaded {
+                p.accent_vivid
+            } else if b.is_native_host_registered {
+                p.success
+            } else {
+                p.text_muted
+            };
+            let tag = if b.is_extension_loaded {
+                "Active"
+            } else if b.is_native_host_registered {
+                "Host OK"
+            } else {
+                "Detected"
+            };
+            browsers_row = browsers_row.push(
+                container(
+                    row![
+                        container(horizontal_space())
+                            .width(Length::Fixed(8.0))
+                            .height(Length::Fixed(8.0))
+                            .style(move |_| p.status_dot_container(dot_color)),
+                        text(&b.name)
+                            .font(ui_semibold())
+                            .size(11.5)
+                            .color(p.text_primary),
+                        text(format!("({tag})"))
+                            .font(ui_regular())
+                            .size(10.5)
+                            .color(dot_color),
+                    ]
+                    .spacing(6)
+                    .align_y(Vertical::Center),
+                )
+                .padding([5, 10])
+                .style(move |_| p.inner_card_container()),
+            );
+        }
+    }
 
     let browser_card = container(
         column![
-            text("Browser Extension & Native Messaging Host")
-                .size(14.5)
-                .color(p.text_primary),
-            text("Registers com.justdownit.nativehost across Chrome, Edge, Brave, Vivaldi, Cốc Cốc & Firefox.")
-                .size(11.5)
+            card_heading(p, IconKind::Plug, loc.tr("Settings_Int_BrowserTitle")),
+            text(loc.tr("Settings_Int_BrowserSub"))
+                .font(ui_regular())
+                .size(FONT_SM)
                 .color(p.text_secondary),
             row![
-                button(text("Auto-Detect & Install NativeHost").size(12.5))
-                    .padding([7, 14])
-                    .style(move |_, st| p.primary_button(st))
-                    .on_press(Message::SettingsInstallBrowsers),
-                text(&app.browser_install_summary)
-                    .size(11.5)
-                    .color(p.text_secondary),
+                text(loc.tr("Browser_DetectedLabel"))
+                    .font(ui_semibold())
+                    .size(FONT_SM)
+                    .color(p.text_primary),
+                browsers_row,
             ]
-            .spacing(10)
+            .spacing(8)
             .align_y(Vertical::Center),
+            row![
+                button(
+                    row![
+                        icon(IconKind::Sparkle, 13.0, Color::WHITE),
+                        text(loc.tr("Settings_Int_InstallBtn"))
+                            .font(ui_semibold())
+                            .size(FONT_SM)
+                            .color(Color::WHITE),
+                    ]
+                    .spacing(6)
+                    .align_y(Vertical::Center)
+                )
+                .padding([8, 14])
+                .style(move |_, st| p.colored_button(p.success, st))
+                .on_press(Message::SettingsInstallBrowsers),
+                button(
+                    row![
+                        icon(IconKind::Folder, 13.0, Color::from_rgb8(0xFB, 0xBF, 0x24)),
+                        text(loc.tr("Browser_OpenFolder"))
+                            .font(ui_medium())
+                            .size(FONT_SM),
+                    ]
+                    .spacing(6)
+                    .align_y(Vertical::Center)
+                )
+                .padding([8, 12])
+                .style(move |_, st| p.secondary_button(false, st))
+                .on_press(Message::SettingsOpenExtensionFolder),
+                button(
+                    row![
+                        icon(IconKind::Copy, 12.0, p.text_primary),
+                        text(loc.tr("Browser_CopyPath"))
+                            .font(ui_medium())
+                            .size(FONT_SM),
+                    ]
+                    .spacing(5)
+                    .align_y(Vertical::Center)
+                )
+                .padding([8, 12])
+                .style(move |_, st| p.secondary_button(false, st))
+                .on_press(Message::SettingsCopyExtensionPath),
+                button(
+                    row![
+                        icon(IconKind::Refresh, 12.0, p.text_primary),
+                        text(loc.tr("Browser_Rescan"))
+                            .font(ui_medium())
+                            .size(FONT_SM),
+                    ]
+                    .spacing(5)
+                    .align_y(Vertical::Center)
+                )
+                .padding([8, 12])
+                .style(move |_, st| p.secondary_button(false, st))
+                .on_press(Message::SettingsScanBrowsers),
+            ]
+            .spacing(8)
+            .align_y(Vertical::Center),
+            container(
+                column![
+                    text(loc.tr("Browser_GuideTitle"))
+                        .font(ui_semibold())
+                        .size(FONT_SM)
+                        .color(p.text_primary),
+                    text(loc.tr("Browser_GuideSteps"))
+                        .font(ui_regular())
+                        .size(11.5)
+                        .color(p.text_secondary),
+                    text(format!("Extension folder: {}", app.extension_staged_dir))
+                        .font(mono_font(Weight::Normal))
+                        .size(11.0)
+                        .color(p.accent_vivid),
+                    row![
+                        button(text("chrome://extensions").font(ui_medium()).size(11.0))
+                            .padding([4, 9])
+                            .style(move |_, st| p.secondary_button(false, st))
+                            .on_press(Message::SettingsCopyBrowserUrl(
+                                "chrome://extensions".into()
+                            )),
+                        button(text("edge://extensions").font(ui_medium()).size(11.0))
+                            .padding([4, 9])
+                            .style(move |_, st| p.secondary_button(false, st))
+                            .on_press(Message::SettingsCopyBrowserUrl("edge://extensions".into())),
+                        button(text("brave://extensions").font(ui_medium()).size(11.0))
+                            .padding([4, 9])
+                            .style(move |_, st| p.secondary_button(false, st))
+                            .on_press(Message::SettingsCopyBrowserUrl("brave://extensions".into())),
+                        button(
+                            text("about:debugging#/runtime/this-firefox")
+                                .font(ui_medium())
+                                .size(11.0)
+                        )
+                        .padding([4, 9])
+                        .style(move |_, st| p.secondary_button(false, st))
+                        .on_press(Message::SettingsCopyBrowserUrl(
+                            "about:debugging#/runtime/this-firefox".into()
+                        )),
+                    ]
+                    .spacing(6),
+                ]
+                .spacing(6)
+            )
+            .padding(11)
+            .width(Length::Fill)
+            .style(move |_| p.graph_container()),
+            row![
+                text_input(
+                    loc.tr("Browser_ExtIdPlaceholder"),
+                    &app.browser_extension_id_input
+                )
+                .font(mono_font(Weight::Normal))
+                .on_input(Message::SettingsExtensionIdChanged)
+                .padding([6, 10])
+                .size(FONT_SM)
+                .width(Length::Fill)
+                .style(move |_, st| p.text_input_style(st)),
+                button(
+                    text(loc.tr("Browser_InstallId"))
+                        .font(ui_semibold())
+                        .size(FONT_SM)
+                )
+                .padding([6, 12])
+                .style(move |_, st| p.primary_button(st))
+                .on_press(Message::SettingsInstallBrowserWithId),
+                button(
+                    text(loc.tr("Browser_UninstallAll"))
+                        .font(ui_medium())
+                        .size(FONT_SM)
+                )
+                .padding([6, 12])
+                .style(move |_, st| p.secondary_button(false, st))
+                .on_press(Message::SettingsUninstallBrowsers),
+            ]
+            .spacing(8)
+            .align_y(Vertical::Center),
+            text(&app.browser_install_summary)
+                .font(ui_regular())
+                .size(11.5)
+                .color(p.accent_vivid),
         ]
         .spacing(10),
     )
-    .padding(14)
+    .padding(p.card_padding)
+    .width(Length::Fill)
+    .style(move |_| p.card_container());
+
+    let ext_rules_card = container(
+        column![
+            card_heading(p, IconKind::Tag, loc.tr("Browser_RulesTitle")),
+            h_divider(p),
+            checkbox(
+                loc.tr("Settings_General_PromptBrowser"),
+                s.prompt_on_browser_download
+            )
+            .size(18)
+            .text_size(p.sz(13.0))
+            .spacing(10)
+            .style(move |_, st| p.checkbox_style(st))
+            .on_toggle(Message::SettingsTogglePromptBrowser),
+            row![
+                text(loc.tr("Browser_MinSizeMb"))
+                    .font(ui_medium())
+                    .size(p.sz(FONT_SM))
+                    .color(p.text_secondary)
+                    .width(Length::Fill),
+                text_input("5", &app.draft_ext_min_size_text)
+                    .font(mono_font(Weight::Normal))
+                    .on_input(Message::SettingsExtMinSizeChanged)
+                    .width(Length::Fixed(96.0))
+                    .padding([6, 9])
+                    .size(FONT_SM)
+                    .style(move |_, st| p.text_input_style(st)),
+                text("MB")
+                    .font(ui_semibold())
+                    .size(FONT_SM)
+                    .color(p.text_muted),
+            ]
+            .spacing(8)
+            .align_y(Vertical::Center),
+            text(loc.tr("Browser_MonitoredExts"))
+                .font(ui_medium())
+                .size(p.sz(FONT_SM))
+                .color(p.text_secondary),
+            text_input(
+                ".zip, .rar, .7z, .mp4, .mkv, .exe, .iso...",
+                &s.extension_monitored_extensions
+            )
+            .font(mono_font(Weight::Normal))
+            .on_input(Message::SettingsExtMonitoredChanged)
+            .padding([6, 10])
+            .size(FONT_SM)
+            .width(Length::Fill)
+            .style(move |_, st| p.text_input_style(st)),
+            text(loc.tr("Browser_IgnoredDomains"))
+                .font(ui_medium())
+                .size(p.sz(FONT_SM))
+                .color(p.text_secondary),
+            text_input("localhost, 127.0.0.1", &s.extension_ignored_domains)
+                .font(mono_font(Weight::Normal))
+                .on_input(Message::SettingsExtIgnoredChanged)
+                .padding([6, 10])
+                .size(FONT_SM)
+                .width(Length::Fill)
+                .style(move |_, st| p.text_input_style(st)),
+        ]
+        .spacing(9),
+    )
+    .padding(p.card_padding)
     .width(Length::Fill)
     .style(move |_| p.card_container());
 
     let web_card = container(
         column![
-            text("LAN Remote Web UI, Aria2 JSON-RPC & MCP Server")
-                .size(14.5)
-                .color(p.text_primary),
-            checkbox(
-                "Enable opt-in LAN Remote Web UI (http://0.0.0.0:17890)",
-                s.remote_web_api_enabled
-            )
-            .on_toggle(Message::SettingsToggleRemoteWeb),
+            card_heading(p, IconKind::Terminal, loc.tr("Settings_Int_WebTitle")),
+            checkbox(loc.tr("Settings_Int_WebEnable"), s.remote_web_api_enabled)
+                .size(18)
+                .text_size(13.0)
+                .spacing(10)
+                .style(move |_, st| p.checkbox_style(st))
+                .on_toggle(Message::SettingsToggleRemoteWeb),
             row![
-                text("Port:").size(12).color(p.text_secondary),
+                text("Port:")
+                    .font(ui_medium())
+                    .size(FONT_SM)
+                    .color(p.text_secondary),
                 text_input("17890", &app.draft_remote_port_text)
                     .on_input(Message::SettingsRemoteWebPortChanged)
-                    .width(Length::Fixed(90.0))
-                    .padding([5, 8])
+                    .width(Length::Fixed(96.0))
+                    .padding([6, 9])
+                    .size(FONT_SM)
+                    .font(mono_font(Weight::Normal))
                     .style(move |_, st| p.text_input_style(st)),
-                button(text("Regenerate 256-bit API Key").size(11.5))
-                    .padding([5, 10])
-                    .style(move |_, st| p.secondary_button(false, st))
-                    .on_press(Message::SettingsGenerateApiKey),
+                button(
+                    text(loc.tr("Settings_Int_RegenKey"))
+                        .font(ui_medium())
+                        .size(11.5)
+                )
+                .padding([6, 12])
+                .style(move |_, st| p.secondary_button(false, st))
+                .on_press(Message::SettingsGenerateApiKey),
             ]
-            .spacing(8)
+            .spacing(10)
             .align_y(Vertical::Center),
             text(if s.remote_web_api_key.is_empty() {
                 "API Key: (not generated yet)".to_string()
             } else {
-                format!(
-                    "API Key: {}... (stored encrypted at rest)",
-                    &s.remote_web_api_key[..s.remote_web_api_key.len().min(12)]
-                )
+                let prefix: String = s.remote_web_api_key.chars().take(12).collect();
+                format!("API Key: {prefix}... (encrypted at rest)")
             })
+            .font(mono_font(Weight::Normal))
             .size(11.5)
             .color(p.text_muted),
-            checkbox("Enable Aria2 JSON-RPC (/jsonrpc)", s.enable_aria2_rpc)
+            checkbox(loc.tr("Settings_Int_Aria2"), s.enable_aria2_rpc)
+                .size(18)
+                .text_size(13.0)
+                .spacing(10)
+                .style(move |_, st| p.checkbox_style(st))
                 .on_toggle(Message::SettingsToggleAria2),
-            checkbox(
-                "Enable Model Context Protocol Server (HTTP /mcp + Local Stdio MCP & CLI)",
-                s.enable_mcp_server
-            )
-            .style(move |_, st| p.checkbox_style(st))
-            .on_toggle(Message::SettingsToggleMcp),
+            checkbox(loc.tr("Settings_Int_Mcp"), s.enable_mcp_server)
+                .size(18)
+                .text_size(13.0)
+                .spacing(10)
+                .style(move |_, st| p.checkbox_style(st))
+                .on_toggle(Message::SettingsToggleMcp),
             container(
                 column![
                     row![
                         text("AI Agents (Stdio MCP) & Scriptable CLI (Zero Open Ports)")
-                            .size(12.5)
+                            .font(ui_semibold())
+                            .size(FONT_MD)
                             .color(p.text_primary),
                         horizontal_space(),
-                        button(text("Copy MCP JSON Config").size(11))
-                            .padding([4, 10])
-                            .style(move |_, st| p.secondary_button(false, st))
-                            .on_press(Message::SettingsCopyMcpSnippet),
+                        button(
+                            row![
+                                icon(IconKind::Copy, 11.5, p.text_primary),
+                                text(loc.tr("Settings_Int_CopyMcp"))
+                                    .font(ui_medium())
+                                    .size(11.5),
+                            ]
+                            .spacing(5)
+                            .align_y(Vertical::Center)
+                        )
+                        .padding([5, 11])
+                        .style(move |_, st| p.secondary_button(false, st))
+                        .on_press(Message::SettingsCopyMcpSnippet),
                     ]
                     .align_y(Vertical::Center),
                     text(format!(
                         "Helper binary: {}   |   CLI: jdi-native-host add <url> --wait | list | pause --all | limit 2M",
                         app.native_host_binary_path().display()
                     ))
-                    .size(11)
+                    .font(mono_font(Weight::Normal))
+                    .size(11.0)
                     .color(p.text_secondary),
                 ]
-                .spacing(4),
+                .spacing(6),
             )
-            .padding(10)
+            .padding(12)
             .width(Length::Fill)
-            .style(move |_| p.inner_card_container()),
+            .style(move |_| p.graph_container()),
         ]
-        .spacing(9),
+        .spacing(10),
     )
-    .padding(14)
+    .padding(16)
     .width(Length::Fill)
     .style(move |_| p.card_container());
 
     let debrid_card = container(
         column![
-            text("Debrid Cloud Resolver (Opt-In)")
-                .size(14.5)
-                .color(p.text_primary),
-            checkbox("Enable Debrid resolver", s.enable_debrid)
+            card_heading(p, IconKind::Bolt, loc.tr("Settings_Int_DebridTitle")),
+            checkbox(loc.tr("Settings_Int_DebridEnable"), s.enable_debrid)
+                .size(18)
+                .text_size(13.0)
+                .spacing(10)
+                .style(move |_, st| p.checkbox_style(st))
                 .on_toggle(Message::SettingsToggleDebrid),
             row![
-                text("Provider:").size(12).color(p.text_secondary),
+                text("Provider:")
+                    .font(ui_medium())
+                    .size(FONT_SM)
+                    .color(p.text_secondary),
                 text_input(
                     "RealDebrid / AllDebrid / Premiumize / TorBox",
                     &s.debrid_provider
                 )
                 .on_input(Message::SettingsDebridProviderChanged)
-                .width(Length::Fixed(220.0))
-                .padding([5, 8])
+                .width(Length::Fixed(230.0))
+                .padding([6, 9])
+                .size(FONT_SM)
                 .style(move |_, st| p.text_input_style(st)),
-                text("API Key:").size(12).color(p.text_secondary),
+                text("API Key:")
+                    .font(ui_medium())
+                    .size(FONT_SM)
+                    .color(p.text_secondary),
                 text_input("Encrypted at rest", &s.debrid_api_key)
                     .secure(true)
                     .on_input(Message::SettingsDebridKeyChanged)
                     .width(Length::Fill)
-                    .padding([5, 8])
+                    .padding([6, 9])
+                    .size(FONT_SM)
                     .style(move |_, st| p.text_input_style(st)),
             ]
             .spacing(8)
             .align_y(Vertical::Center),
         ]
-        .spacing(9),
+        .spacing(10),
     )
-    .padding(14)
+    .padding(16)
     .width(Length::Fill)
     .style(move |_| p.card_container());
 
-    column![browser_card, web_card, debrid_card]
-        .spacing(12)
+    column![browser_card, ext_rules_card, web_card, debrid_card]
+        .spacing(14)
         .into()
 }
 
 fn tab_updates(app: &JustDownItApp) -> Element<'_, Message> {
     let p = app.palette;
+    let loc = &app.loc;
 
+    let cur_ver = format!("v{}", env!("CARGO_PKG_VERSION"));
+    let latest_ver = app
+        .update_info
+        .as_ref()
+        .map(|u| format!("v{}", u.latest_version))
+        .unwrap_or_else(|| "—".to_string());
+    let has_update = app
+        .update_info
+        .as_ref()
+        .is_some_and(|u| u.is_update_available);
     let status_txt = app
         .update_info
         .as_ref()
         .map(|u| u.status_message.clone())
-        .unwrap_or_else(|| format!("Current Version: v{}", env!("CARGO_PKG_VERSION")));
+        .unwrap_or_else(|| format!("JustDownIt V2 {cur_ver}"));
 
-    let yt_status = app
-        .backend
-        .as_ref()
-        .map(|b| b.tool_updater.yt_dlp_status().is_installed)
-        .unwrap_or(false);
-    let ff_status = app
-        .backend
-        .as_ref()
-        .map(|b| b.tool_updater.ffmpeg_status().is_installed)
-        .unwrap_or(false);
-
-    container(
+    let app_update_card = container(
         column![
-            text("Application & Media Tool Updates")
-                .size(15)
-                .color(p.text_primary),
-            text(status_txt).size(12.5).color(p.text_secondary),
             row![
-                button(text("Check GitHub Releases").size(12.5))
-                    .padding([7, 14])
-                    .style(move |_, st| p.primary_button(st))
-                    .on_press(Message::SettingsCheckAppUpdate),
-                button(text("Open GitHub Repo").size(12.5))
-                    .padding([7, 14])
-                    .style(move |_, st| p.secondary_button(false, st))
-                    .on_press(Message::OpenExternalUrl(
-                        "https://github.com/longtygu/JustDownIt_V2_Rust".into()
-                    )),
+                card_heading(p, IconKind::Refresh, loc.tr("Settings_Upd_Title")),
+                horizontal_space(),
+                container(
+                    text(if has_update {
+                        format!("{cur_ver} -> {latest_ver}")
+                    } else {
+                        cur_ver.clone()
+                    })
+                    .font(ui_semibold())
+                    .size(11.5)
+                    .color(if has_update {
+                        p.success
+                    } else {
+                        p.accent_vivid
+                    })
+                )
+                .padding([3, 10])
+                .style(move |_| {
+                    let c = if has_update { p.success } else { p.accent };
+                    p.badge_container(with_alpha(c, 0.16), c)
+                }),
             ]
-            .spacing(8),
-            text(format!(
-                "yt-dlp: {}   |   FFmpeg: {}",
-                if yt_status {
-                    "Installed"
-                } else {
-                    "Not installed"
-                },
-                if ff_status {
-                    "Installed"
-                } else {
-                    "Not installed"
-                }
-            ))
-            .size(12.5)
-            .color(p.text_primary),
+            .align_y(Vertical::Center),
+            h_divider(p),
+            text(status_txt)
+                .font(ui_regular())
+                .size(p.sz(FONT_MD))
+                .color(p.text_secondary),
             row![
-                button(text("Download / Update yt-dlp (SHA-256 Verified)").size(12))
-                    .padding([6, 12])
-                    .style(move |_, st| p.secondary_button(false, st))
-                    .on_press(Message::SettingsUpdateYtDlp),
-                button(text("Download / Update FFmpeg").size(12))
-                    .padding([6, 12])
-                    .style(move |_, st| p.secondary_button(false, st))
-                    .on_press(Message::SettingsUpdateFfmpeg),
+                button(
+                    row![
+                        icon(IconKind::Download, 13.5, Color::WHITE),
+                        text(loc.tr("Settings_Upd_OpenDetails"))
+                            .font(ui_semibold())
+                            .size(FONT_MD)
+                            .color(Color::WHITE),
+                    ]
+                    .spacing(6)
+                    .align_y(Vertical::Center)
+                )
+                .padding([8, 16])
+                .style(move |_, st| p.primary_button(st))
+                .on_press(Message::SettingsOpenUpdateDialog),
+                button(
+                    row![
+                        icon(IconKind::Refresh, 13.0, p.text_primary),
+                        text(loc.tr("Settings_Upd_CheckApp"))
+                            .font(ui_medium())
+                            .size(FONT_MD),
+                    ]
+                    .spacing(6)
+                    .align_y(Vertical::Center)
+                )
+                .padding([8, 14])
+                .style(move |_, st| p.secondary_button(false, st))
+                .on_press(Message::SettingsCheckAppUpdate),
+                button(
+                    text(loc.tr("Settings_Upd_OpenRepo"))
+                        .font(ui_medium())
+                        .size(FONT_MD)
+                )
+                .padding([8, 14])
+                .style(move |_, st| p.secondary_button(false, st))
+                .on_press(Message::OpenExternalUrl(
+                    "https://github.com/longtygu/JustDownIt_V2_Rust/releases".into()
+                )),
             ]
-            .spacing(8),
+            .spacing(10)
+            .align_y(Vertical::Center),
         ]
-        .spacing(12),
+        .spacing(11),
     )
-    .padding(14)
+    .padding(p.card_padding)
     .width(Length::Fill)
-    .style(move |_| p.card_container())
-    .into()
+    .style(move |_| p.card_container());
+
+    // Expanded Companion Tools Table (6 tools: Name / Size / Version / Compatibility / Download-Repair-Delete)
+    let table_header = container(
+        row![
+            text(loc.tr("Tools_ColName"))
+                .font(ui_bold())
+                .size(11.0)
+                .color(p.text_muted)
+                .width(Length::FillPortion(4)),
+            text(loc.tr("Tools_ColSize"))
+                .font(ui_bold())
+                .size(11.0)
+                .color(p.text_muted)
+                .width(Length::Fixed(82.0)),
+            text(loc.tr("Tools_ColVersion"))
+                .font(ui_bold())
+                .size(11.0)
+                .color(p.text_muted)
+                .width(Length::Fixed(108.0)),
+            text(loc.tr("Tools_ColCompat"))
+                .font(ui_bold())
+                .size(11.0)
+                .color(p.text_muted)
+                .width(Length::FillPortion(3)),
+            text(loc.tr("Tools_ColActions"))
+                .font(ui_bold())
+                .size(11.0)
+                .color(p.text_muted)
+                .width(Length::Fixed(186.0)),
+        ]
+        .spacing(8)
+        .align_y(Vertical::Center),
+    )
+    .padding([6, 10])
+    .width(Length::Fill)
+    .style(move |_| p.graph_container());
+
+    let mut tools_list = Column::new().spacing(7);
+    for &tool_id in ManagedToolId::ALL {
+        let info = app.managed_tools.iter().find(|t| t.id == tool_id);
+        let busy_label = app.tool_busy.get(&tool_id).cloned();
+
+        let (size_txt, ver_txt, compat, compat_note, arch_txt, is_installed, can_dl, can_del) =
+            if let Some(t) = info {
+                (
+                    if t.size_bytes > 0 {
+                        format_bytes(t.size_bytes as i64)
+                    } else {
+                        "—".to_string()
+                    },
+                    t.version.clone().unwrap_or_else(|| "—".to_string()),
+                    t.compatibility,
+                    t.compatibility_note.clone(),
+                    t.arch_label.clone(),
+                    t.is_installed,
+                    t.can_download,
+                    t.can_delete,
+                )
+            } else {
+                let installed_fallback = match tool_id {
+                    ManagedToolId::YtDlp => app.yt_dlp_installed,
+                    ManagedToolId::Ffmpeg => app.ffmpeg_installed,
+                    _ => false,
+                };
+                (
+                    "—".to_string(),
+                    "—".to_string(),
+                    if installed_fallback {
+                        ToolCompatibility::Healthy
+                    } else {
+                        ToolCompatibility::Missing
+                    },
+                    if app.tools_scanning {
+                        "Scanning...".to_string()
+                    } else {
+                        "—".to_string()
+                    },
+                    format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH),
+                    installed_fallback,
+                    true,
+                    installed_fallback,
+                )
+            };
+
+        let (badge_txt, badge_color) = match compat {
+            ToolCompatibility::Healthy => (loc.tr("Tools_StatusHealthy"), p.success),
+            ToolCompatibility::Warning => (loc.tr("Tools_StatusWarning"), p.warning),
+            ToolCompatibility::Incompatible => (loc.tr("Tools_StatusIncompatible"), p.danger),
+            ToolCompatibility::Missing => (loc.tr("Tools_StatusMissing"), p.text_muted),
+        };
+
+        let actions_row: Element<'_, Message> = if let Some(busy) = busy_label {
+            container(
+                text(busy)
+                    .font(ui_semibold())
+                    .size(11.0)
+                    .color(p.accent_vivid),
+            )
+            .width(Length::Fixed(186.0))
+            .padding([5, 8])
+            .style(move |_| p.badge_container(with_alpha(p.accent, 0.14), p.accent_vivid))
+            .into()
+        } else {
+            let mut btn_dl = button(
+                text(loc.tr("Tools_BtnDownload"))
+                    .font(ui_semibold())
+                    .size(11.0)
+                    .color(Color::WHITE),
+            )
+            .padding([5, 9])
+            .style(move |_, st| p.primary_button(st));
+            if can_dl {
+                btn_dl = btn_dl.on_press(Message::SettingsToolDownload(tool_id));
+            } else {
+                btn_dl =
+                    btn_dl.on_press(Message::OpenExternalUrl(tool_id.official_url().to_string()));
+            }
+
+            let mut btn_repair = button(
+                text(loc.tr("Tools_BtnRepair"))
+                    .font(ui_semibold())
+                    .size(11.0),
+            )
+            .padding([5, 9])
+            .style(move |_, st| p.secondary_button(false, st));
+            if can_dl {
+                btn_repair = btn_repair.on_press(Message::SettingsToolRepair(tool_id));
+            }
+
+            let mut btn_del = button(
+                text(loc.tr("Tools_BtnDelete"))
+                    .font(ui_semibold())
+                    .size(11.0),
+            )
+            .padding([5, 9])
+            .style(move |_, st| p.colored_button(p.danger, st));
+            if can_del && is_installed {
+                btn_del = btn_del.on_press(Message::SettingsToolDelete(tool_id));
+            }
+
+            row![btn_dl, btn_repair, btn_del]
+                .spacing(5)
+                .width(Length::Fixed(186.0))
+                .align_y(Vertical::Center)
+                .into()
+        };
+
+        tools_list = tools_list.push(
+            container(
+                row![
+                    column![
+                        text(tool_id.display_name())
+                            .font(ui_bold())
+                            .size(p.sz(FONT_MD))
+                            .color(p.text_primary),
+                        text(loc.tr(tool_id.role_key()))
+                            .font(ui_regular())
+                            .size(10.5)
+                            .color(p.text_secondary),
+                    ]
+                    .spacing(2)
+                    .width(Length::FillPortion(4)),
+                    text(size_txt)
+                        .font(mono_font(Weight::Normal))
+                        .size(11.5)
+                        .color(p.text_primary)
+                        .width(Length::Fixed(82.0)),
+                    text(ver_txt)
+                        .font(mono_font(Weight::Normal))
+                        .size(11.0)
+                        .color(p.text_secondary)
+                        .width(Length::Fixed(108.0)),
+                    column![
+                        container(
+                            text(badge_txt)
+                                .font(ui_semibold())
+                                .size(10.5)
+                                .color(badge_color)
+                        )
+                        .padding([2, 8])
+                        .style(
+                            move |_| p.badge_container(with_alpha(badge_color, 0.14), badge_color)
+                        ),
+                        text(format!("{arch_txt} · {compat_note}"))
+                            .font(ui_regular())
+                            .size(10.0)
+                            .color(p.text_muted),
+                    ]
+                    .spacing(3)
+                    .width(Length::FillPortion(3)),
+                    actions_row,
+                ]
+                .spacing(8)
+                .align_y(Vertical::Center),
+            )
+            .padding([9, 10])
+            .width(Length::Fill)
+            .style(move |_| p.inner_card_container()),
+        );
+
+        // Expandable mini grid speed chart & progress drawer directly underneath EVERY active tool
+        // independently (supports 5–6 simultaneous downloads without state desync).
+        // Each drawer collapses & hides immediately when that specific tool finishes.
+        if let Some(tr) = app.active_tool_transfers.get(&tool_id) {
+            let stage_txt = match tr.progress.stage {
+                ToolTransferStage::Resolving => loc.tr("Tools_Drawer_Stage_Resolving"),
+                ToolTransferStage::Downloading => loc.tr("Tools_Drawer_Stage_Downloading"),
+                ToolTransferStage::Verifying => loc.tr("Tools_Drawer_Stage_Verifying"),
+                ToolTransferStage::Extracting => loc.tr("Tools_Drawer_Stage_Extracting"),
+                ToolTransferStage::Completed => loc.tr("Tools_Drawer_Stage_Completed"),
+                ToolTransferStage::Failed => loc.tr("Tools_Drawer_Stage_Failed"),
+                ToolTransferStage::Idle => "",
+            };
+            let speed_txt = format!("{}/s", format_bytes(tr.progress.speed_bps as i64));
+            let bytes_txt = if tr.progress.total_bytes > 0 {
+                format!(
+                    "{} / {}",
+                    format_bytes(tr.progress.downloaded_bytes as i64),
+                    format_bytes(tr.progress.total_bytes as i64)
+                )
+            } else if tr.progress.downloaded_bytes > 0 {
+                format_bytes(tr.progress.downloaded_bytes as i64)
+            } else {
+                "—".to_string()
+            };
+            let samples = tr.speed_samples();
+            let pct = tr.progress.percent.clamp(0.0, 100.0);
+            let drawer_t = app.tool_drawer_anim_t.get(&tool_id).copied().unwrap_or(1.0);
+            let drawer_h = (132.0 * ease_out_expo(drawer_t)).max(1.0);
+
+            let drawer_inner = container(
+                column![
+                    row![
+                        text(format!(
+                            "{stage_txt}   ·   {}",
+                            loc.tr("Tools_Drawer_LiveSpeed")
+                        ))
+                        .font(ui_semibold())
+                        .size(11.0)
+                        .color(p.text_primary),
+                        horizontal_space(),
+                        text(speed_txt)
+                            .font(mono_font(Weight::Bold))
+                            .size(11.5)
+                            .color(p.accent_vivid),
+                        text(format!("{pct:.1}%"))
+                            .font(mono_font(Weight::Bold))
+                            .size(11.5)
+                            .color(p.success),
+                        button(
+                            text(loc.tr("Tools_BtnCancel"))
+                                .font(ui_semibold())
+                                .size(10.5)
+                        )
+                        .padding([3, 8])
+                        .style(move |_, st| p.colored_button(p.danger, st))
+                        .on_press(Message::SettingsToolCancel(tool_id)),
+                    ]
+                    .spacing(8)
+                    .align_y(Vertical::Center),
+                    grid_speed_graph(&samples, 68.0, p.accent_vivid, p.card_border, p.graph_bg,),
+                    row![
+                        container(
+                            progress_bar(0.0..=100.0, pct)
+                                .height(Length::Fixed(7.0))
+                                .style(move |_| p.progress_bar_style())
+                        )
+                        .width(Length::Fill),
+                        text(bytes_txt)
+                            .font(mono_font(Weight::Normal))
+                            .size(10.5)
+                            .color(p.text_secondary),
+                    ]
+                    .spacing(10)
+                    .align_y(Vertical::Center),
+                ]
+                .spacing(6),
+            )
+            .padding([8, 12])
+            .width(Length::Fill)
+            .style(move |_| p.graph_container());
+
+            let animated_drawer = if drawer_t >= 0.995 {
+                drawer_inner
+            } else {
+                container(drawer_inner)
+                    .width(Length::Fill)
+                    .height(Length::Fixed(drawer_h))
+                    .clip(true)
+            };
+            tools_list = tools_list.push(animated_drawer);
+        } else if let Some(err_msg) = app.tool_errors.get(&tool_id) {
+            let err_short: String = err_msg.chars().take(160).collect();
+            tools_list = tools_list.push(
+                container(
+                    row![
+                        icon(IconKind::AlertCircle, 13.0, p.danger),
+                        text(err_short)
+                            .font(ui_regular())
+                            .size(11.0)
+                            .color(p.danger)
+                            .width(Length::Fill),
+                        button(
+                            text(loc.tr("Tools_BtnRetry"))
+                                .font(ui_semibold())
+                                .size(10.5)
+                                .color(Color::WHITE)
+                        )
+                        .padding([4, 9])
+                        .style(move |_, st| p.primary_button(st))
+                        .on_press(Message::SettingsToolDownload(tool_id)),
+                        button(
+                            text(loc.tr("Tools_BtnDismiss"))
+                                .font(ui_semibold())
+                                .size(10.5)
+                        )
+                        .padding([4, 8])
+                        .style(move |_, st| p.secondary_button(false, st))
+                        .on_press(Message::SettingsToolDismissError(tool_id)),
+                    ]
+                    .spacing(8)
+                    .align_y(Vertical::Center),
+                )
+                .padding([7, 11])
+                .width(Length::Fill)
+                .style(move |_| p.badge_container(with_alpha(p.danger, 0.12), p.danger)),
+            );
+        }
+    }
+
+    let tools_card = container(
+        column![
+            row![
+                column![
+                    card_heading(p, IconKind::Sparkle, loc.tr("Tools_Section_Title")),
+                    text(loc.tr("Tools_Section_Sub"))
+                        .font(ui_regular())
+                        .size(11.5)
+                        .color(p.text_secondary),
+                ]
+                .spacing(3)
+                .width(Length::Fill),
+                button(
+                    row![
+                        icon(IconKind::Refresh, 12.5, p.text_primary),
+                        text(if app.tools_scanning {
+                            "..."
+                        } else {
+                            loc.tr("Tools_RescanBtn")
+                        })
+                        .font(ui_semibold())
+                        .size(FONT_SM),
+                    ]
+                    .spacing(6)
+                    .align_y(Vertical::Center)
+                )
+                .padding([7, 13])
+                .style(move |_, st| p.secondary_button(false, st))
+                .on_press(Message::SettingsScanTools),
+            ]
+            .spacing(10)
+            .align_y(Vertical::Center),
+            h_divider(p),
+            table_header,
+            tools_list,
+        ]
+        .spacing(10),
+    )
+    .padding(p.card_padding)
+    .width(Length::Fill)
+    .style(move |_| p.card_container());
+
+    column![app_update_card, tools_card].spacing(14).into()
 }
 
 fn tab_diagnostics(app: &JustDownItApp) -> Element<'_, Message> {
     let p = app.palette;
+    let loc = &app.loc;
 
     let base_dir = app.boot.paths.base_dir().display().to_string();
+    let logs_dir = app
+        .boot
+        .paths
+        .base_dir()
+        .join("logs")
+        .join("activity.log")
+        .display()
+        .to_string();
     let portable = app.boot.paths.is_portable_mode();
 
-    container(
+    let storage_card = container(
         column![
-            text("Diagnostics & Storage Health")
-                .size(15)
-                .color(p.text_primary),
-            text(format!("Data Directory: {base_dir}"))
-                .size(12)
-                .color(p.text_secondary),
-            text(format!(
-                "Storage Mode: {}   |   Renderer: {}",
-                if portable {
-                    "Portable"
-                } else {
-                    "User Local AppData / XDG"
-                },
-                if app.settings.enable_gpu_acceleration {
-                    "GPU (wgpu)"
-                } else {
-                    "CPU (tiny-skia)"
-                }
-            ))
-            .size(12)
-            .color(p.text_secondary),
+            card_heading(p, IconKind::Terminal, loc.tr("Settings_Diag_Title")),
+            h_divider(p),
+            container(
+                column![
+                    text(format!("Data Directory: {base_dir}"))
+                        .font(mono_font(Weight::Normal))
+                        .size(11.5)
+                        .color(p.text_primary),
+                    text(format!(
+                        "Storage Mode: {}   |   Renderer: {}",
+                        if portable {
+                            "Portable"
+                        } else {
+                            "User Local AppData / XDG"
+                        },
+                        if app.settings.enable_gpu_acceleration {
+                            "GPU (wgpu)"
+                        } else {
+                            "CPU (tiny-skia)"
+                        }
+                    ))
+                    .size(FONT_SM)
+                    .color(p.text_secondary),
+                ]
+                .spacing(6)
+            )
+            .padding(12)
+            .width(Length::Fill)
+            .style(move |_| p.graph_container()),
             row![
-                button(text("Checkpoint SQLite WAL").size(12))
-                    .padding([6, 12])
-                    .style(move |_, st| p.secondary_button(false, st))
-                    .on_press(Message::SettingsCheckpointWal),
-                button(text("Open Data Folder").size(12))
-                    .padding([6, 12])
-                    .style(move |_, st| p.secondary_button(false, st))
-                    .on_press(Message::OpenExternalUrl(base_dir)),
+                button(
+                    text(loc.tr("Settings_Diag_Wal"))
+                        .font(ui_medium())
+                        .size(FONT_SM)
+                )
+                .padding([7, 14])
+                .style(move |_, st| p.secondary_button(false, st))
+                .on_press(Message::SettingsCheckpointWal),
+                button(
+                    row![
+                        icon(IconKind::Folder, 13.0, Color::from_rgb8(0xFB, 0xBF, 0x24)),
+                        text(loc.tr("Settings_Diag_OpenFolder"))
+                            .font(ui_medium())
+                            .size(FONT_SM),
+                    ]
+                    .spacing(6)
+                    .align_y(Vertical::Center)
+                )
+                .padding([7, 14])
+                .style(move |_, st| p.secondary_button(false, st))
+                .on_press(Message::OpenExternalUrl(base_dir)),
             ]
-            .spacing(8),
+            .spacing(10),
         ]
-        .spacing(12),
+        .spacing(13),
     )
-    .padding(14)
+    .padding(16)
     .width(Length::Fill)
-    .style(move |_| p.card_container())
-    .into()
+    .style(move |_| p.card_container());
+
+    let log_text = if app.activity_log_preview.trim().is_empty() {
+        loc.tr("Settings_Diag_LogEmpty").to_string()
+    } else {
+        app.activity_log_preview.clone()
+    };
+
+    let activity_card = container(
+        column![
+            row![
+                card_heading(p, IconKind::Sparkle, loc.tr("Settings_Diag_ActivityTitle")),
+                horizontal_space(),
+                button(
+                    row![
+                        icon(IconKind::Refresh, 12.0, p.text_primary),
+                        text(loc.tr("Settings_Diag_RefreshLog"))
+                            .font(ui_semibold())
+                            .size(11.5),
+                    ]
+                    .spacing(5)
+                    .align_y(Vertical::Center)
+                )
+                .padding([5, 10])
+                .style(move |_, st| p.secondary_button(false, st))
+                .on_press(Message::SettingsRefreshActivityLog),
+                button(
+                    row![
+                        icon(IconKind::Copy, 12.0, p.text_primary),
+                        text(loc.tr("Settings_Diag_CopyLog"))
+                            .font(ui_semibold())
+                            .size(11.5),
+                    ]
+                    .spacing(5)
+                    .align_y(Vertical::Center)
+                )
+                .padding([5, 10])
+                .style(move |_, st| p.secondary_button(false, st))
+                .on_press(Message::SettingsCopyActivityLog),
+                button(
+                    row![
+                        icon(IconKind::Folder, 12.0, Color::from_rgb8(0xFB, 0xBF, 0x24)),
+                        text(loc.tr("Settings_Diag_OpenLogsFolder"))
+                            .font(ui_semibold())
+                            .size(11.5),
+                    ]
+                    .spacing(5)
+                    .align_y(Vertical::Center)
+                )
+                .padding([5, 10])
+                .style(move |_, st| p.secondary_button(false, st))
+                .on_press(Message::SettingsOpenLogsFolder),
+                button(
+                    text(loc.tr("Settings_Diag_ClearLog"))
+                        .font(ui_semibold())
+                        .size(11.5)
+                )
+                .padding([5, 10])
+                .style(move |_, st| p.colored_button(p.danger, st))
+                .on_press(Message::SettingsClearActivityLog),
+            ]
+            .spacing(6)
+            .align_y(Vertical::Center),
+            h_divider(p),
+            checkbox(
+                loc.tr("Settings_Diag_DetailedLog"),
+                app.draft_settings.enable_detailed_activity_log,
+            )
+            .on_toggle(Message::SettingsToggleDetailedLog)
+            .size(16.0)
+            .spacing(8)
+            .text_size(FONT_SM)
+            .style(move |_, st| p.checkbox_style(st)),
+            text(format!(
+                "{}  ({logs_dir})",
+                loc.tr("Settings_Diag_DetailedLogSub")
+            ))
+            .font(ui_regular())
+            .size(10.5)
+            .color(p.text_muted),
+            container(
+                scrollable(
+                    text(log_text)
+                        .font(mono_font(Weight::Normal))
+                        .size(10.8)
+                        .color(p.text_primary),
+                )
+                .width(Length::Fill)
+                .height(Length::Fixed(240.0))
+                .style(move |_, st| p.scrollable_style(st)),
+            )
+            .padding([8, 10])
+            .width(Length::Fill)
+            .style(move |_| p.graph_container()),
+        ]
+        .spacing(10),
+    )
+    .padding(16)
+    .width(Length::Fill)
+    .style(move |_| p.card_container());
+
+    column![storage_card, activity_card].spacing(14).into()
 }
 
 fn tab_about(app: &JustDownItApp) -> Element<'_, Message> {
     let p = app.palette;
+    let loc = &app.loc;
     let accepted = app.has_accepted_legal_notice();
 
-    let about_card = container(
+    let os_tag = if cfg!(target_os = "windows") {
+        "Windows x64"
+    } else if cfg!(target_os = "macos") {
+        "macOS"
+    } else {
+        "Linux"
+    };
+
+    // 1. Hero Card matching JustDownIt 0.3.1 (76x76 AppIcon, version/runtime pills, tagline, crimson Donate CTA)
+    let hero_card = container(
         column![
-            text(format!("JustDownIt V2 — v{}", env!("CARGO_PKG_VERSION")))
-                .size(18)
-                .color(p.text_primary),
-            text("Pure-Rust cross-platform high-speed download manager (Windows, Linux, macOS).")
-                .size(12.5)
-                .color(p.text_secondary),
-            text("Engine: Tokio + Zero-Merge Sparse Disk I/O + Dynamic 512 KiB Work-Stealing + SQLite WAL + librqbit + yt-dlp + FFmpeg + iced.")
-                .size(12)
-                .color(p.text_muted),
             row![
-                button(text("GitHub Repository").size(12.5))
-                    .padding([7, 14])
-                    .style(move |_, st| p.primary_button(st))
-                    .on_press(Message::OpenExternalUrl(
-                        "https://github.com/longtygu/JustDownIt_V2_Rust".into()
-                    )),
-                button(text("Support Project").size(12.5))
-                    .padding([7, 14])
-                    .style(move |_, st| p.secondary_button(false, st))
-                    .on_press(Message::OpenWindow(WindowKind::Donate)),
+                image::Image::new(app_icon_handle())
+                    .width(Length::Fixed(76.0))
+                    .height(Length::Fixed(76.0))
+                    .content_fit(ContentFit::Contain),
+                column![
+                    row![
+                        text("JustDownIt V2")
+                            .font(ui_bold())
+                            .size(22.0)
+                            .color(p.text_primary),
+                        container(
+                            text(format!("v{}", env!("CARGO_PKG_VERSION")))
+                                .font(ui_semibold())
+                                .size(11.5)
+                                .color(p.accent_vivid)
+                        )
+                        .padding([2, 9])
+                        .style(
+                            move |_| p.badge_container(with_alpha(p.accent, 0.16), p.accent_vivid)
+                        ),
+                        container(
+                            text(format!("Pure Rust · Tokio · iced · {os_tag}"))
+                                .size(11.0)
+                                .color(p.text_secondary)
+                        )
+                        .padding([2, 9])
+                        .style(move |_| p.inner_card_container()),
+                    ]
+                    .spacing(8)
+                    .align_y(Vertical::Center),
+                    text("From Longtygu with Luv <3")
+                        .font(ui_semibold())
+                        .size(13.0)
+                        .color(Color::from_rgb8(0xFF, 0x5C, 0x7A)),
+                    text(loc.tr("About_Summary"))
+                        .size(FONT_SM)
+                        .color(p.text_secondary),
+                ]
+                .spacing(6)
+                .width(Length::Fill),
             ]
-            .spacing(8),
+            .spacing(16)
+            .align_y(Vertical::Center),
+            h_divider(p),
+            row![
+                // Prominent crimson Donate CTA button (ported from JustDownIt 0.3.1)
+                button(
+                    row![
+                        icon(IconKind::Heart, 14.0, Color::WHITE),
+                        text(loc.tr("About_DonateBtn"))
+                            .font(ui_bold())
+                            .size(13.0)
+                            .color(Color::WHITE),
+                    ]
+                    .spacing(7)
+                    .align_y(Vertical::Center)
+                )
+                .padding([9, 18])
+                .style(move |_, st| p.colored_button(Color::from_rgb8(0xE1, 0x1D, 0x48), st))
+                .on_press(Message::OpenWindow(WindowKind::Donate)),
+                button(
+                    row![
+                        icon(IconKind::Terminal, 13.5, p.text_primary),
+                        text(loc.tr("About_OpenGitHubBtn"))
+                            .font(ui_semibold())
+                            .size(FONT_MD),
+                    ]
+                    .spacing(6)
+                    .align_y(Vertical::Center)
+                )
+                .padding([9, 15])
+                .style(move |_, st| p.secondary_button(false, st))
+                .on_press(Message::OpenExternalUrl(
+                    "https://github.com/longtygu/JustDownIt_V2_Rust".into()
+                )),
+                button(
+                    row![
+                        icon(IconKind::Refresh, 13.5, p.accent_vivid),
+                        text(loc.tr("About_OpenReleasesBtn"))
+                            .font(ui_medium())
+                            .size(FONT_MD),
+                    ]
+                    .spacing(6)
+                    .align_y(Vertical::Center)
+                )
+                .padding([9, 15])
+                .style(move |_, st| p.secondary_button(false, st))
+                .on_press(Message::OpenExternalUrl(
+                    "https://github.com/longtygu/JustDownIt_V2_Rust/releases".into()
+                )),
+            ]
+            .spacing(10)
+            .align_y(Vertical::Center),
         ]
-        .spacing(12),
+        .spacing(13),
     )
-    .padding(14)
+    .padding(16)
     .width(Length::Fill)
     .style(move |_| p.card_container());
 
+    // 2. Integrated Technologies Overview Card (2x4 grid of 8 tech cards from JustDownIt 0.3.1)
+    let tech_card = |ic: IconKind,
+                     ic_col: Color,
+                     title_key: &'static str,
+                     stack_line: &'static str,
+                     desc_key: &'static str|
+     -> Element<'_, Message> {
+        container(
+            column![
+                row![
+                    icon(ic, 14.5, ic_col),
+                    text(loc.tr(title_key))
+                        .font(ui_semibold())
+                        .size(12.5)
+                        .color(p.text_primary),
+                ]
+                .spacing(7)
+                .align_y(Vertical::Center),
+                text(stack_line)
+                    .font(mono_font(Weight::Normal))
+                    .size(10.5)
+                    .color(p.accent_vivid),
+                text(loc.tr(desc_key)).size(FONT_XS).color(p.text_secondary),
+            ]
+            .spacing(5),
+        )
+        .padding(12)
+        .width(Length::FillPortion(1))
+        .style(move |_| p.inner_card_container())
+        .into()
+    };
+
+    let tech_overview_card = container(
+        column![
+            card_heading(p, IconKind::Sparkle, loc.tr("About_TechHeader")),
+            text(loc.tr("About_TechSubtitle"))
+                .size(FONT_XS)
+                .color(p.text_secondary),
+            row![
+                tech_card(
+                    IconKind::Bolt,
+                    Color::from_rgb8(0x38, 0xBD, 0xF8),
+                    "About_Tech1_Title",
+                    "HTTP/1.1 · HTTP/2 · Multi-IP DNS · Work-Stealing",
+                    "About_Tech1_Desc",
+                ),
+                tech_card(
+                    IconKind::Download,
+                    Color::from_rgb8(0x34, 0xD3, 0x99),
+                    "About_Tech2_Title",
+                    "Zero-Merge Positional I/O · Sparse · SQLite WAL",
+                    "About_Tech2_Desc",
+                ),
+            ]
+            .spacing(10),
+            row![
+                tech_card(
+                    IconKind::Film,
+                    Color::from_rgb8(0xA7, 0x8B, 0xFA),
+                    "About_Tech3_Title",
+                    "yt-dlp · FFmpeg 2-Pass · SponsorBlock · Zip-Slip",
+                    "About_Tech3_Desc",
+                ),
+                tech_card(
+                    IconKind::Magnet,
+                    Color::from_rgb8(0xFB, 0xBF, 0x24),
+                    "About_Tech4_Title",
+                    "librqbit · FTP/FTPS · SFTP · Remote ZIP · Debrid",
+                    "About_Tech4_Desc",
+                ),
+            ]
+            .spacing(10),
+            row![
+                tech_card(
+                    IconKind::Plug,
+                    Color::from_rgb8(0x2D, 0xD4, 0xBF),
+                    "About_Tech5_Title",
+                    "MV3 Extension · Loopback · Named Pipe / UDS",
+                    "About_Tech5_Desc",
+                ),
+                tech_card(
+                    IconKind::Palette,
+                    Color::from_rgb8(0xF4, 0x72, 0xB6),
+                    "About_Tech6_Title",
+                    "iced 0.13 · 26 Themes · 15 OS Skins · 7 Langs",
+                    "About_Tech6_Desc",
+                ),
+            ]
+            .spacing(10),
+            row![
+                tech_card(
+                    IconKind::Terminal,
+                    Color::from_rgb8(0x60, 0xA5, 0xFA),
+                    "About_Tech7_Title",
+                    "Axum · WebSocket · Aria2 JSON-RPC · AI MCP",
+                    "About_Tech7_Desc",
+                ),
+                tech_card(
+                    IconKind::CheckCircle,
+                    Color::from_rgb8(0x4A, 0xDE, 0x80),
+                    "About_Tech8_Title",
+                    "EcoQoS · 5 Power Modes · SHA-256 GitHub Updater",
+                    "About_Tech8_Desc",
+                ),
+            ]
+            .spacing(10),
+        ]
+        .spacing(10),
+    )
+    .padding(16)
+    .width(Length::Fill)
+    .style(move |_| p.card_container());
+
+    // 3. Legal & Apache-2.0 Compliance Card
     let legal_card = container(
         column![
-            text("Legal, License & Privacy Compliance")
-                .size(15)
-                .color(p.text_primary),
+            card_heading(p, IconKind::Info, loc.tr("Settings_About_LegalTitle")),
+            h_divider(p),
             text(format!(
                 "Licensed under Apache License, Version 2.0  |  Copyright 2026 Longtygu  |  Terms Status: {}",
                 if accepted { "Accepted (v1.0)" } else { "Pending Acceptance" }
             ))
-            .size(12)
+            .font(ui_medium())
+            .size(FONT_SM)
             .color(p.text_secondary),
             text("JustDownIt V2 is a neutral download utility (zero telemetry, no DRM circumvention). External tools (yt-dlp, FFmpeg) are downloaded optionally from official upstream releases.")
                 .size(11.5)
                 .color(p.text_muted),
             row![
-                button(text("Review Legal Notice & Disclaimer").size(12))
-                    .padding([6, 12])
-                    .style(move |_, st| p.primary_button(st))
-                    .on_press(Message::OpenLegalDoc(LegalDocTab::Disclaimer)),
-                button(text("Apache-2.0 License").size(12))
-                    .padding([6, 12])
-                    .style(move |_, st| p.secondary_button(false, st))
-                    .on_press(Message::OpenLegalDoc(LegalDocTab::ApacheLicense)),
-                button(text("Privacy Policy").size(12))
-                    .padding([6, 12])
-                    .style(move |_, st| p.secondary_button(false, st))
-                    .on_press(Message::OpenLegalDoc(LegalDocTab::Privacy)),
-                button(text("NOTICE & 3rd-Party").size(12))
-                    .padding([6, 12])
-                    .style(move |_, st| p.secondary_button(false, st))
-                    .on_press(Message::OpenLegalDoc(LegalDocTab::ThirdPartyNotice)),
+                button(
+                    text(loc.tr("Settings_About_ReviewLegal"))
+                        .font(ui_semibold())
+                        .size(FONT_SM)
+                )
+                .padding([7, 14])
+                .style(move |_, st| p.primary_button(st))
+                .on_press(Message::OpenLegalDoc(LegalDocTab::Disclaimer)),
+                button(
+                    text(loc.tr("Settings_About_Apache"))
+                        .font(ui_medium())
+                        .size(FONT_SM)
+                )
+                .padding([7, 13])
+                .style(move |_, st| p.secondary_button(false, st))
+                .on_press(Message::OpenLegalDoc(LegalDocTab::ApacheLicense)),
+                button(
+                    text(loc.tr("Settings_About_Privacy"))
+                        .font(ui_medium())
+                        .size(FONT_SM)
+                )
+                .padding([7, 13])
+                .style(move |_, st| p.secondary_button(false, st))
+                .on_press(Message::OpenLegalDoc(LegalDocTab::Privacy)),
+                button(
+                    text(loc.tr("Settings_About_Notice"))
+                        .font(ui_medium())
+                        .size(FONT_SM)
+                )
+                .padding([7, 13])
+                .style(move |_, st| p.secondary_button(false, st))
+                .on_press(Message::OpenLegalDoc(LegalDocTab::ThirdPartyNotice)),
             ]
             .spacing(8),
         ]
-        .spacing(10),
+        .spacing(11),
     )
-    .padding(14)
+    .padding(16)
     .width(Length::Fill)
     .style(move |_| p.card_container());
 
-    column![about_card, legal_card].spacing(12).into()
+    column![hero_card, tech_overview_card, legal_card]
+        .spacing(14)
+        .into()
 }

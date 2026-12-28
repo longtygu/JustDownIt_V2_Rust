@@ -40,8 +40,8 @@ struct ActiveTask {
     cancel_flag: Arc<AtomicBool>,
     coordinator: Arc<SegmentCoordinator>,
     stream_downloaded: Arc<AtomicI64>,
-    filename: String,
-    total_bytes: i64,
+    filename: Arc<RwLock<String>>,
+    total_bytes: Arc<AtomicI64>,
     started_at: Instant,
     initial_downloaded: i64,
     handle: tokio::task::JoinHandle<()>,
@@ -157,12 +157,13 @@ impl DownloadEngine {
                     .coordinator
                     .downloaded_bytes()
                     .max(t.stream_downloaded.load(Ordering::Acquire));
+                let total_bytes = t.total_bytes.load(Ordering::Acquire);
                 let elapsed = t.started_at.elapsed().as_secs_f64().max(0.05);
                 let delta = (downloaded - t.initial_downloaded).max(0) as f64;
                 let speed = delta / elapsed;
-                let eta = if t.total_bytes > 0 && speed > 1.0 && downloaded < t.total_bytes {
+                let eta = if total_bytes > 0 && speed > 1.0 && downloaded < total_bytes {
                     Some(Duration::from_secs_f64(
-                        ((t.total_bytes - downloaded) as f64) / speed,
+                        ((total_bytes - downloaded) as f64) / speed,
                     ))
                 } else {
                     None
@@ -175,9 +176,9 @@ impl DownloadEngine {
 
                 DownloadProgressSnapshot {
                     download_id: id.clone(),
-                    filename: t.filename.clone(),
+                    filename: t.filename.read().clone(),
                     status: DownloadStatus::Downloading,
-                    total_bytes: t.total_bytes,
+                    total_bytes,
                     downloaded_bytes: downloaded,
                     speed_bytes_per_second: speed,
                     estimated_remaining: eta,
@@ -394,10 +395,17 @@ impl DownloadEngine {
         }
         item.updated_at = Utc::now();
         self.repo.upsert(&item).await?;
+        crate::ActivityLog::record(
+            "INFO",
+            "Engine",
+            &format!("Start {} ({:?}) -> {}", item.id, item.protocol, item.url),
+        );
 
         let existing_chunks = self.repo.get_chunks(download_id).await?;
         let coordinator = Arc::new(SegmentCoordinator::new(existing_chunks));
         let stream_downloaded = Arc::new(AtomicI64::new(item.downloaded_bytes.max(0)));
+        let total_bytes_live = Arc::new(AtomicI64::new(item.total_bytes));
+        let filename_live = Arc::new(RwLock::new(item.filename.clone()));
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let start_gate = Arc::new(Notify::new());
 
@@ -411,13 +419,17 @@ impl DownloadEngine {
             let dl_id = download_id.to_string();
             let coord_bg = Arc::clone(&coordinator);
             let stream_bg = Arc::clone(&stream_downloaded);
+            let total_bg = Arc::clone(&total_bytes_live);
+            let fname_bg = Arc::clone(&filename_live);
             let cancel_bg = Arc::clone(&cancel_flag);
             let gate_bg = Arc::clone(&start_gate);
 
             let handle = tokio::spawn(async move {
                 gate_bg.notified().await;
                 let result = engine
-                    .execute_task(&dl_id, &coord_bg, &stream_bg, &cancel_bg)
+                    .execute_task(
+                        &dl_id, &coord_bg, &stream_bg, &total_bg, &fname_bg, &cancel_bg,
+                    )
                     .await;
 
                 engine.active_tasks.lock().remove(&dl_id);
@@ -440,6 +452,11 @@ impl DownloadEngine {
                                     .repo
                                     .append_log(&dl_id, "Error", &err.to_string())
                                     .await;
+                                crate::ActivityLog::record(
+                                    "ERROR",
+                                    "Engine",
+                                    &format!("Task {dl_id} failed: {err}"),
+                                );
                             }
                         }
                     }
@@ -453,8 +470,8 @@ impl DownloadEngine {
                     cancel_flag,
                     coordinator,
                     stream_downloaded,
-                    filename: item.filename.clone(),
-                    total_bytes: item.total_bytes,
+                    filename: filename_live,
+                    total_bytes: total_bytes_live,
                     started_at: Instant::now(),
                     initial_downloaded: item.downloaded_bytes,
                     handle,
@@ -597,6 +614,8 @@ impl DownloadEngine {
         download_id: &str,
         coordinator: &Arc<SegmentCoordinator>,
         stream_downloaded: &Arc<AtomicI64>,
+        total_bytes_live: &Arc<AtomicI64>,
+        filename_live: &Arc<RwLock<String>>,
         cancel_flag: &Arc<AtomicBool>,
     ) -> Result<()> {
         let mut item = self
@@ -620,7 +639,13 @@ impl DownloadEngine {
             }
             DownloadProtocol::Media => {
                 return self
-                    .execute_media_task(&mut item, stream_downloaded, cancel_flag)
+                    .execute_media_task(
+                        &mut item,
+                        stream_downloaded,
+                        total_bytes_live,
+                        filename_live,
+                        cancel_flag,
+                    )
                     .await;
             }
             DownloadProtocol::Http => {}
@@ -699,11 +724,59 @@ impl DownloadEngine {
             .await;
 
         let probe = match probe_res {
-            Ok(p) => p,
+            Ok(p) => {
+                crate::ActivityLog::record(
+                    "INFO",
+                    "HTTP",
+                    &format!(
+                        "Probe OK {} total={:?} ranges={} final={}",
+                        item.id, p.total_bytes, p.supports_ranges, p.final_url
+                    ),
+                );
+                p
+            }
+            Err(CoreError::Http {
+                status: Some(code @ (400 | 405 | 416 | 501)),
+                message,
+            }) => {
+                crate::ActivityLog::record(
+                    "WARN",
+                    "HTTP",
+                    &format!(
+                        "Probe returned HTTP {code} for {} ({message}); falling back to direct single-stream GET",
+                        item.id
+                    ),
+                );
+                let _ = self
+                    .repo
+                    .append_log(
+                        &item.id,
+                        "Warn",
+                        &format!("Probe HTTP {code}; falling back to single-stream GET"),
+                    )
+                    .await;
+                crate::models::ProbeResult {
+                    final_url: effective_url.clone(),
+                    total_bytes: None,
+                    supports_ranges: false,
+                    etag: None,
+                    last_modified: None,
+                    suggested_filename: None,
+                    mime_type: None,
+                }
+            }
             Err(CoreError::Http {
                 status: Some(403 | 503),
                 ..
             }) if settings.enable_tls_impersonation_fallback => {
+                crate::ActivityLog::record(
+                    "WARN",
+                    "HTTP",
+                    &format!(
+                        "Probe HTTP 403/503 for {}; trying TLS impersonation fallback",
+                        item.id
+                    ),
+                );
                 let tls_svc = TlsImpersonationService::new(settings.clone());
                 if tls_svc.is_available() {
                     if let Some(parent) = Path::new(&item.temp_path).parent() {
@@ -736,13 +809,24 @@ impl DownloadEngine {
         };
 
         // Strip sensitive headers & cookies if probe followed a cross-origin redirect.
+        // Preserve cookies across Google Drive / Takeout hops (*.google.com <-> *.googleusercontent.com).
         let mut download_headers = probe_headers;
         let mut download_cookies = probe_cookies;
         if let (Ok(orig_u), Ok(final_u)) = (
             url::Url::parse(&effective_url),
             url::Url::parse(&probe.final_url),
         ) {
-            if !same_origin(&orig_u, &final_u) {
+            if !same_origin(&orig_u, &final_u)
+                && !crate::protocols::mirror_pool::is_same_google_drive_family(&orig_u, &final_u)
+            {
+                crate::ActivityLog::record(
+                    "INFO",
+                    "HTTP",
+                    &format!(
+                        "Cross-origin redirect for {}: stripping sensitive headers",
+                        item.id
+                    ),
+                );
                 strip_sensitive_headers(&mut download_headers);
                 download_cookies = None;
             }
@@ -790,7 +874,11 @@ impl DownloadEngine {
                 }
             }
         } else if let Some(suggested) = probe.suggested_filename.filter(|s| !s.is_empty()) {
-            if item.filename == "download.bin" {
+            let generic_name = item.filename == "download.bin"
+                || item.filename.eq_ignore_ascii_case("watch")
+                || item.filename.eq_ignore_ascii_case("download")
+                || (!item.filename.contains('.') && suggested.contains('.'));
+            if generic_name {
                 let (fp, tp, unique_name) = self
                     .allocate_unique_paths(&item.save_directory, &suggested, Some(&item.id))
                     .await;
@@ -861,8 +949,8 @@ impl DownloadEngine {
                 let fresh = Arc::new(SegmentCoordinator::new(init_chunks));
                 if let Some(t) = self.active_tasks.lock().get_mut(download_id) {
                     t.coordinator = Arc::clone(&fresh);
-                    t.total_bytes = item.total_bytes;
                 }
+                total_bytes_live.store(item.total_bytes, Ordering::Release);
                 fresh
             };
 
@@ -883,6 +971,9 @@ impl DownloadEngine {
                     tokio::select! {
                         _ = ck_notify.notified() => {}
                         _ = tokio::time::sleep(ck_interval) => {}
+                    }
+                    if ck_done_bg.load(Ordering::Acquire) || ck_cancel.load(Ordering::Acquire) {
+                        break;
                     }
                     let chunks = ck_coord.snapshot();
                     let downloaded = ck_coord.downloaded_bytes();
@@ -933,20 +1024,21 @@ impl DownloadEngine {
                     Arc::clone(&writer),
                     Arc::clone(&self.limiter),
                     Arc::clone(cancel_flag),
-                    checkpoint_notify,
+                    Arc::clone(&checkpoint_notify),
                 )
                 .await;
 
             ck_done.store(true, Ordering::Release);
-            let _ = checkpointer.await;
+            checkpoint_notify.notify_one();
+            let _ = tokio::time::timeout(Duration::from_millis(500), checkpointer).await;
             dl_res?;
 
             let final_chunks = active_coord.snapshot();
             self.repo.save_chunks(download_id, &final_chunks).await?;
             item.downloaded_bytes = item.total_bytes;
         } else {
-            let written = handler
-                .download_single_stream(
+            let outcome = handler
+                .download_single_stream_detailed(
                     download_id,
                     &probe.final_url,
                     &download_headers,
@@ -954,12 +1046,35 @@ impl DownloadEngine {
                     &writer,
                     &self.limiter,
                     cancel_flag,
+                    Some(stream_downloaded),
+                    Some(total_bytes_live),
                 )
                 .await?;
-            stream_downloaded.store(written, Ordering::Release);
-            item.downloaded_bytes = written;
-            if item.total_bytes < 0 {
-                item.total_bytes = written;
+            stream_downloaded.store(outcome.bytes_written, Ordering::Release);
+            item.downloaded_bytes = outcome.bytes_written;
+            if let Some(t) = outcome.total_bytes.filter(|&v| v > 0) {
+                item.total_bytes = t;
+                total_bytes_live.store(t, Ordering::Release);
+            } else if item.total_bytes < 0 {
+                item.total_bytes = outcome.bytes_written;
+                total_bytes_live.store(outcome.bytes_written, Ordering::Release);
+            }
+            if outcome.mime_type.is_some() {
+                item.mime_type = outcome.mime_type;
+            }
+            if let Some(suggested) = outcome.suggested_filename.filter(|s| !s.is_empty()) {
+                let generic_name = item.filename == "download.bin"
+                    || item.filename.eq_ignore_ascii_case("watch")
+                    || item.filename.eq_ignore_ascii_case("download")
+                    || (!item.filename.contains('.') && suggested.contains('.'));
+                if generic_name {
+                    let (fp, _tp, unique_name) = self
+                        .allocate_unique_paths(&item.save_directory, &suggested, Some(&item.id))
+                        .await;
+                    item.filename = unique_name.clone();
+                    item.final_path = fp.to_string_lossy().into_owned();
+                    *filename_live.write() = unique_name;
+                }
             }
         }
 
@@ -1147,8 +1262,8 @@ impl DownloadEngine {
             stream_downloaded.store(st.progress_bytes as i64, Ordering::Release);
             if st.total_bytes > 0 {
                 item.total_bytes = st.total_bytes as i64;
-                if let Some(t) = self.active_tasks.lock().get_mut(&item.id) {
-                    t.total_bytes = item.total_bytes;
+                if let Some(t) = self.active_tasks.lock().get(&item.id) {
+                    t.total_bytes.store(item.total_bytes, Ordering::Release);
                 }
             }
             if st.finished {
@@ -1175,11 +1290,15 @@ impl DownloadEngine {
         &self,
         item: &mut DownloadItem,
         stream_downloaded: &Arc<AtomicI64>,
+        total_bytes_live: &Arc<AtomicI64>,
+        filename_live: &Arc<RwLock<String>>,
         cancel_flag: &Arc<AtomicBool>,
     ) -> Result<()> {
         let media_engine = self.media_engine.read().clone().ok_or_else(|| {
             CoreError::Platform("YtDlpMediaEngine is not attached to DownloadEngine".into())
         })?;
+
+        tokio::fs::create_dir_all(&item.save_directory).await?;
 
         item.status = DownloadStatus::Downloading;
         item.updated_at = Utc::now();
@@ -1199,25 +1318,58 @@ impl DownloadEngine {
             .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
             .map(|(_, v)| v.as_str());
 
-        let format_id = item
-            .media_format_id
-            .as_deref()
-            .unwrap_or("bestvideo+bestaudio/best");
-        let output_template = item.final_path.clone();
-        let dl_counter = Arc::clone(stream_downloaded);
+        let raw_format_id = item.media_format_id.as_deref().unwrap_or("");
+        let format_id = crate::media::yt_dlp::normalize_yt_dlp_format_id(raw_format_id, false);
+        crate::ActivityLog::record(
+            "INFO",
+            "Media",
+            &format!(
+                "yt-dlp start {} format='{format_id}' url={}",
+                item.id, item.url
+            ),
+        );
 
-        media_engine
-            .download_media(
+        // Use yt-dlp's `%(title)s.%(ext)s` template when the queued filename is a generic URL
+        // segment (e.g. `watch`, `download.bin`, or extensionless YouTube ID `pvg-81ybSx4`),
+        // matching V1's YtDlpMediaEngine so files get real titles & extensions on disk!
+        let has_real_ext = Path::new(&item.filename)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| !e.is_empty() && !e.eq_ignore_ascii_case("bin"));
+        let output_template = if has_real_ext {
+            item.final_path.clone()
+        } else {
+            Path::new(&item.save_directory)
+                .join("%(title)s.%(ext)s")
+                .to_string_lossy()
+                .into_owned()
+        };
+
+        let dl_counter = Arc::clone(stream_downloaded);
+        let tot_counter = Arc::clone(total_bytes_live);
+        let fname_updater = Arc::clone(filename_live);
+
+        let outcome = media_engine
+            .download_media_detailed(
                 &item.url,
-                format_id,
+                &format_id,
                 &output_template,
                 item.cookies_json.as_deref(),
                 referer,
                 user_agent,
+                Some(Arc::clone(cancel_flag)),
                 move |upd| {
                     if upd.total_bytes > 0 {
+                        tot_counter.store(upd.total_bytes, Ordering::Release);
                         let done = ((upd.percent / 100.0) * (upd.total_bytes as f64)) as i64;
                         dl_counter.store(done, Ordering::Release);
+                    }
+                },
+                move |dest_path| {
+                    if let Some(leaf) = dest_path.file_name().and_then(|s| s.to_str()) {
+                        if !leaf.is_empty() {
+                            *fname_updater.write() = leaf.to_string();
+                        }
                     }
                 },
             )
@@ -1227,14 +1379,56 @@ impl DownloadEngine {
             return Err(CoreError::Canceled);
         }
 
+        // Resolve the real output file on disk (yt-dlp may append `.mkv`/`.webm`/`.mp4`/`.mp3`).
+        let mut resolved_file: Option<PathBuf> = outcome.final_path.filter(|p| p.is_file());
+        if resolved_file.is_none() {
+            let direct = PathBuf::from(&item.final_path);
+            if direct.is_file() {
+                resolved_file = Some(direct);
+            } else {
+                // Fallback: look for `<stem>.<ext>` matching `item.filename` in `save_directory`.
+                let stem_lower = Path::new(&item.filename)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if !stem_lower.is_empty() {
+                    if let Ok(mut rd) = tokio::fs::read_dir(&item.save_directory).await {
+                        while let Ok(Some(ent)) = rd.next_entry().await {
+                            let p = ent.path();
+                            if p.is_file() {
+                                if let Some(s) = p.file_stem().and_then(|v| v.to_str()) {
+                                    if s.eq_ignore_ascii_case(&stem_lower) {
+                                        resolved_file = Some(p);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(real_path) = resolved_file {
+            if let Some(leaf) = real_path.file_name().and_then(|s| s.to_str()) {
+                item.filename = leaf.to_string();
+                *filename_live.write() = item.filename.clone();
+            }
+            item.final_path = real_path.to_string_lossy().into_owned();
+        }
+
         let final_len = tokio::fs::metadata(&item.final_path)
             .await
             .map(|m| m.len() as i64)
-            .unwrap_or(stream_downloaded.load(Ordering::Acquire));
+            .unwrap_or_else(|_| {
+                stream_downloaded
+                    .load(Ordering::Acquire)
+                    .max(outcome.total_bytes.max(0))
+            });
         item.downloaded_bytes = final_len;
-        if item.total_bytes < 0 {
-            item.total_bytes = final_len;
-        }
+        item.total_bytes = final_len.max(item.total_bytes);
+        total_bytes_live.store(item.total_bytes, Ordering::Release);
         let settings = self.settings.read().clone();
         self.finalize_completed_item(item, &settings).await
     }
@@ -1332,6 +1526,11 @@ impl DownloadEngine {
         self.repo
             .append_log(&item.id, "Info", "Download completed")
             .await?;
+        crate::ActivityLog::record(
+            "INFO",
+            "Engine",
+            &format!("Completed {} ({} bytes)", item.id, item.downloaded_bytes),
+        );
         Ok(())
     }
 }

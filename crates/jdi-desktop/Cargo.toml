@@ -25,12 +25,12 @@ chrono.workspace = true
 iced = { version = "0.13", default-features = false, features = [
     "tiny-skia",
     "wgpu",
-    "canvas",
     "tokio",
     "multi-window",
     "image",
     "advanced",
 ] }
+image = { version = "0.25", default-features = false, features = ["png"] }
 notify-rust = "4"
 open = "5"
 parking_lot.workspace = true

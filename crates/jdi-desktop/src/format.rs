@@ -1,6 +1,8 @@
 use iced::Color;
 use jdi_core::models::{DownloadProtocol, DownloadStatus};
 
+use crate::i18n::Localization;
+
 pub fn format_bytes(bytes: i64) -> String {
     if bytes < 0 {
         return "—".to_string();
@@ -30,8 +32,23 @@ pub fn format_size_pair(downloaded: i64, total: i64) -> String {
     } else if downloaded > 0 {
         format!("{} / ?", format_bytes(downloaded))
     } else {
-        "—".to_string()
+        "0 B".to_string()
     }
+}
+
+pub fn format_speed_cell(bps: f64) -> String {
+    if bps <= 1.0 {
+        "—".to_string()
+    } else {
+        format_speed(bps)
+    }
+}
+
+pub fn extract_url_host(raw_url: &str) -> String {
+    url::Url::parse(raw_url)
+        .ok()
+        .and_then(|u| u.host_str().map(ToOwned::to_owned))
+        .unwrap_or_else(|| "direct".to_string())
 }
 
 pub fn format_speed(bps: f64) -> String {
@@ -57,7 +74,7 @@ pub fn format_eta(seconds: Option<f64>) -> String {
         return "—".to_string();
     };
     if !sec.is_finite() || sec < 0.0 || sec > 86_400.0 * 30.0 {
-        return "∞".to_string();
+        return ">30d".to_string();
     }
     let total = sec.round() as u64;
     let h = total / 3600;
@@ -70,19 +87,34 @@ pub fn format_eta(seconds: Option<f64>) -> String {
     }
 }
 
-pub fn status_label(status: DownloadStatus) -> &'static str {
-    match status {
-        DownloadStatus::Queued => "Queued",
-        DownloadStatus::Probing => "Probing",
-        DownloadStatus::Downloading => "Downloading",
-        DownloadStatus::Paused => "Paused",
-        DownloadStatus::Verifying => "Verifying",
-        DownloadStatus::PostProcessing => "Post-Processing",
-        DownloadStatus::Seeding => "Seeding",
-        DownloadStatus::Completed => "Completed",
-        DownloadStatus::Failed => "Failed",
-        DownloadStatus::Canceled => "Canceled",
+pub fn status_label(loc: &Localization, status: DownloadStatus) -> &'static str {
+    let key = match status {
+        DownloadStatus::Queued => "Status_Queued",
+        DownloadStatus::Probing => "Status_Probing",
+        DownloadStatus::Downloading => "Status_Downloading",
+        DownloadStatus::Paused => "Status_Paused",
+        DownloadStatus::Verifying => "Status_Verifying",
+        DownloadStatus::PostProcessing => "Status_PostProcessing",
+        DownloadStatus::Seeding => "Status_Seeding",
+        DownloadStatus::Completed => "Status_Completed",
+        DownloadStatus::Failed => "Status_Failed",
+        DownloadStatus::Canceled => "Status_Canceled",
+    };
+    loc.tr(key)
+}
+
+/// Truncates a long filename in the middle while preserving the file extension so table rows
+/// stay single-line and never clip their metadata subtitle.
+pub fn truncate_filename(name: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    if chars.len() <= max_chars || max_chars < 10 {
+        return name.to_string();
     }
+    let tail_len = (max_chars / 3).clamp(8, 16);
+    let head_len = max_chars.saturating_sub(tail_len + 3);
+    let head: String = chars[..head_len].iter().collect();
+    let tail: String = chars[chars.len() - tail_len..].iter().collect();
+    format!("{head}...{tail}")
 }
 
 pub fn status_color(status: DownloadStatus) -> Color {
@@ -100,11 +132,11 @@ pub fn status_color(status: DownloadStatus) -> Color {
 
 pub fn protocol_label(protocol: DownloadProtocol) -> &'static str {
     match protocol {
-        DownloadProtocol::Http => "HTTP",
-        DownloadProtocol::Ftp => "FTP",
-        DownloadProtocol::Sftp => "SFTP",
-        DownloadProtocol::Media => "MEDIA",
-        DownloadProtocol::Torrent => "TORRENT",
+        DownloadProtocol::Http => "Http",
+        DownloadProtocol::Ftp => "Ftp",
+        DownloadProtocol::Sftp => "Sftp",
+        DownloadProtocol::Media => "Media",
+        DownloadProtocol::Torrent => "Torrent",
     }
 }
 
@@ -112,31 +144,39 @@ pub fn file_type_badge(filename: &str, protocol: DownloadProtocol) -> (&'static 
     if protocol == DownloadProtocol::Torrent {
         return ("TOR", Color::from_rgb8(0x10, 0xB9, 0x81));
     }
-    if protocol == DownloadProtocol::Media {
-        return ("MED", Color::from_rgb8(0xF4, 0x3F, 0x5E));
-    }
 
     let ext = filename
         .rsplit('.')
         .next()
+        .filter(|_| filename.contains('.'))
         .unwrap_or_default()
         .to_ascii_lowercase();
+
     match ext.as_str() {
-        "mp4" | "mkv" | "webm" | "avi" | "mov" | "flv" => {
-            ("VID", Color::from_rgb8(0x38, 0xBD, 0xF8))
-        }
-        "mp3" | "flac" | "wav" | "aac" | "m4a" | "ogg" | "opus" => {
-            ("AUD", Color::from_rgb8(0xC0, 0x84, 0xFC))
-        }
-        "zip" | "rar" | "7z" | "tar" | "gz" | "xz" | "bz2" | "zst" => {
-            ("ZIP", Color::from_rgb8(0xF5, 0x9E, 0x0B))
-        }
-        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt" | "md" => {
+        "mp4" => ("MP4", Color::from_rgb8(0xF4, 0x3F, 0x5E)),
+        "mkv" => ("MKV", Color::from_rgb8(0xF4, 0x3F, 0x5E)),
+        "webm" => ("WEBM", Color::from_rgb8(0xF4, 0x3F, 0x5E)),
+        "avi" => ("AVI", Color::from_rgb8(0x38, 0xBD, 0xF8)),
+        "mov" => ("MOV", Color::from_rgb8(0x38, 0xBD, 0xF8)),
+        "flv" => ("FLV", Color::from_rgb8(0x38, 0xBD, 0xF8)),
+        "mp3" => ("MP3", Color::from_rgb8(0xC0, 0x84, 0xFC)),
+        "flac" => ("FLAC", Color::from_rgb8(0xC0, 0x84, 0xFC)),
+        "wav" => ("WAV", Color::from_rgb8(0xC0, 0x84, 0xFC)),
+        "m4a" => ("M4A", Color::from_rgb8(0xC0, 0x84, 0xFC)),
+        "aac" | "ogg" | "opus" => ("AUD", Color::from_rgb8(0xC0, 0x84, 0xFC)),
+        "zip" => ("ZIP", Color::from_rgb8(0xF5, 0x9E, 0x0B)),
+        "rar" => ("RAR", Color::from_rgb8(0xF5, 0x9E, 0x0B)),
+        "7z" => ("7Z", Color::from_rgb8(0xF5, 0x9E, 0x0B)),
+        "tar" | "gz" | "xz" | "bz2" | "zst" => ("ARC", Color::from_rgb8(0xF5, 0x9E, 0x0B)),
+        "pdf" => ("PDF", Color::from_rgb8(0x60, 0xA5, 0xFA)),
+        "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt" | "md" => {
             ("DOC", Color::from_rgb8(0x60, 0xA5, 0xFA))
         }
-        "exe" | "msi" | "dmg" | "pkg" | "deb" | "rpm" | "appimage" | "iso" => {
-            ("APP", Color::from_rgb8(0x34, 0xD3, 0x99))
-        }
+        "exe" => ("EXE", Color::from_rgb8(0x34, 0xD3, 0x99)),
+        "msi" => ("MSI", Color::from_rgb8(0x34, 0xD3, 0x99)),
+        "iso" => ("ISO", Color::from_rgb8(0x34, 0xD3, 0x99)),
+        "dmg" | "pkg" | "deb" | "rpm" | "appimage" => ("APP", Color::from_rgb8(0x34, 0xD3, 0x99)),
+        _ if protocol == DownloadProtocol::Media => ("MP4", Color::from_rgb8(0xF4, 0x3F, 0x5E)),
         _ => ("FILE", Color::from_rgb8(0x94, 0xA3, 0xB8)),
     }
 }

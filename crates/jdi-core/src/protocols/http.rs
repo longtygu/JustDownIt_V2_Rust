@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,11 +24,24 @@ pub const OVERLAP_VERIFY_BYTES: i64 = 64;
 const MAX_REDIRECTS: usize = 10;
 const PROBE_HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 const PROBE_RANGE_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_RATE_LIMIT_RETRIES: u32 = 8;
 
-/// Detects one-shot / live on-the-fly relay hosts (e.g. Send Anywhere dynamic ZIP transfers)
-/// that stall on `HEAD` or invalidate single-use download tokens when probed with `Range: bytes=0-0`.
+/// Metadata returned after a completed single-stream HTTP download.
+#[derive(Debug, Clone)]
+pub struct SingleStreamOutcome {
+    pub bytes_written: i64,
+    pub total_bytes: Option<i64>,
+    pub suggested_filename: Option<String>,
+    pub mime_type: Option<String>,
+    pub final_url: String,
+}
+
+/// Detects one-shot / live on-the-fly relay hosts (e.g. Send Anywhere dynamic ZIP transfers and
+/// Google Drive Takeout on-the-fly folder ZIP jobs) that stall on `HEAD` or invalidate single-use
+/// download tokens when probed with `Range: bytes=0-0`.
 pub fn is_one_shot_or_live_relay_host(uri: &Url) -> bool {
     let host = uri.host_str().unwrap_or_default().to_ascii_lowercase();
+    let path = uri.path().to_ascii_lowercase();
     if host == "send-anywhere.com"
         || host.ends_with(".send-anywhere.com")
         || host == "sendanywhe.re"
@@ -40,7 +53,60 @@ pub fn is_one_shot_or_live_relay_host(uri: &Url) -> bool {
     {
         return true;
     }
-    uri.path().to_ascii_lowercase().contains("/web/v1/key/")
+    if (host.starts_with("takeout-download") && host.ends_with(".usercontent.google.com"))
+        || (host == "takeout.google.com" && path.contains("/takeout/download"))
+    {
+        return true;
+    }
+    path.contains("/web/v1/key/")
+}
+
+/// Extracts only core Google session auth cookies for fallback retries when a bloated browser
+/// `Cookie` header triggers HTTP 400 Bad Request on Google Front End.
+pub fn filter_google_auth_cookies(raw: &str) -> Option<String> {
+    const AUTH_NAMES: &[&str] = &[
+        "SID",
+        "HSID",
+        "SSID",
+        "APISID",
+        "SAPISID",
+        "OSID",
+        "NID",
+        "ACCOUNT_CHOOSER",
+        "__Secure-1PSID",
+        "__Secure-3PSID",
+        "__Secure-1PAPISID",
+        "__Secure-3PAPISID",
+        "__Secure-1PSIDTS",
+        "__Secure-3PSIDTS",
+        "__Secure-1PSIDCC",
+        "__Secure-3PSIDCC",
+        "__Secure-OSID",
+        "__Host-GAPS",
+        "LSID",
+    ];
+    let mut kept = Vec::new();
+    for part in raw.split(';') {
+        let trimmed = part.trim();
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if AUTH_NAMES
+            .iter()
+            .any(|allowed| key.eq_ignore_ascii_case(allowed))
+            && key.bytes().all(|b| (0x21..=0x7E).contains(&b))
+            && val.bytes().all(|b| (0x20..=0x7E).contains(&b))
+        {
+            kept.push(format!("{key}={val}"));
+        }
+    }
+    if kept.is_empty() {
+        None
+    } else {
+        Some(kept.join("; "))
+    }
 }
 
 pub struct HttpProtocolHandler {
@@ -63,7 +129,7 @@ impl HttpProtocolHandler {
             .no_brotli()
             .connect_timeout(Duration::from_secs(15))
             .read_timeout(read_timeout)
-            .user_agent("JustDownIt/1.0.0");
+            .user_agent(crate::protocols::mirror_pool::DEFAULT_BROWSER_USER_AGENT);
 
         if let Some(p) = proxy {
             if p.proxy_type != ProxyType::None && !p.host.trim().is_empty() && p.port > 0 {
@@ -199,7 +265,7 @@ impl HttpProtocolHandler {
             });
         }
 
-        let head_extra = [(header::CONNECTION, HeaderValue::from_static("close"))];
+        let head_extra: [(header::HeaderName, HeaderValue); 0] = [];
         let mut head_probe: Option<ProbeResult> = None;
         if let Ok(Ok((final_url, resp))) = tokio::time::timeout(
             PROBE_HEAD_TIMEOUT,
@@ -208,7 +274,42 @@ impl HttpProtocolHandler {
         .await
         {
             if resp.status().is_success() {
-                let probe = parse_probe_headers(&final_url, resp.headers(), false);
+                let mut probe = parse_probe_headers(&final_url, resp.headers(), false);
+                let has_cd = resp.headers().contains_key(header::CONTENT_DISPOSITION);
+                // Many CDNs (including Google Drive) omit Content-Disposition on HEAD and only emit it on GET.
+                if !has_cd && probe.suggested_filename.is_none() {
+                    let hint_extra = [(header::RANGE, HeaderValue::from_static("bytes=0-0"))];
+                    if let Ok(Ok((rfu, rresp))) = tokio::time::timeout(
+                        PROBE_HEAD_TIMEOUT,
+                        self.send_following_safe_redirects(
+                            Method::GET,
+                            probe.final_url.as_str(),
+                            headers,
+                            cookies,
+                            &hint_extra,
+                        ),
+                    )
+                    .await
+                    {
+                        if rresp.status().is_success() {
+                            let rp = parse_probe_headers(
+                                &rfu,
+                                rresp.headers(),
+                                rresp.status() == reqwest::StatusCode::PARTIAL_CONTENT,
+                            );
+                            if rp.suggested_filename.is_some() {
+                                probe.suggested_filename = rp.suggested_filename;
+                            }
+                            if rp.mime_type.is_some() {
+                                probe.mime_type = rp.mime_type;
+                            }
+                            if rp.supports_ranges {
+                                probe.supports_ranges = true;
+                            }
+                            probe.final_url = rp.final_url;
+                        }
+                    }
+                }
                 if probe.total_bytes.is_some() && probe.supports_ranges {
                     return Ok(probe);
                 }
@@ -216,10 +317,7 @@ impl HttpProtocolHandler {
             }
         }
 
-        let range_extra = [
-            (header::RANGE, HeaderValue::from_static("bytes=0-0")),
-            (header::CONNECTION, HeaderValue::from_static("close")),
-        ];
+        let range_extra = [(header::RANGE, HeaderValue::from_static("bytes=0-0"))];
         match tokio::time::timeout(
             PROBE_RANGE_TIMEOUT,
             self.send_following_safe_redirects(Method::GET, url, headers, cookies, &range_extra),
@@ -231,8 +329,26 @@ impl HttpProtocolHandler {
                     if let Some(fallback) = head_probe {
                         return Ok(fallback);
                     }
+                    // Strict CDNs (Google Drive Takeout, signed relays, anti-range proxies) often reject
+                    // `Range: bytes=0-0` with HTTP 400/405/416/501 while accepting a normal GET stream.
+                    let code = resp.status().as_u16();
+                    if matches!(code, 400 | 405 | 416 | 501) {
+                        return Ok(ProbeResult {
+                            total_bytes: None,
+                            supports_ranges: false,
+                            suggested_filename: final_url
+                                .path_segments()
+                                .and_then(|mut s| s.rfind(|seg| !seg.is_empty()))
+                                .map(sanitize_filename)
+                                .filter(|s| !s.is_empty()),
+                            etag: None,
+                            last_modified: None,
+                            mime_type: None,
+                            final_url: final_url.to_string(),
+                        });
+                    }
                     return Err(CoreError::Http {
-                        status: Some(resp.status().as_u16()),
+                        status: Some(code),
                         message: format!("probe returned HTTP {}", resp.status()),
                     });
                 }
@@ -448,6 +564,7 @@ impl HttpProtocolHandler {
         checkpoint_notify: &Notify,
     ) -> Result<()> {
         let mut retries = 0u32;
+        let mut rate_limit_retries = 0u32;
         // Keep per-worker buffered flush window strictly below half of MIN_STEAL_THRESHOLD so
         // work-stealing never splits inside unflushed bytes, and clamp every write to end_offset.
         let flush_limit = writer
@@ -472,6 +589,7 @@ impl HttpProtocolHandler {
                     Some(next) => {
                         lease = next;
                         retries = 0;
+                        rate_limit_retries = 0;
                         continue;
                     }
                     None => return Ok(()),
@@ -526,9 +644,45 @@ impl HttpProtocolHandler {
                 let cur_active = active_workers.load(Ordering::Acquire);
                 let new_cap = self.host_caps.record_rate_limit(host, cur_active);
                 target_workers.store(new_cap, Ordering::Release);
-                coordinator.release_to_pending(lease.chunk_index);
-                tokio::time::sleep(Duration::from_millis(120)).await;
-                return Ok(());
+
+                rate_limit_retries += 1;
+                if rate_limit_retries > MAX_RATE_LIMIT_RETRIES {
+                    coordinator.mark_failed(lease.chunk_index);
+                    return Err(CoreError::Http {
+                        status: Some(status.as_u16()),
+                        message: format!(
+                            "rate limited (HTTP {status}) after {MAX_RATE_LIMIT_RETRIES} retries"
+                        ),
+                    });
+                }
+
+                let retry_after_secs = resp
+                    .headers()
+                    .get(header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .map(|s| s.clamp(1, 15));
+                let backoff = match retry_after_secs {
+                    Some(s) => Duration::from_secs(s),
+                    None => Duration::from_millis(
+                        500u64
+                            .saturating_mul(1u64 << (rate_limit_retries - 1).min(5))
+                            .min(15_000),
+                    ),
+                };
+
+                // Shed excess workers down to `new_cap`; keep surviving worker(s) on this chunk
+                // so `rate_limit_retries` enforces a strict upper bound instead of spinning forever.
+                if cur_active > new_cap {
+                    coordinator.release_to_pending(lease.chunk_index);
+                    sleep_cancellable(backoff.min(Duration::from_secs(2)), cancel_flag).await;
+                    return Ok(());
+                }
+                if !sleep_cancellable(backoff, cancel_flag).await {
+                    coordinator.release_to_pending(lease.chunk_index);
+                    return Err(CoreError::Canceled);
+                }
+                continue;
             }
 
             if !status.is_success() {
@@ -752,15 +906,191 @@ impl HttpProtocolHandler {
         writer: &ZeroMergeFileWriter,
         limiter: &TokenBucketBandwidthLimiter,
         cancel_flag: &AtomicBool,
+        progress_counter: Option<&Arc<AtomicI64>>,
     ) -> Result<i64> {
-        let (_, resp) = self
-            .send_following_safe_redirects(Method::GET, url, headers, cookies, &[])
+        let out = self
+            .download_single_stream_detailed(
+                download_id,
+                url,
+                headers,
+                cookies,
+                writer,
+                limiter,
+                cancel_flag,
+                progress_counter,
+                None,
+            )
             .await?;
+        Ok(out.bytes_written)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn download_single_stream_detailed(
+        &self,
+        download_id: &str,
+        url: &str,
+        headers: &HashMap<String, String>,
+        cookies: Option<&str>,
+        writer: &ZeroMergeFileWriter,
+        limiter: &TokenBucketBandwidthLimiter,
+        cancel_flag: &AtomicBool,
+        progress_counter: Option<&Arc<AtomicI64>>,
+        total_bytes_counter: Option<&Arc<AtomicI64>>,
+    ) -> Result<SingleStreamOutcome> {
+        let mut last_err: Option<CoreError> = None;
+        let mut resp_pair: Option<(Url, reqwest::Response)> = None;
+
+        for attempt in 0..3u32 {
+            if cancel_flag.load(Ordering::Acquire) {
+                return Err(CoreError::Canceled);
+            }
+            match self
+                .send_following_safe_redirects(Method::GET, url, headers, cookies, &[])
+                .await
+            {
+                Ok((final_url, resp)) => {
+                    resp_pair = Some((final_url, resp));
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt < 2
+                        && !sleep_cancellable(
+                            Duration::from_millis(400 * u64::from(attempt + 1)),
+                            cancel_flag,
+                        )
+                        .await
+                    {
+                        return Err(CoreError::Canceled);
+                    }
+                }
+            }
+        }
+
+        let (mut final_url, mut resp) = match resp_pair {
+            Some(p) => p,
+            None => {
+                return Err(last_err.unwrap_or_else(|| CoreError::Http {
+                    status: None,
+                    message: "single-stream GET failed".into(),
+                }));
+            }
+        };
+
+        // Fallback 1: if server rejected forwarded headers with HTTP 400 (common on Google Takeout/CDN),
+        // retry once with empty forwarded headers (keeping sanitized cookies).
+        if resp.status() == reqwest::StatusCode::BAD_REQUEST && !headers.is_empty() {
+            crate::ActivityLog::record(
+                "WARN",
+                "HTTP",
+                &format!(
+                    "Single-stream HTTP 400 for {download_id}; retrying without forwarded headers"
+                ),
+            );
+            let empty_headers = HashMap::new();
+            if let Ok((fu, r)) = self
+                .send_following_safe_redirects(Method::GET, url, &empty_headers, cookies, &[])
+                .await
+            {
+                final_url = fu;
+                resp = r;
+            }
+        }
+
+        // Fallback 2: if still HTTP 400 and cookies were provided, retry with minimal Google auth
+        // cookies (for Google hosts) or without cookies (for non-Google hosts).
+        if resp.status() == reqwest::StatusCode::BAD_REQUEST {
+            if let Some(raw_ck) = cookies.filter(|s| !s.trim().is_empty()) {
+                let empty_headers = HashMap::new();
+                let is_google = final_url
+                    .host_str()
+                    .map(|h| {
+                        let l = h.to_ascii_lowercase();
+                        l.ends_with(".google.com") || l.ends_with(".googleusercontent.com")
+                    })
+                    .unwrap_or(false);
+                let minimal_cookie = if is_google {
+                    filter_google_auth_cookies(raw_ck)
+                } else {
+                    None
+                };
+                crate::ActivityLog::record(
+                    "WARN",
+                    "HTTP",
+                    &format!(
+                        "Single-stream still HTTP 400 for {download_id}; retrying with {} cookies",
+                        if minimal_cookie.is_some() {
+                            "minimal Google auth"
+                        } else {
+                            "no"
+                        }
+                    ),
+                );
+                if let Ok((fu, r)) = self
+                    .send_following_safe_redirects(
+                        Method::GET,
+                        url,
+                        &empty_headers,
+                        minimal_cookie.as_deref(),
+                        &[],
+                    )
+                    .await
+                {
+                    final_url = fu;
+                    resp = r;
+                }
+            }
+        }
+
         if !resp.status().is_success() {
+            let status = resp.status();
+            let snippet = resp
+                .text()
+                .await
+                .unwrap_or_default()
+                .chars()
+                .take(180)
+                .collect::<String>()
+                .replace(['\r', '\n'], " ");
+            crate::ActivityLog::record(
+                "ERROR",
+                "HTTP",
+                &format!(
+                    "Download {download_id} failed HTTP {status} at {final_url} (body: {snippet})"
+                ),
+            );
             return Err(CoreError::Http {
-                status: Some(resp.status().as_u16()),
-                message: format!("HTTP {}", resp.status()),
+                status: Some(status.as_u16()),
+                message: if snippet.trim().is_empty() {
+                    format!("HTTP {status}")
+                } else {
+                    format!("HTTP {status}: {}", snippet.trim())
+                },
             });
+        }
+
+        // Guard against silent redirect to Google Accounts login HTML page when expecting a file.
+        let parsed_meta = parse_probe_headers(&final_url, resp.headers(), false);
+        let final_host = final_url
+            .host_str()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if final_host == "accounts.google.com"
+            && parsed_meta
+                .mime_type
+                .as_deref()
+                .is_some_and(|m| m.to_ascii_lowercase().starts_with("text/html"))
+        {
+            return Err(CoreError::Http {
+                status: Some(401),
+                message: "Google session expired or redirected to login (accounts.google.com) — please restart the download from your browser.".into(),
+            });
+        }
+
+        if let (Some(total), Some(counter)) = (parsed_meta.total_bytes, total_bytes_counter) {
+            if total > 0 {
+                counter.store(total, Ordering::Release);
+            }
         }
 
         let mut offset = 0u64;
@@ -781,13 +1111,40 @@ impl HttpProtocolHandler {
                 offset += buf.len() as u64;
                 buf.clear();
             }
+            if let Some(counter) = progress_counter {
+                counter.store((offset + buf.len() as u64) as i64, Ordering::Release);
+            }
         }
         if !buf.is_empty() {
             writer.write_at(offset, &buf).await?;
             offset += buf.len() as u64;
+            if let Some(counter) = progress_counter {
+                counter.store(offset as i64, Ordering::Release);
+            }
         }
         writer.flush_all().await?;
-        Ok(offset as i64)
+        Ok(SingleStreamOutcome {
+            bytes_written: offset as i64,
+            total_bytes: parsed_meta.total_bytes,
+            suggested_filename: parsed_meta.suggested_filename,
+            mime_type: parsed_meta.mime_type,
+            final_url: final_url.to_string(),
+        })
+    }
+}
+
+async fn sleep_cancellable(duration: Duration, cancel_flag: &AtomicBool) -> bool {
+    let deadline = tokio::time::Instant::now() + duration;
+    loop {
+        if cancel_flag.load(Ordering::Acquire) {
+            return false;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return true;
+        }
+        let step = (deadline - now).min(Duration::from_millis(100));
+        tokio::time::sleep(step).await;
     }
 }
 

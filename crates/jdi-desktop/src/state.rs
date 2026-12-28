@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use iced::{window, Element, Size, Subscription, Task, Theme};
@@ -14,6 +15,9 @@ use jdi_core::media::converter::{
 };
 use jdi_core::media::parser::MediaInfo;
 use jdi_core::media::sponsorblock::SponsorBlockMode;
+use jdi_core::media::updater::{
+    ManagedToolId, ManagedToolInfo, ToolDownloadProgress, ToolTransferStage,
+};
 use jdi_core::models::{
     AuthType, CategoryRule, CategoryRuleType, ChunkSnapshot, CustomPostProcessRule, DownloadItem,
     DownloadLogEntry, DownloadPerformanceMode, DownloadProgressSnapshot, DownloadProtocol,
@@ -22,8 +26,14 @@ use jdi_core::models::{
 };
 use jdi_core::torrent::engine::{TorrentFileFilter, TorrentMetadata};
 use jdi_core::traits::{CategoryRuleRepository, DownloadRepository, QueueRepository};
-use jdi_core::updates::github_updater::AppUpdateInfo;
-use jdi_platform::browser_installer::BrowserAutoInstallResult;
+use jdi_core::updates::github_updater::{
+    AppUpdateInfo, UpdateDownloadProgress, UpdateTransferStage,
+};
+use jdi_core::ActivityLog;
+use jdi_platform::browser_installer::{
+    ensure_extension_directory_synchronized, BrowserAutoInstallResult, DetectedBrowserInfo,
+    DEFAULT_DETERMINISTIC_EXTENSION_ID,
+};
 use jdi_platform::paths::AppPaths;
 use jdi_web::ipc_contracts::{BrowserDownloadInterceptedEvent, BrowserMediaDownloadRequestedEvent};
 use tokio::sync::broadcast;
@@ -31,12 +41,51 @@ use tokio::sync::broadcast;
 use crate::backend::DesktopBackend;
 use crate::i18n::{Language, Localization};
 use crate::theme::importer::ExternalThemeImporter;
-use crate::theme::{AppearancePalette, AppearancePaletteBuilder, BUILT_IN_PRESETS};
+use crate::theme::{
+    set_active_font_family, with_alpha, AppearancePalette, AppearancePaletteBuilder, GlassMaterial,
+    BUILT_IN_PRESETS,
+};
 use crate::tray::{TrayAction, TrayController};
 use crate::views;
 
 const MAX_SPEED_SAMPLES: usize = 60;
 pub const LEGAL_NOTICE_VERSION: &str = "1.0";
+
+#[derive(Debug, Clone)]
+pub struct ModeToastState {
+    pub mode: DownloadPerformanceMode,
+    pub shown_at: std::time::Instant,
+    pub duration_ms: u32,
+}
+
+impl ModeToastState {
+    pub fn elapsed_ms(&self) -> f32 {
+        self.shown_at.elapsed().as_secs_f32() * 1000.0
+    }
+
+    pub fn is_expired(&self) -> bool {
+        self.elapsed_ms() >= self.duration_ms as f32
+    }
+
+    pub fn remaining_fraction(&self) -> f32 {
+        let total = (self.duration_ms as f32).max(500.0);
+        (1.0 - self.elapsed_ms() / total).clamp(0.0, 1.0)
+    }
+
+    /// Returns 0.0..1.0 animation intensity (ease-in first 220ms, steady, ease-out last 240ms).
+    pub fn visibility_t(&self) -> f32 {
+        let elapsed = self.elapsed_ms();
+        let total = (self.duration_ms as f32).max(500.0);
+        if elapsed < 220.0 {
+            crate::theme::ease_out_cubic(elapsed / 220.0)
+        } else if elapsed > total - 240.0 {
+            let rem = (total - elapsed).max(0.0);
+            crate::theme::ease_out_cubic(rem / 240.0)
+        } else {
+            1.0
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LegalDocTab {
@@ -69,11 +118,95 @@ pub enum WindowKind {
     QueueManager,
     CategoryRules,
     Settings,
+    AppUpdate,
     Donate,
     LegalNotice,
     PowerCountdown,
     MiniWidget,
     DropZone,
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolTransferUiState {
+    pub tool_id: ManagedToolId,
+    pub progress: ToolDownloadProgress,
+    pub speed_history: VecDeque<f64>,
+}
+
+impl ToolTransferUiState {
+    pub const MAX_SAMPLES: usize = 42;
+
+    pub fn new(tool_id: ManagedToolId, initial: ToolDownloadProgress) -> Self {
+        let mut speed_history = VecDeque::with_capacity(Self::MAX_SAMPLES);
+        speed_history.push_back(initial.speed_bps.max(0.0));
+        Self {
+            tool_id,
+            progress: initial,
+            speed_history,
+        }
+    }
+
+    pub fn update(&mut self, next: ToolDownloadProgress) {
+        self.progress = next;
+        if self.speed_history.len() >= Self::MAX_SAMPLES {
+            self.speed_history.pop_front();
+        }
+        self.speed_history
+            .push_back(self.progress.speed_bps.max(0.0));
+    }
+
+    pub fn speed_samples(&self) -> Vec<f64> {
+        self.speed_history.iter().copied().collect()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AppUpdateUiState {
+    pub stage: UpdateTransferStage,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub speed_bps: f64,
+    pub eta_seconds: Option<u64>,
+    pub status_message: String,
+    pub downloaded_path: Option<PathBuf>,
+    pub sha256_verified: bool,
+    pub logs: Vec<String>,
+}
+
+impl Default for AppUpdateUiState {
+    fn default() -> Self {
+        Self {
+            stage: UpdateTransferStage::Idle,
+            downloaded_bytes: 0,
+            total_bytes: 0,
+            speed_bps: 0.0,
+            eta_seconds: None,
+            status_message: String::new(),
+            downloaded_path: None,
+            sha256_verified: false,
+            logs: Vec::new(),
+        }
+    }
+}
+
+impl AppUpdateUiState {
+    pub fn progress_fraction(&self) -> f32 {
+        match self.stage {
+            UpdateTransferStage::Completed | UpdateTransferStage::VerifyingSha256 => 1.0,
+            _ if self.total_bytes > 0 => {
+                (self.downloaded_bytes as f64 / self.total_bytes as f64).clamp(0.0, 1.0) as f32
+            }
+            _ => 0.0,
+        }
+    }
+
+    pub fn push_log(&mut self, entry: impl Into<String>) {
+        self.logs.push(entry.into());
+        if self.logs.len() > 40 {
+            let excess = self.logs.len() - 40;
+            self.logs.drain(0..excess);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +216,7 @@ pub enum SidebarFilter {
     Paused,
     Completed,
     Failed,
+    Queued,
     Category(CategoryKind),
     MediaAll,
     TorrentAll,
@@ -145,6 +279,7 @@ pub struct SidebarCounts {
     pub paused: usize,
     pub completed: usize,
     pub failed: usize,
+    pub queued: usize,
     pub video: usize,
     pub audio: usize,
     pub documents: usize,
@@ -270,6 +405,10 @@ pub struct BrowserPopupForm {
     pub reported_size: i64,
     pub headers: HashMap<String, String>,
     pub cookies: Option<String>,
+    pub active_download_id: Option<String>,
+    pub starting: bool,
+    pub error: Option<String>,
+    pub speed_samples: VecDeque<f64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -356,6 +495,7 @@ pub enum Message {
     // Lifecycle & Window Management
     BackendReady(Box<std::result::Result<(Arc<DesktopBackend>, PortableSettings), String>>),
     Tick,
+    Noop,
     OpenWindow(WindowKind),
     WindowOpened(window::Id),
     WindowCloseRequested(window::Id),
@@ -365,12 +505,17 @@ pub enum Message {
     MaximizeWindow(window::Id),
     FileDropped(window::Id, PathBuf),
     QuitApp,
+    ShutdownComplete,
+    ClipboardPolled(Option<String>),
+    SettingsThemeFilePicked(Option<PathBuf>),
+    ToolStatusRefreshed(bool, bool),
 
     // Data refresh & live events
     DownloadsLoaded(Vec<DownloadItem>),
     QueuesLoaded(Vec<DownloadQueue>),
     RulesLoaded(Vec<CategoryRule>),
     LogsLoaded(String, Vec<DownloadLogEntry>),
+    ChunksLoaded(String, Vec<ChunkSnapshot>),
     ActionDone(std::result::Result<String, String>),
 
     // Main window filters, selection & toolbar actions
@@ -400,6 +545,7 @@ pub enum Message {
     VerifyDownloadHash(String),
     SetInspectorTab(InspectorTab),
     ToggleInspectorExpanded,
+    ToggleSegmentTray,
     ToggleCompactSegments,
     SetPerformanceMode(DownloadPerformanceMode),
 
@@ -475,7 +621,11 @@ pub enum Message {
     // Browser Popup
     BrowserPopupFilenameChanged(String),
     BrowserPopupSaveDirChanged(String),
+    BrowserPopupBrowseDir,
+    BrowserPopupCopyUrl,
     BrowserPopupAccept(bool),
+    BrowserPopupEnqueued(std::result::Result<(String, String), String>),
+    BrowserPopupMinimizeToMain,
     BrowserPopupDismiss,
 
     // Remote ZIP Picker
@@ -524,6 +674,24 @@ pub enum Message {
     SettingsSelectThemePreset(String),
     SettingsSetThemeMode(String),
     SettingsAccentChanged(String),
+    SettingsSurfaceColorChanged(String),
+    SettingsCardColorChanged(String),
+    SettingsProgressColorChanged(String),
+    SettingsClearCustomColor(u8),
+    SettingsSelectFont(String),
+    SettingsCustomFontChanged(String),
+    SettingsBaseFontSizeChanged(f32),
+    SettingsSidebarWidthChanged(f32),
+    SettingsNavWidthChanged(f32),
+    SettingsCardMaxWidthChanged(f32),
+    SettingsTabPaddingChanged(f32),
+    SettingsCardPaddingChanged(f32),
+    SettingsCardRadiusChanged(f32),
+    SettingsButtonRadiusChanged(f32),
+    SettingsSelectGlassMaterial(GlassMaterial),
+    SettingsWindowOpacityChanged(f32),
+    SettingsCardOpacityChanged(f32),
+    SettingsBackdropBlurChanged(i32),
     SettingsToggleGpu(bool),
     SettingsToggleMiniWidget(bool),
     SettingsToggleDropZone(bool),
@@ -533,6 +701,9 @@ pub enum Message {
     SettingsToggleMinimizeTray(bool),
     SettingsToggleAutostart(bool),
     SettingsToggleAutoUpdates(bool),
+    SettingsToggleAnimations(bool),
+    SettingsModeToastDurationChanged(String),
+    SettingsModeToastPreset(u32),
     SettingsDownloadDirChanged(String),
     SettingsBrowseDownloadDir,
     SettingsMaxConnChanged(String),
@@ -562,15 +733,48 @@ pub enum Message {
     SettingsExportTheme,
     SettingsResetAppearance,
     SettingsInstallBrowsers,
+    SettingsScanBrowsers,
+    SettingsBrowsersScanned(Vec<DetectedBrowserInfo>, String),
+    SettingsOpenExtensionFolder,
+    SettingsCopyExtensionPath,
+    SettingsCopyBrowserUrl(String),
+    SettingsExtensionIdChanged(String),
+    SettingsInstallBrowserWithId,
+    SettingsUninstallBrowsers,
+    SettingsExtMinSizeChanged(String),
+    SettingsExtMonitoredChanged(String),
+    SettingsExtIgnoredChanged(String),
     SettingsBrowsersInstalled(std::result::Result<BrowserAutoInstallResult, String>),
     SettingsCheckAppUpdate,
+    SettingsOpenUpdateDialog,
     AppUpdateChecked(std::result::Result<AppUpdateInfo, String>),
+    AppUpdateStartDownload,
+    AppUpdateCancelDownload,
+    AppUpdateDownloadFinished(std::result::Result<PathBuf, String>),
+    AppUpdateOpenDownloaded,
+    SettingsScanTools,
+    SettingsToolsScanned(Vec<ManagedToolInfo>),
+    SettingsToolDownload(ManagedToolId),
+    SettingsToolRepair(ManagedToolId),
+    SettingsToolDelete(ManagedToolId),
+    SettingsToolCancel(ManagedToolId),
+    SettingsToolDismissError(ManagedToolId),
+    SettingsToolOpFinished(ManagedToolId, std::result::Result<String, String>),
     SettingsUpdateYtDlp,
     SettingsUpdateFfmpeg,
     SettingsCheckpointWal,
+    SettingsToggleDetailedLog(bool),
+    SettingsRefreshActivityLog,
+    SettingsCopyActivityLog,
+    SettingsOpenLogsFolder,
+    SettingsClearActivityLog,
     SettingsSave,
 
-    // Power Countdown, Legal Notice & Links
+    // Power Countdown, Legal Notice, Donate, Animations & Links
+    AnimTick,
+    DismissModeToast,
+    DonateSelectTier(usize),
+    DonateCopyField(String),
     LegalSelectTab(LegalDocTab),
     OpenLegalDoc(LegalDocTab),
     LegalAccept,
@@ -605,6 +809,7 @@ pub struct JustDownItApp {
     pub queues: Vec<DownloadQueue>,
     pub category_rules: Vec<CategoryRule>,
     pub selected_logs: Vec<DownloadLogEntry>,
+    pub selected_stored_chunks: Vec<ChunkSnapshot>,
     pub aggregate_speed_bps: f64,
     pub active_count: usize,
     pub speed_history: VecDeque<f64>,
@@ -619,14 +824,34 @@ pub struct JustDownItApp {
     pub checked_ids: HashSet<String>,
     pub inspector_tab: InspectorTab,
     pub inspector_expanded: bool,
+    pub segment_tray_expanded: bool,
     pub status_banner: Option<String>,
     pub update_info: Option<AppUpdateInfo>,
+    pub app_update_ui: AppUpdateUiState,
+    pub update_progress_shared: Option<Arc<Mutex<UpdateDownloadProgress>>>,
+    pub update_cancel_flag: Option<Arc<AtomicBool>>,
     pub browser_install_summary: String,
+    pub detected_browsers: Vec<DetectedBrowserInfo>,
+    pub extension_staged_dir: String,
+    pub browser_extension_id_input: String,
+    pub managed_tools: Vec<ManagedToolInfo>,
+    pub tools_scanning: bool,
+    pub tool_busy: HashMap<ManagedToolId, String>,
+    pub active_tool_transfers: HashMap<ManagedToolId, ToolTransferUiState>,
+    pub tool_progress_shared: HashMap<ManagedToolId, Arc<Mutex<ToolDownloadProgress>>>,
+    pub tool_cancel_flags: HashMap<ManagedToolId, Arc<AtomicBool>>,
+    pub tool_errors: HashMap<ManagedToolId, String>,
+    pub activity_log_preview: String,
 
     // Clipboard monitor state
     pub tick_counter: u64,
     pub last_clipboard_text: String,
-    pub clipboard: Option<arboard::Clipboard>,
+    pub clipboard_poll_in_flight: bool,
+    pub downloads_reload_in_flight: bool,
+    pub logs_reload_in_flight: bool,
+    pub quitting: bool,
+    pub yt_dlp_installed: bool,
+    pub ffmpeg_installed: bool,
 
     // Raw text buffers for numeric Settings inputs (allows clearing/backspacing cleanly)
     pub draft_max_conn_text: String,
@@ -634,6 +859,25 @@ pub struct JustDownItApp {
     pub draft_global_limit_text: String,
     pub draft_ram_cap_text: String,
     pub draft_remote_port_text: String,
+    pub draft_mode_toast_secs_text: String,
+    pub draft_ext_min_size_text: String,
+
+    // Smooth 60 FPS animation & floating Mode Switch Toast state
+    pub mode_toast: Option<ModeToastState>,
+    pub prev_performance_mode: DownloadPerformanceMode,
+    pub mode_anim_start: Option<std::time::Instant>,
+    pub last_anim_tick: Option<std::time::Instant>,
+    pub inspector_anim_height: f32,
+    pub categories_anim_t: f32,
+    pub segment_tray_anim_t: f32,
+    pub sidebar_view_anim_t: f32,
+    pub tab_transition_t: f32,
+    pub window_open_anim_t: f32,
+    pub tool_drawer_anim_t: HashMap<ManagedToolId, f32>,
+
+    // Donate window state (5 VietQR tiers)
+    pub donate_selected_tier: usize,
+    pub donate_copied_feedback: Option<String>,
 
     // Draft fields for Domain-Scoped Custom Post-Processing Rules (v0.3.1)
     pub pp_rule_draft_name: String,
@@ -661,9 +905,11 @@ pub struct JustDownItApp {
 impl JustDownItApp {
     pub fn new(boot: BootConfig) -> (Self, Task<Message>) {
         let settings = boot.initial_settings.clone();
+        set_active_font_family(&settings.font_family_name);
         let loc = Localization::new(&settings.language);
+        crate::theme::set_active_language(loc.effective());
         let palette = AppearancePaletteBuilder::from_settings(&settings);
-        let tray = TrayController::try_create();
+        let tray = TrayController::try_create(&loc, settings.performance_mode);
 
         let mut app = Self {
             boot: boot.clone(),
@@ -683,11 +929,12 @@ impl JustDownItApp {
             queues: Vec::new(),
             category_rules: Vec::new(),
             selected_logs: Vec::new(),
+            selected_stored_chunks: Vec::new(),
             aggregate_speed_bps: 0.0,
             active_count: 0,
             speed_history: VecDeque::from(vec![0.0; MAX_SPEED_SAMPLES]),
             sidebar_filter: SidebarFilter::All,
-            categories_expanded: true,
+            categories_expanded: false,
             queue_filter_id: String::new(),
             search_query: String::new(),
             bulk_mode: false,
@@ -695,17 +942,60 @@ impl JustDownItApp {
             checked_ids: HashSet::new(),
             inspector_tab: InspectorTab::Overview,
             inspector_expanded: true,
+            segment_tray_expanded: true,
             status_banner: None,
             update_info: None,
+            app_update_ui: AppUpdateUiState::default(),
+            update_progress_shared: None,
+            update_cancel_flag: None,
             browser_install_summary: String::new(),
+            detected_browsers: Vec::new(),
+            extension_staged_dir: boot
+                .paths
+                .base_dir()
+                .join("extension")
+                .to_string_lossy()
+                .into_owned(),
+            browser_extension_id_input: DEFAULT_DETERMINISTIC_EXTENSION_ID.to_string(),
+            managed_tools: Vec::new(),
+            tools_scanning: false,
+            tool_busy: HashMap::new(),
+            active_tool_transfers: HashMap::new(),
+            tool_progress_shared: HashMap::new(),
+            tool_cancel_flags: HashMap::new(),
+            tool_errors: HashMap::new(),
+            activity_log_preview: ActivityLog::snapshot(240),
             tick_counter: 0,
             last_clipboard_text: String::new(),
-            clipboard: arboard::Clipboard::new().ok(),
+            clipboard_poll_in_flight: false,
+            downloads_reload_in_flight: false,
+            logs_reload_in_flight: false,
+            quitting: false,
+            yt_dlp_installed: boot.paths.yt_dlp_path().is_file(),
+            ffmpeg_installed: boot.paths.ffmpeg_path().is_file(),
             draft_max_conn_text: settings.default_max_connections.to_string(),
             draft_max_concurrent_text: settings.max_concurrent_downloads.to_string(),
             draft_global_limit_text: (settings.global_speed_limit_bps / 1024).to_string(),
             draft_ram_cap_text: settings.max_write_buffer_ram_mb.to_string(),
             draft_remote_port_text: settings.remote_web_api_port.to_string(),
+            draft_mode_toast_secs_text: format!(
+                "{:.1}",
+                settings.mode_toast_duration_ms as f64 / 1000.0
+            ),
+            draft_ext_min_size_text: settings.extension_intercept_min_size_mb.to_string(),
+            mode_toast: None,
+            prev_performance_mode: settings.performance_mode,
+            mode_anim_start: None,
+            last_anim_tick: None,
+            inspector_anim_height: 152.0,
+            categories_anim_t: 0.0,
+            segment_tray_anim_t: 1.0,
+            sidebar_view_anim_t: 1.0,
+            tab_transition_t: 1.0,
+            window_open_anim_t: 1.0,
+            tool_drawer_anim_t: HashMap::new(),
+            donate_selected_tier: 0,
+            donate_copied_feedback: None,
             pp_rule_draft_name: String::new(),
             pp_rule_draft_domain: String::new(),
             pp_rule_draft_exts: ".webm,.mkv".to_string(),
@@ -758,7 +1048,7 @@ impl JustDownItApp {
 
         let mut tasks = Vec::new();
 
-        if !boot.start_minimized {
+        if !boot.start_minimized || app.tray.is_none() {
             tasks.push(app.open_or_focus_window(WindowKind::Main));
             if settings.accepted_legal_notice_version != LEGAL_NOTICE_VERSION {
                 tasks.push(app.open_or_focus_window(WindowKind::LegalNotice));
@@ -788,6 +1078,7 @@ impl JustDownItApp {
 
     /// Headless constructor used by unit/integration tests (no OS window or tray spawned).
     pub fn new_headless(settings: PortableSettings) -> Self {
+        set_active_font_family(&settings.font_family_name);
         let loc = Localization::new(&settings.language);
         let palette = AppearancePaletteBuilder::from_settings(&settings);
         let boot = BootConfig {
@@ -801,6 +1092,16 @@ impl JustDownItApp {
         let draft_global_limit_text = (settings.global_speed_limit_bps / 1024).to_string();
         let draft_ram_cap_text = settings.max_write_buffer_ram_mb.to_string();
         let draft_remote_port_text = settings.remote_web_api_port.to_string();
+        let draft_mode_toast_secs_text =
+            format!("{:.1}", settings.mode_toast_duration_ms as f64 / 1000.0);
+        let draft_ext_min_size_text = settings.extension_intercept_min_size_mb.to_string();
+        let init_perf_mode = settings.performance_mode;
+        let default_ext_dir = boot
+            .paths
+            .base_dir()
+            .join("extension")
+            .to_string_lossy()
+            .into_owned();
         Self {
             boot,
             backend: None,
@@ -819,11 +1120,12 @@ impl JustDownItApp {
             queues: Vec::new(),
             category_rules: Vec::new(),
             selected_logs: Vec::new(),
+            selected_stored_chunks: Vec::new(),
             aggregate_speed_bps: 0.0,
             active_count: 0,
             speed_history: VecDeque::from(vec![0.0; MAX_SPEED_SAMPLES]),
             sidebar_filter: SidebarFilter::All,
-            categories_expanded: true,
+            categories_expanded: false,
             queue_filter_id: String::new(),
             search_query: String::new(),
             bulk_mode: false,
@@ -831,17 +1133,52 @@ impl JustDownItApp {
             checked_ids: HashSet::new(),
             inspector_tab: InspectorTab::Overview,
             inspector_expanded: true,
+            segment_tray_expanded: true,
             status_banner: None,
             update_info: None,
+            app_update_ui: AppUpdateUiState::default(),
+            update_progress_shared: None,
+            update_cancel_flag: None,
             browser_install_summary: String::new(),
+            detected_browsers: Vec::new(),
+            extension_staged_dir: default_ext_dir,
+            browser_extension_id_input: DEFAULT_DETERMINISTIC_EXTENSION_ID.to_string(),
+            managed_tools: Vec::new(),
+            tools_scanning: false,
+            tool_busy: HashMap::new(),
+            active_tool_transfers: HashMap::new(),
+            tool_progress_shared: HashMap::new(),
+            tool_cancel_flags: HashMap::new(),
+            tool_errors: HashMap::new(),
+            activity_log_preview: ActivityLog::snapshot(240),
             tick_counter: 0,
             last_clipboard_text: String::new(),
-            clipboard: None,
+            clipboard_poll_in_flight: false,
+            downloads_reload_in_flight: false,
+            logs_reload_in_flight: false,
+            quitting: false,
+            yt_dlp_installed: false,
+            ffmpeg_installed: false,
             draft_max_conn_text,
             draft_max_concurrent_text,
             draft_global_limit_text,
             draft_ram_cap_text,
             draft_remote_port_text,
+            draft_mode_toast_secs_text,
+            draft_ext_min_size_text,
+            mode_toast: None,
+            prev_performance_mode: init_perf_mode,
+            mode_anim_start: None,
+            last_anim_tick: None,
+            inspector_anim_height: 152.0,
+            categories_anim_t: 0.0,
+            segment_tray_anim_t: 1.0,
+            sidebar_view_anim_t: 1.0,
+            tab_transition_t: 1.0,
+            window_open_anim_t: 1.0,
+            tool_drawer_anim_t: HashMap::new(),
+            donate_selected_tier: 0,
+            donate_copied_feedback: None,
             pp_rule_draft_name: String::new(),
             pp_rule_draft_domain: String::new(),
             pp_rule_draft_exts: ".webm,.mkv".to_string(),
@@ -881,7 +1218,8 @@ impl JustDownItApp {
                 | DownloadStatus::Probing
                 | DownloadStatus::Verifying
                 | DownloadStatus::PostProcessing => c.active += 1,
-                DownloadStatus::Paused | DownloadStatus::Queued => c.paused += 1,
+                DownloadStatus::Paused => c.paused += 1,
+                DownloadStatus::Queued => c.queued += 1,
                 DownloadStatus::Completed => c.completed += 1,
                 DownloadStatus::Failed | DownloadStatus::Canceled => c.failed += 1,
                 DownloadStatus::Seeding => c.torrent_seeding += 1,
@@ -921,9 +1259,8 @@ impl JustDownItApp {
                             | DownloadStatus::Verifying
                             | DownloadStatus::PostProcessing
                     ),
-                    SidebarFilter::Paused => {
-                        matches!(d.status, DownloadStatus::Paused | DownloadStatus::Queued)
-                    }
+                    SidebarFilter::Paused => d.status == DownloadStatus::Paused,
+                    SidebarFilter::Queued => d.status == DownloadStatus::Queued,
                     SidebarFilter::Completed => d.status == DownloadStatus::Completed,
                     SidebarFilter::Failed => {
                         matches!(d.status, DownloadStatus::Failed | DownloadStatus::Canceled)
@@ -955,11 +1292,16 @@ impl JustDownItApp {
     }
 
     pub fn selected_chunks(&self) -> Vec<ChunkSnapshot> {
-        self.selected_download_id
+        if let Some(live) = self
+            .selected_download_id
             .as_deref()
             .and_then(|id| self.live_snapshots.get(id))
             .map(|s| s.chunks.clone())
-            .unwrap_or_default()
+            .filter(|c| !c.is_empty())
+        {
+            return live;
+        }
+        self.selected_stored_chunks.clone()
     }
 
     pub fn title(&self, window_id: window::Id) -> String {
@@ -981,6 +1323,7 @@ impl JustDownItApp {
             Some(WindowKind::QueueManager) => self.loc.tr("Dialog_Queues_Title").to_string(),
             Some(WindowKind::CategoryRules) => self.loc.tr("Dialog_Rules_Title").to_string(),
             Some(WindowKind::Settings) => self.loc.tr("Settings_Title").to_string(),
+            Some(WindowKind::AppUpdate) => self.loc.tr("Dialog_AppUpdate_Title").to_string(),
             Some(WindowKind::Donate) => self.loc.tr("Dialog_Donate_Title").to_string(),
             Some(WindowKind::LegalNotice) => {
                 "JustDownIt V2 — Legal Notice & Apache-2.0 License".to_string()
@@ -996,9 +1339,95 @@ impl JustDownItApp {
         self.palette.to_iced_theme()
     }
 
+    pub fn style(&self, _theme: &Theme) -> iced::daemon::Appearance {
+        iced::daemon::Appearance {
+            background_color: with_alpha(self.palette.window_surface, 1.0),
+            text_color: self.palette.text_primary,
+        }
+    }
+
+    pub fn has_active_animation(&self) -> bool {
+        if self.quitting {
+            return false;
+        }
+        if self.mode_toast.is_some() {
+            return true;
+        }
+        if !self.settings.enable_animations {
+            return false;
+        }
+        let target_insp = if self.inspector_expanded { 152.0 } else { 0.0 };
+        let insp_moving = (self.inspector_anim_height - target_insp).abs() > 1.0;
+        let target_cat = if self.categories_expanded { 1.0 } else { 0.0 };
+        let cat_moving = (self.categories_anim_t - target_cat).abs() > 0.015;
+        let target_seg = if self.segment_tray_expanded { 1.0 } else { 0.0 };
+        let seg_moving = (self.segment_tray_anim_t - target_seg).abs() > 0.015;
+        let tool_drawer_moving = self.tool_drawer_anim_t.values().any(|&v| v < 0.985);
+        let mode_moving = self
+            .mode_anim_start
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(650));
+        insp_moving
+            || cat_moving
+            || seg_moving
+            || tool_drawer_moving
+            || mode_moving
+            || self.sidebar_view_anim_t < 0.985
+            || self.tab_transition_t < 0.985
+            || self.window_open_anim_t < 0.985
+    }
+
+    fn needs_fast_telemetry_tick(&self) -> bool {
+        self.active_count > 0
+            || self.update_progress_shared.is_some()
+            || !self.tool_progress_shared.is_empty()
+            || self.power_countdown.is_some()
+            || self
+                .browser_popup
+                .as_ref()
+                .is_some_and(|bp| bp.active_download_id.is_some())
+    }
+
+    pub fn mode_anim_progress(&self) -> f32 {
+        if !self.settings.enable_animations {
+            return 1.0;
+        }
+        match self.mode_anim_start {
+            Some(start) => {
+                let t = (start.elapsed().as_secs_f32() / 0.36).clamp(0.0, 1.0);
+                crate::theme::ease_out_cubic(t)
+            }
+            None => 1.0,
+        }
+    }
+
+    pub fn mode_pulse_intensity(&self) -> f32 {
+        if !self.settings.enable_animations {
+            return 0.0;
+        }
+        match self.mode_anim_start {
+            Some(start) => {
+                let secs = start.elapsed().as_secs_f32();
+                if secs > 0.75 {
+                    0.0
+                } else {
+                    let decay = (1.0 - secs / 0.75).clamp(0.0, 1.0);
+                    ((secs * std::f32::consts::TAU * 2.2).sin() * 0.5 + 0.5) * decay
+                }
+            }
+            None => 0.0,
+        }
+    }
+
     pub fn subscription(&self) -> Subscription<Message> {
-        Subscription::batch([
-            iced::time::every(Duration::from_millis(250)).map(|_| Message::Tick),
+        // Adaptive telemetry tick: 250ms while transfers/updates are active, 600ms when idle
+        // so tiny-skia CPU rendering never burns cycles or starves click events at rest.
+        let tick_ms = if self.needs_fast_telemetry_tick() {
+            250
+        } else {
+            600
+        };
+        let mut subs = vec![
+            iced::time::every(Duration::from_millis(tick_ms)).map(|_| Message::Tick),
             window::close_requests().map(Message::WindowCloseRequested),
             window::close_events().map(Message::WindowClosed),
             iced::event::listen_with(|event, _status, id| match event {
@@ -1007,7 +1436,18 @@ impl JustDownItApp {
                 }
                 _ => None,
             }),
-        ])
+        ];
+        if self.has_active_animation() {
+            // Renderer-aware animation cadence: 33ms (~30 FPS) on CPU tiny-skia keeps the winit
+            // event loop completely responsive to clicks; 16ms (60 FPS) when GPU wgpu is enabled.
+            let anim_ms = if self.settings.enable_gpu_acceleration {
+                16
+            } else {
+                33
+            };
+            subs.push(iced::time::every(Duration::from_millis(anim_ms)).map(|_| Message::AnimTick));
+        }
+        Subscription::batch(subs)
     }
 
     pub fn view(&self, window_id: window::Id) -> Element<'_, Message> {
@@ -1021,41 +1461,61 @@ impl JustDownItApp {
 
     fn open_or_focus_window(&mut self, kind: WindowKind) -> Task<Message> {
         if let Some((&existing_id, _)) = self.windows.iter().find(|(_, k)| **k == kind) {
-            return window::gain_focus(existing_id);
+            jdi_platform::os_integration::bring_process_windows_to_front();
+            return Task::batch([
+                window::minimize(existing_id, false),
+                window::gain_focus(existing_id),
+            ]);
         }
 
         let (size, level, resizable) = match kind {
-            WindowKind::Main => (Size::new(1220.0, 760.0), window::Level::Normal, true),
-            WindowKind::Settings => (Size::new(1040.0, 720.0), window::Level::Normal, true),
-            WindowKind::AddDownload => (Size::new(640.0, 560.0), window::Level::Normal, true),
-            WindowKind::BatchDownload => (Size::new(660.0, 520.0), window::Level::Normal, true),
-            WindowKind::MediaDownload => (Size::new(680.0, 560.0), window::Level::Normal, true),
-            WindowKind::MediaConverter => (Size::new(640.0, 480.0), window::Level::Normal, true),
-            WindowKind::TorrentSelection => (Size::new(720.0, 580.0), window::Level::Normal, true),
+            WindowKind::Main => (Size::new(1280.0, 780.0), window::Level::Normal, true),
+            WindowKind::Settings => (Size::new(1080.0, 740.0), window::Level::Normal, true),
+            WindowKind::AddDownload => (Size::new(660.0, 580.0), window::Level::Normal, true),
+            WindowKind::BatchDownload => (Size::new(680.0, 540.0), window::Level::Normal, true),
+            WindowKind::MediaDownload => (Size::new(700.0, 580.0), window::Level::Normal, true),
+            WindowKind::MediaConverter => (Size::new(720.0, 540.0), window::Level::Normal, true),
+            WindowKind::TorrentSelection => (Size::new(740.0, 600.0), window::Level::Normal, true),
             WindowKind::BrowserDownloadPopup => {
-                (Size::new(540.0, 340.0), window::Level::AlwaysOnTop, false)
+                (Size::new(620.0, 430.0), window::Level::AlwaysOnTop, true)
             }
-            WindowKind::RemoteZipPicker => (Size::new(680.0, 520.0), window::Level::Normal, true),
+            WindowKind::RemoteZipPicker => (Size::new(700.0, 540.0), window::Level::Normal, true),
             WindowKind::RefreshAddress(_) => {
-                (Size::new(560.0, 340.0), window::Level::Normal, false)
+                (Size::new(580.0, 350.0), window::Level::Normal, false)
             }
-            WindowKind::TaskDetails(_) => (Size::new(760.0, 580.0), window::Level::Normal, true),
-            WindowKind::QueueManager => (Size::new(720.0, 540.0), window::Level::Normal, true),
-            WindowKind::CategoryRules => (Size::new(760.0, 580.0), window::Level::Normal, true),
-            WindowKind::Donate => (Size::new(520.0, 380.0), window::Level::Normal, false),
-            WindowKind::LegalNotice => (Size::new(720.0, 580.0), window::Level::AlwaysOnTop, true),
+            WindowKind::TaskDetails(_) => (Size::new(780.0, 560.0), window::Level::Normal, true),
+            WindowKind::QueueManager => (Size::new(740.0, 560.0), window::Level::Normal, true),
+            WindowKind::CategoryRules => (Size::new(780.0, 600.0), window::Level::Normal, true),
+            WindowKind::AppUpdate => (Size::new(700.0, 580.0), window::Level::Normal, true),
+            WindowKind::Donate => (Size::new(710.0, 645.0), window::Level::Normal, false),
+            WindowKind::LegalNotice => (Size::new(760.0, 600.0), window::Level::AlwaysOnTop, true),
             WindowKind::PowerCountdown => {
-                (Size::new(460.0, 260.0), window::Level::AlwaysOnTop, false)
+                (Size::new(480.0, 270.0), window::Level::AlwaysOnTop, false)
             }
-            WindowKind::MiniWidget => (Size::new(260.0, 96.0), window::Level::AlwaysOnTop, false),
-            WindowKind::DropZone => (Size::new(210.0, 150.0), window::Level::AlwaysOnTop, false),
+            WindowKind::MiniWidget => (Size::new(308.0, 134.0), window::Level::AlwaysOnTop, false),
+            WindowKind::DropZone => (Size::new(220.0, 156.0), window::Level::AlwaysOnTop, false),
         };
+
+        let min_size = match kind {
+            WindowKind::Main => Some(Size::new(1120.0, 660.0)),
+            WindowKind::Settings => Some(Size::new(940.0, 640.0)),
+            _ => None,
+        };
+
+        if self.settings.enable_animations {
+            self.window_open_anim_t = 0.0;
+            self.last_anim_tick = Some(std::time::Instant::now());
+        }
 
         let (id, open_task) = window::open(window::Settings {
             size,
+            min_size,
+            icon: crate::widgets::brand::app_window_icon(),
             decorations: false,
+            transparent: false,
             resizable,
             level,
+            exit_on_close_request: false,
             ..Default::default()
         });
         self.windows.insert(id, kind);
@@ -1072,8 +1532,32 @@ impl JustDownItApp {
     }
 
     fn refresh_palette_and_loc(&mut self) {
+        set_active_font_family(&self.settings.font_family_name);
         self.loc = Localization::new(&self.settings.language);
+        crate::theme::set_active_language(self.loc.effective());
         self.palette = AppearancePaletteBuilder::from_settings(&self.settings);
+        jdi_platform::os_integration::apply_win32_window_glass(
+            self.settings.window_opacity as f32,
+            &self.settings.window_backdrop,
+            self.palette.is_dark,
+            self.settings.backdrop_blur_strength,
+            self.palette.chrome_style.uses_sharp_window_corners(),
+        );
+        if let Some(t) = &self.tray {
+            t.sync(&self.loc, self.settings.performance_mode);
+        }
+    }
+
+    fn apply_draft_appearance_preview(&mut self) {
+        set_active_font_family(&self.draft_settings.font_family_name);
+        self.palette = AppearancePaletteBuilder::from_settings(&self.draft_settings);
+        jdi_platform::os_integration::apply_win32_window_glass(
+            self.draft_settings.window_opacity as f32,
+            &self.draft_settings.window_backdrop,
+            self.palette.is_dark,
+            self.draft_settings.backdrop_blur_strength,
+            self.palette.chrome_style.uses_sharp_window_corners(),
+        );
     }
 
     pub fn sync_draft_text_fields(&mut self) {
@@ -1083,12 +1567,24 @@ impl JustDownItApp {
             (self.draft_settings.global_speed_limit_bps / 1024).to_string();
         self.draft_ram_cap_text = self.draft_settings.max_write_buffer_ram_mb.to_string();
         self.draft_remote_port_text = self.draft_settings.remote_web_api_port.to_string();
+        self.draft_mode_toast_secs_text = format!(
+            "{:.1}",
+            self.draft_settings.mode_toast_duration_ms as f64 / 1000.0
+        );
+        self.draft_ext_min_size_text = self
+            .draft_settings
+            .extension_intercept_min_size_mb
+            .to_string();
     }
 
-    fn reload_downloads_task(&self) -> Task<Message> {
+    fn reload_downloads_task(&mut self) -> Task<Message> {
+        if self.downloads_reload_in_flight {
+            return Task::none();
+        }
         let Some(b) = self.backend.clone() else {
             return Task::none();
         };
+        self.downloads_reload_in_flight = true;
         Task::perform(
             async move { b.load_downloads().await },
             Message::DownloadsLoaded,
@@ -1113,11 +1609,36 @@ impl JustDownItApp {
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::BackendReady(res) => match *res {
-                Ok((backend, loaded_settings)) => {
+                Ok((backend, mut loaded_settings)) => {
+                    // Preserve legal acceptance if the user already clicked Accept while BackendReady was in flight.
+                    let accepted_during_boot = self.settings.accepted_legal_notice_version
+                        == LEGAL_NOTICE_VERSION
+                        && loaded_settings.accepted_legal_notice_version != LEGAL_NOTICE_VERSION;
+                    if accepted_during_boot {
+                        loaded_settings.accepted_legal_notice_version =
+                            LEGAL_NOTICE_VERSION.to_string();
+                    }
                     self.settings = loaded_settings.clone();
                     self.draft_settings = loaded_settings.clone();
                     self.sync_draft_text_fields();
                     self.refresh_palette_and_loc();
+                    let sink = loaded_settings
+                        .enable_detailed_activity_log
+                        .then(|| self.boot.paths.base_dir().join("logs").join("activity.log"));
+                    ActivityLog::set_file_sink(sink);
+                    ActivityLog::record(
+                        "INFO",
+                        "App",
+                        &format!(
+                            "Backend ready (portable={}, detailed_log={}, gpu={})",
+                            self.boot.paths.is_portable_mode(),
+                            loaded_settings.enable_detailed_activity_log,
+                            loaded_settings.enable_gpu_acceleration
+                        ),
+                    );
+                    self.activity_log_preview = ActivityLog::snapshot(240);
+                    self.yt_dlp_installed = backend.tool_updater.yt_dlp_status().is_installed;
+                    self.ffmpeg_installed = backend.tool_updater.ffmpeg_status().is_installed;
                     self.browser_dl_rx = Some(backend.ipc_bridge.subscribe_download_intercepted());
                     self.browser_media_rx =
                         Some(backend.ipc_bridge.subscribe_media_download_requested());
@@ -1126,13 +1647,7 @@ impl JustDownItApp {
                     self.backend = Some(Arc::clone(&backend));
 
                     let mut tasks = vec![
-                        Task::perform(
-                            {
-                                let b = Arc::clone(&backend);
-                                async move { b.load_downloads().await }
-                            },
-                            Message::DownloadsLoaded,
-                        ),
+                        self.reload_downloads_task(),
                         Task::perform(
                             {
                                 let b = Arc::clone(&backend);
@@ -1148,6 +1663,17 @@ impl JustDownItApp {
                             Message::RulesLoaded,
                         ),
                     ];
+
+                    if accepted_during_boot {
+                        let b = Arc::clone(&backend);
+                        let s = loaded_settings.clone();
+                        tasks.push(Task::perform(
+                            async move {
+                                let _ = b.settings_store.save(&s).await;
+                            },
+                            |_| Message::Noop,
+                        ));
+                    }
 
                     if loaded_settings.accepted_legal_notice_version != LEGAL_NOTICE_VERSION
                         && !self.boot.start_minimized
@@ -1211,6 +1737,7 @@ impl JustDownItApp {
                 }
             },
 
+            Message::Noop => Task::none(),
             Message::Tick => {
                 self.tick_counter = self.tick_counter.wrapping_add(1);
                 let mut tasks = Vec::new();
@@ -1219,34 +1746,94 @@ impl JustDownItApp {
                 if let Some(b) = &self.backend {
                     let items = b.engine.active_snapshots();
                     let aggregate: f64 = items.iter().map(|s| s.speed_bytes_per_second).sum();
+                    let prev_active = self.active_count;
                     self.aggregate_speed_bps = aggregate;
                     self.active_count = items.len();
-                    b.eco_power.set_active_download_count(self.active_count);
-                    self.speed_history.pop_front();
-                    self.speed_history.push_back(aggregate);
-                    self.live_snapshots.clear();
-                    for item in items {
-                        self.live_snapshots.insert(item.download_id.clone(), item);
+                    if self.active_count != prev_active {
+                        b.eco_power.set_active_download_count(self.active_count);
                     }
-
-                    // Reload DB rows every ~1s when active or every ~3s when idle
-                    if (self.active_count > 0 && self.tick_counter.is_multiple_of(4))
-                        || self.tick_counter.is_multiple_of(12)
-                    {
-                        tasks.push(self.reload_downloads_task());
-                        if let Some(sel_id) = self.selected_download_id.clone() {
-                            if self.inspector_tab == InspectorTab::Logs {
-                                let bc = Arc::clone(b);
-                                tasks.push(Task::perform(
-                                    async move {
-                                        let logs = bc.load_logs(&sel_id).await;
-                                        (sel_id, logs)
-                                    },
-                                    |(id, logs)| Message::LogsLoaded(id, logs),
-                                ));
-                            }
+                    let has_nonzero_history = self.speed_history.iter().any(|&v| v > 0.0);
+                    if aggregate > 0.0 || has_nonzero_history {
+                        self.speed_history.pop_front();
+                        self.speed_history.push_back(aggregate);
+                    }
+                    if !items.is_empty() || !self.live_snapshots.is_empty() {
+                        self.live_snapshots.clear();
+                        for item in items {
+                            self.live_snapshots.insert(item.download_id.clone(), item);
                         }
                     }
+
+                    // Keep Browser Download Popup's per-task speed sparkline live even when Main is closed/hidden
+                    if let Some(bp) = &mut self.browser_popup {
+                        if let Some(dl_id) = &bp.active_download_id {
+                            let task_speed = self
+                                .live_snapshots
+                                .get(dl_id)
+                                .map(|s| s.speed_bytes_per_second)
+                                .unwrap_or(0.0);
+                            if bp.speed_samples.len() >= 42 {
+                                bp.speed_samples.pop_front();
+                            }
+                            bp.speed_samples.push_back(task_speed);
+                        }
+                    }
+
+                    // Reload DB rows every ~1s when active or every ~10s when idle (in-flight guarded)
+                    if (self.active_count > 0 && self.tick_counter.is_multiple_of(4))
+                        || self.tick_counter.is_multiple_of(16)
+                    {
+                        let bc_opt = self.backend.clone();
+                        let sel_logs_id = if self.inspector_tab == InspectorTab::Logs
+                            && !self.logs_reload_in_flight
+                        {
+                            self.selected_download_id.clone()
+                        } else {
+                            None
+                        };
+                        tasks.push(self.reload_downloads_task());
+                        if let (Some(bc), Some(sel_id)) = (bc_opt, sel_logs_id) {
+                            self.logs_reload_in_flight = true;
+                            tasks.push(Task::perform(
+                                async move {
+                                    let logs = bc.load_logs(&sel_id).await;
+                                    (sel_id, logs)
+                                },
+                                |(id, logs)| Message::LogsLoaded(id, logs),
+                            ));
+                        }
+                    }
+                }
+
+                // 1b. Poll live App Update transfer telemetry when downloading an update
+                if let Some(shared) = &self.update_progress_shared {
+                    if let Ok(snap) = shared.lock() {
+                        self.app_update_ui.stage = snap.stage;
+                        self.app_update_ui.downloaded_bytes = snap.downloaded_bytes;
+                        self.app_update_ui.total_bytes = snap.total_bytes;
+                        self.app_update_ui.speed_bps = snap.speed_bps;
+                        self.app_update_ui.eta_seconds = snap.eta_seconds;
+                        if !snap.message.is_empty() {
+                            self.app_update_ui.status_message = snap.message.clone();
+                        }
+                    }
+                }
+
+                // 1c. Poll live Tool download/repair telemetry independently for EVERY active tool
+                for (tool_id, shared) in &self.tool_progress_shared {
+                    if let Ok(snap) = shared.lock() {
+                        if let Some(active) = self.active_tool_transfers.get_mut(tool_id) {
+                            active.update(snap.clone());
+                        }
+                    }
+                }
+
+                // 1d. Periodically refresh Diagnostics live activity log when visible
+                if self.tick_counter.is_multiple_of(4)
+                    && self.settings_tab == SettingsTab::Diagnostics
+                    && self.windows.values().any(|k| *k == WindowKind::Settings)
+                {
+                    self.activity_log_preview = ActivityLog::snapshot(240);
                 }
 
                 // 2. Poll System Tray actions
@@ -1295,22 +1882,54 @@ impl JustDownItApp {
                             }
                             TrayAction::ToggleMiniWidget => {
                                 if self.windows.values().any(|k| *k == WindowKind::MiniWidget) {
+                                    self.settings.enable_mini_widget = false;
+                                    self.draft_settings.enable_mini_widget = false;
                                     tasks.push(self.close_window_kind(&WindowKind::MiniWidget));
                                 } else {
+                                    self.settings.enable_mini_widget = true;
+                                    self.draft_settings.enable_mini_widget = true;
                                     tasks.push(self.open_or_focus_window(WindowKind::MiniWidget));
+                                }
+                                if let Some(b) = self.backend.clone() {
+                                    let s = self.settings.clone();
+                                    tasks.push(Task::perform(
+                                        async move {
+                                            let _ = b.settings_store.save(&s).await;
+                                        },
+                                        |_| Message::Noop,
+                                    ));
                                 }
                             }
                             TrayAction::ToggleDropZone => {
                                 if self.windows.values().any(|k| *k == WindowKind::DropZone) {
+                                    self.settings.enable_drop_zone = false;
+                                    self.draft_settings.enable_drop_zone = false;
                                     tasks.push(self.close_window_kind(&WindowKind::DropZone));
                                 } else {
+                                    self.settings.enable_drop_zone = true;
+                                    self.draft_settings.enable_drop_zone = true;
                                     tasks.push(self.open_or_focus_window(WindowKind::DropZone));
+                                }
+                                if let Some(b) = self.backend.clone() {
+                                    let s = self.settings.clone();
+                                    tasks.push(Task::perform(
+                                        async move {
+                                            let _ = b.settings_store.save(&s).await;
+                                        },
+                                        |_| Message::Noop,
+                                    ));
                                 }
                             }
                             TrayAction::OpenSettings => {
                                 self.draft_settings = self.settings.clone();
                                 self.sync_draft_text_fields();
                                 tasks.push(self.open_or_focus_window(WindowKind::Settings));
+                            }
+                            TrayAction::OpenDonate => {
+                                tasks.push(self.open_or_focus_window(WindowKind::Donate));
+                            }
+                            TrayAction::SetPerformanceMode(mode) => {
+                                tasks.push(self.update(Message::SetPerformanceMode(mode)));
                             }
                             TrayAction::Quit => {
                                 return self.update(Message::QuitApp);
@@ -1319,11 +1938,17 @@ impl JustDownItApp {
                     }
                 }
 
-                // 3. Poll Browser Extension & Single-Instance IPC events
+                // 3. Poll Browser Extension & Single-Instance IPC events (lag-resilient)
                 let mut should_show_main = false;
                 if let Some(rx) = &mut self.show_main_rx {
-                    while rx.try_recv().is_ok() {
-                        should_show_main = true;
+                    loop {
+                        match rx.try_recv() {
+                            Ok(()) => should_show_main = true,
+                            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
+                                should_show_main = true;
+                            }
+                            Err(_) => break,
+                        }
                     }
                 }
                 if should_show_main {
@@ -1335,11 +1960,23 @@ impl JustDownItApp {
 
                 let mut dl_ev = None;
                 if let Some(rx) = &mut self.browser_dl_rx {
-                    if let Ok(ev) = rx.try_recv() {
-                        dl_ev = Some(ev);
+                    loop {
+                        match rx.try_recv() {
+                            Ok(ev) => {
+                                dl_ev = Some(ev);
+                                break;
+                            }
+                            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
+                            Err(_) => break,
+                        }
                     }
                 }
                 if let Some(ev) = dl_ev {
+                    ActivityLog::record(
+                        "INFO",
+                        "IPC",
+                        &format!("HTTP capture: {} ({})", ev.filename, ev.url),
+                    );
                     self.browser_popup = Some(BrowserPopupForm {
                         url: ev.url,
                         filename: ev.filename,
@@ -1348,31 +1985,54 @@ impl JustDownItApp {
                         reported_size: ev.reported_file_size,
                         headers: ev.headers,
                         cookies: ev.cookies,
+                        active_download_id: None,
+                        starting: false,
+                        error: None,
+                        speed_samples: VecDeque::from(vec![0.0; 42]),
                     });
                     tasks.push(self.open_or_focus_window(WindowKind::BrowserDownloadPopup));
                 }
 
                 let mut media_ev = None;
                 if let Some(rx) = &mut self.browser_media_rx {
-                    if let Ok(ev) = rx.try_recv() {
-                        media_ev = Some(ev);
+                    loop {
+                        match rx.try_recv() {
+                            Ok(ev) => {
+                                media_ev = Some(ev);
+                                break;
+                            }
+                            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
+                            Err(_) => break,
+                        }
                     }
                 }
                 if let Some(ev) = media_ev {
+                    ActivityLog::record(
+                        "INFO",
+                        "IPC",
+                        &format!("Media request captured: {}", ev.url),
+                    );
                     self.media_form.url = ev.url;
                     self.media_form.cookies = ev.cookies.unwrap_or_default();
                     self.media_form.referer = ev.referer.unwrap_or_default();
                     self.media_form.user_agent = ev.user_agent.unwrap_or_default();
-                    if let Some(preset) = ev.format_preset {
-                        self.media_form.format_id = preset;
-                    }
+                    let raw_preset = ev.format_preset.unwrap_or_default();
+                    self.media_form.format_id =
+                        jdi_core::media::yt_dlp::normalize_yt_dlp_format_id(&raw_preset, false);
                     tasks.push(self.open_or_focus_window(WindowKind::MediaDownload));
                 }
 
                 let mut queue_ev = None;
                 if let Some(rx) = &mut self.queue_done_rx {
-                    if let Ok(ev) = rx.try_recv() {
-                        queue_ev = Some(ev);
+                    loop {
+                        match rx.try_recv() {
+                            Ok(ev) => {
+                                queue_ev = Some(ev);
+                                break;
+                            }
+                            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
+                            Err(_) => break,
+                        }
                     }
                 }
                 if let Some(ev) = queue_ev {
@@ -1405,34 +2065,47 @@ impl JustDownItApp {
                     }
                 }
 
-                // 5. Clipboard URL Monitor (every ~1.5s = 6 ticks)
-                if self.settings.enable_clipboard_monitor && self.tick_counter.is_multiple_of(6) {
-                    if self.clipboard.is_none() {
-                        self.clipboard = arboard::Clipboard::new().ok();
-                    }
-                    if let Some(cb) = self.clipboard.as_mut() {
-                        if let Ok(text) = cb.get_text() {
-                            if !text.is_empty() && text != self.last_clipboard_text {
-                                self.last_clipboard_text = text.clone();
-                                let urls = ClipboardUrlParser::extract_urls(&text);
-                                if let Some(first) = urls.first() {
-                                    if first.starts_with("magnet:?") {
-                                        self.torrent_form.source = first.clone();
-                                        tasks.push(
-                                            self.open_or_focus_window(WindowKind::TorrentSelection),
-                                        );
-                                    } else {
-                                        self.add_form.url = first.clone();
-                                        self.status_banner =
-                                            Some(format!("Clipboard link detected: {first}"));
-                                    }
-                                }
-                            }
-                        }
-                    }
+                // 5. Off-thread Clipboard URL Monitor (every ~1.5s = 6 ticks, never blocks UI thread)
+                if self.settings.enable_clipboard_monitor
+                    && !self.clipboard_poll_in_flight
+                    && self.tick_counter.is_multiple_of(6)
+                {
+                    self.clipboard_poll_in_flight = true;
+                    tasks.push(Task::perform(
+                        async move {
+                            tokio::task::spawn_blocking(|| {
+                                arboard::Clipboard::new()
+                                    .ok()
+                                    .and_then(|mut cb| cb.get_text().ok())
+                            })
+                            .await
+                            .ok()
+                            .flatten()
+                        },
+                        Message::ClipboardPolled,
+                    ));
                 }
 
                 Task::batch(tasks)
+            }
+
+            Message::ClipboardPolled(opt_text) => {
+                self.clipboard_poll_in_flight = false;
+                if let Some(text) = opt_text {
+                    if !text.is_empty() && text != self.last_clipboard_text {
+                        self.last_clipboard_text = text.clone();
+                        let urls = ClipboardUrlParser::extract_urls(&text);
+                        if let Some(first) = urls.first() {
+                            if first.starts_with("magnet:?") {
+                                self.torrent_form.source = first.clone();
+                                return self.open_or_focus_window(WindowKind::TorrentSelection);
+                            }
+                            self.add_form.url = first.clone();
+                            self.status_banner = Some(format!("Clipboard link detected: {first}"));
+                        }
+                    }
+                }
+                Task::none()
             }
 
             Message::OpenWindow(kind) => {
@@ -1449,13 +2122,58 @@ impl JustDownItApp {
                 }
                 self.open_or_focus_window(kind)
             }
-            Message::WindowOpened(_) => Task::none(),
+            Message::WindowOpened(id) => {
+                jdi_platform::os_integration::apply_win32_window_glass(
+                    self.settings.window_opacity as f32,
+                    &self.settings.window_backdrop,
+                    self.palette.is_dark,
+                    self.settings.backdrop_blur_strength,
+                    self.palette.chrome_style.uses_sharp_window_corners(),
+                );
+                if matches!(
+                    self.windows.get(&id),
+                    Some(WindowKind::Main | WindowKind::BrowserDownloadPopup)
+                ) {
+                    jdi_platform::os_integration::bring_process_windows_to_front();
+                    return window::gain_focus(id);
+                }
+                Task::none()
+            }
             Message::WindowCloseRequested(id) => {
                 let kind = self.windows.get(&id).cloned();
                 if matches!(kind, Some(WindowKind::LegalNotice))
                     && !self.has_accepted_legal_notice()
                 {
                     return self.update(Message::QuitApp);
+                }
+                // Closing a floating widget explicitly disables its setting so saving Settings
+                // later never resurrects it unexpectedly as an always-on-top overlay.
+                if matches!(kind, Some(WindowKind::MiniWidget | WindowKind::DropZone)) {
+                    if matches!(kind, Some(WindowKind::MiniWidget)) {
+                        self.settings.enable_mini_widget = false;
+                        self.draft_settings.enable_mini_widget = false;
+                    } else {
+                        self.settings.enable_drop_zone = false;
+                        self.draft_settings.enable_drop_zone = false;
+                    }
+                    let mut tasks = vec![window::close(id)];
+                    if let Some(b) = self.backend.clone() {
+                        let s = self.settings.clone();
+                        tasks.push(Task::perform(
+                            async move {
+                                let _ = b.apply_settings(&s).await;
+                            },
+                            |_| Message::Noop,
+                        ));
+                    }
+                    return Task::batch(tasks);
+                }
+                if matches!(kind, Some(WindowKind::Settings)) {
+                    // Revert unsaved live preview theme/language changes when closing Settings via Cancel/X.
+                    self.draft_settings = self.settings.clone();
+                    self.sync_draft_text_fields();
+                    self.refresh_palette_and_loc();
+                    return window::close(id);
                 }
                 let is_main = matches!(kind, Some(WindowKind::Main));
                 if is_main && self.settings.minimize_to_tray_on_close && self.tray.is_some() {
@@ -1467,7 +2185,23 @@ impl JustDownItApp {
                 }
             }
             Message::WindowClosed(id) => {
-                self.windows.remove(&id);
+                let removed = self.windows.remove(&id);
+                if matches!(removed, Some(WindowKind::Settings)) {
+                    let needs_revert = self.draft_settings.theme != self.settings.theme
+                        || self.draft_settings.theme_preset != self.settings.theme_preset
+                        || self.draft_settings.accent_color_hex != self.settings.accent_color_hex
+                        || self.draft_settings.language != self.settings.language
+                        || self.draft_settings.window_backdrop != self.settings.window_backdrop
+                        || (self.draft_settings.window_opacity - self.settings.window_opacity)
+                            .abs()
+                            > 0.001
+                        || self.draft_settings.font_family_name != self.settings.font_family_name;
+                    self.draft_settings = self.settings.clone();
+                    self.sync_draft_text_fields();
+                    if needs_revert {
+                        self.refresh_palette_and_loc();
+                    }
+                }
                 if self.windows.is_empty() && self.tray.is_none() {
                     return iced::exit();
                 }
@@ -1530,19 +2264,44 @@ impl JustDownItApp {
             }
 
             Message::QuitApp => {
-                if let Some(b) = self.backend.clone() {
-                    return Task::perform(
-                        async move {
-                            b.shutdown().await;
-                        },
-                        |_| Message::ActionDone(Ok(String::new())),
-                    )
-                    .chain(iced::exit());
+                if self.quitting {
+                    return Task::none();
                 }
+                self.quitting = true;
+                // Immediately terminate the system tray thread & remove its icon so it never
+                // hangs shutdown or leaves a ghost taskbar icon behind.
+                if let Some(tray) = self.tray.take() {
+                    tray.shutdown();
+                }
+                // Close all open windows immediately so the UI feels instant (< 30ms).
+                let mut tasks: Vec<Task<Message>> =
+                    self.windows.keys().copied().map(window::close).collect();
+                if let Some(b) = self.backend.clone() {
+                    tasks.push(Task::perform(
+                        async move {
+                            let _ = tokio::time::timeout(Duration::from_millis(1600), b.shutdown())
+                                .await;
+                        },
+                        |_| Message::ShutdownComplete,
+                    ));
+                    return Task::batch(tasks);
+                }
+                tasks.push(iced::exit());
+                Task::batch(tasks)
+            }
+            Message::ShutdownComplete => {
+                // Watchdog: in iced 0.13 on Windows, `iced::exit()` can stall if all windows were
+                // already closed (e.g. quitting from the system tray while minimized). Guarantee
+                // hard process exit within 350ms so `.justdownit.lock` is always released cleanly.
+                std::thread::spawn(|| {
+                    std::thread::sleep(Duration::from_millis(350));
+                    std::process::exit(0);
+                });
                 iced::exit()
             }
 
             Message::DownloadsLoaded(items) => {
+                self.downloads_reload_in_flight = false;
                 self.downloads = items;
                 Task::none()
             }
@@ -1555,9 +2314,21 @@ impl JustDownItApp {
                 Task::none()
             }
             Message::LogsLoaded(id, logs) => {
+                self.logs_reload_in_flight = false;
                 if self.selected_download_id.as_deref() == Some(id.as_str()) {
                     self.selected_logs = logs;
                 }
+                Task::none()
+            }
+            Message::ChunksLoaded(id, chunks) => {
+                if self.selected_download_id.as_deref() == Some(id.as_str()) {
+                    self.selected_stored_chunks = chunks;
+                }
+                Task::none()
+            }
+            Message::ToolStatusRefreshed(yt, ff) => {
+                self.yt_dlp_installed = yt;
+                self.ffmpeg_installed = ff;
                 Task::none()
             }
             Message::ActionDone(Ok(msg)) => {
@@ -1567,21 +2338,39 @@ impl JustDownItApp {
                 self.reload_downloads_task()
             }
             Message::ActionDone(Err(err)) => {
+                ActivityLog::record("ERROR", "App", &err);
                 self.status_banner = Some(format!("Error: {err}"));
                 Task::none()
             }
 
             // Main window interactions
             Message::SetSidebarFilter(f) => {
-                self.sidebar_filter = f;
+                if self.sidebar_filter != f {
+                    self.sidebar_filter = f;
+                    if self.settings.enable_animations {
+                        self.sidebar_view_anim_t = 0.0;
+                        self.last_anim_tick = Some(std::time::Instant::now());
+                    }
+                }
                 Task::none()
             }
             Message::ToggleCategoriesExpanded => {
                 self.categories_expanded = !self.categories_expanded;
+                if self.settings.enable_animations {
+                    self.last_anim_tick = Some(std::time::Instant::now());
+                } else {
+                    self.categories_anim_t = if self.categories_expanded { 1.0 } else { 0.0 };
+                }
                 Task::none()
             }
             Message::SetQueueFilter(qid) => {
-                self.queue_filter_id = qid;
+                if self.queue_filter_id != qid {
+                    self.queue_filter_id = qid;
+                    if self.settings.enable_animations {
+                        self.sidebar_view_anim_t = 0.0;
+                        self.last_anim_tick = Some(std::time::Instant::now());
+                    }
+                }
                 Task::none()
             }
             Message::SearchChanged(q) => {
@@ -1589,22 +2378,39 @@ impl JustDownItApp {
                 Task::none()
             }
             Message::SetBulkMode(bulk) => {
-                self.bulk_mode = bulk;
-                if !bulk {
-                    self.checked_ids.clear();
+                if self.bulk_mode != bulk {
+                    self.bulk_mode = bulk;
+                    if !bulk {
+                        self.checked_ids.clear();
+                    }
+                    if self.settings.enable_animations {
+                        self.sidebar_view_anim_t = 0.0;
+                        self.last_anim_tick = Some(std::time::Instant::now());
+                    }
                 }
                 Task::none()
             }
             Message::SelectDownload(id) => {
                 self.selected_download_id = Some(id.clone());
+                self.selected_stored_chunks.clear();
                 if let Some(b) = self.backend.clone() {
-                    return Task::perform(
+                    let b_logs = Arc::clone(&b);
+                    let id_logs = id.clone();
+                    let t_logs = Task::perform(
                         async move {
-                            let logs = b.load_logs(&id).await;
-                            (id, logs)
+                            let logs = b_logs.load_logs(&id_logs).await;
+                            (id_logs, logs)
                         },
                         |(id, logs)| Message::LogsLoaded(id, logs),
                     );
+                    let t_chunks = Task::perform(
+                        async move {
+                            let chunks = b.load_chunks(&id).await;
+                            (id, chunks)
+                        },
+                        |(id, chunks)| Message::ChunksLoaded(id, chunks),
+                    );
+                    return Task::batch([t_logs, t_chunks]);
                 }
                 Task::none()
             }
@@ -1795,14 +2601,10 @@ impl JustDownItApp {
             }
             Message::CopyDownloadUrl(id) => {
                 if let Some(d) = self.downloads.iter().find(|d| d.id == id) {
-                    if self.clipboard.is_none() {
-                        self.clipboard = arboard::Clipboard::new().ok();
-                    }
-                    if let Some(cb) = self.clipboard.as_mut() {
-                        let _ = cb.set_text(d.url.clone());
-                        self.last_clipboard_text = d.url.clone();
-                        self.status_banner = Some("Copied URL to clipboard".to_string());
-                    }
+                    let url = d.url.clone();
+                    self.last_clipboard_text = url.clone();
+                    self.status_banner = Some("Copied URL to clipboard".to_string());
+                    return iced::clipboard::write(url);
                 }
                 Task::none()
             }
@@ -1865,6 +2667,10 @@ impl JustDownItApp {
             }
             Message::SetInspectorTab(tab) => {
                 self.inspector_tab = tab;
+                if self.settings.enable_animations {
+                    self.tab_transition_t = 0.0;
+                    self.last_anim_tick = Some(std::time::Instant::now());
+                }
                 if tab == InspectorTab::Logs {
                     if let (Some(b), Some(id)) =
                         (self.backend.clone(), self.selected_download_id.clone())
@@ -1882,6 +2688,20 @@ impl JustDownItApp {
             }
             Message::ToggleInspectorExpanded => {
                 self.inspector_expanded = !self.inspector_expanded;
+                if self.settings.enable_animations {
+                    self.last_anim_tick = Some(std::time::Instant::now());
+                } else {
+                    self.inspector_anim_height = if self.inspector_expanded { 152.0 } else { 0.0 };
+                }
+                Task::none()
+            }
+            Message::ToggleSegmentTray => {
+                self.segment_tray_expanded = !self.segment_tray_expanded;
+                if self.settings.enable_animations {
+                    self.last_anim_tick = Some(std::time::Instant::now());
+                } else {
+                    self.segment_tray_anim_t = if self.segment_tray_expanded { 1.0 } else { 0.0 };
+                }
                 Task::none()
             }
             Message::ToggleCompactSegments => {
@@ -1899,19 +2719,29 @@ impl JustDownItApp {
                 Task::none()
             }
             Message::SetPerformanceMode(mode) => {
+                self.prev_performance_mode = self.settings.performance_mode;
                 self.settings.apply_performance_mode(mode);
                 self.draft_settings.apply_performance_mode(mode);
                 self.sync_draft_text_fields();
+                self.mode_anim_start = Some(std::time::Instant::now());
+                self.mode_toast = Some(ModeToastState {
+                    mode,
+                    shown_at: std::time::Instant::now(),
+                    duration_ms: self.settings.mode_toast_duration_ms.clamp(500, 10_000),
+                });
+                if let Some(t) = &self.tray {
+                    t.sync(&self.loc, mode);
+                }
                 if let Some(b) = self.backend.clone() {
                     let s = self.settings.clone();
                     return Task::perform(
                         async move {
-                            b.apply_settings(&s)
-                                .await
-                                .map(|_| format!("Performance mode: {mode:?}"))
-                                .map_err(|e| e.to_string())
+                            match b.apply_settings(&s).await {
+                                Ok(()) => Message::Noop,
+                                Err(e) => Message::ActionDone(Err(e.to_string())),
+                            }
                         },
-                        Message::ActionDone,
+                        |m| m,
                     );
                 }
                 Task::none()
@@ -1931,12 +2761,18 @@ impl JustDownItApp {
                 self.add_form.save_dir = v;
                 Task::none()
             }
-            Message::AddBrowseDir => {
-                if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                    self.add_form.save_dir = folder.to_string_lossy().into_owned();
-                }
-                Task::none()
-            }
+            Message::AddBrowseDir => Task::perform(
+                async move {
+                    rfd::AsyncFileDialog::new()
+                        .pick_folder()
+                        .await
+                        .map(|h| h.path().to_string_lossy().into_owned())
+                },
+                |opt| match opt {
+                    Some(dir) => Message::AddSaveDirChanged(dir),
+                    None => Message::Noop,
+                },
+            ),
             Message::AddQueueChanged(v) => {
                 self.add_form.queue_id = v;
                 Task::none()
@@ -2092,6 +2928,28 @@ impl JustDownItApp {
                                 req.save_directory = resolved.target_directory;
                             }
                         }
+                        // Route known video/audio platform pages & HLS/DASH streams to yt-dlp automatically.
+                        let is_media_url = is_known_media_platform_or_playlist(&req.url);
+                        if is_media_url {
+                            let start_now = req.auto_start;
+                            req.auto_start = false;
+                            if req.category.as_deref() == Some("General") || req.category.is_none()
+                            {
+                                req.category = Some("Video".to_string());
+                            }
+                            let mut item =
+                                b.engine.enqueue(req).await.map_err(|e| e.to_string())?;
+                            item.protocol = DownloadProtocol::Media;
+                            item.media_format_id = Some("bestvideo*+bestaudio/best".to_string());
+                            b.download_repo
+                                .upsert(&item)
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            if start_now {
+                                b.engine.resume(&item.id).await.map_err(|e| e.to_string())?;
+                            }
+                            return Ok(format!("Queued media {}", item.filename));
+                        }
                         b.engine
                             .enqueue(req)
                             .await
@@ -2113,12 +2971,18 @@ impl JustDownItApp {
                 self.batch_form.save_dir = v;
                 Task::none()
             }
-            Message::BatchBrowseDir => {
-                if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                    self.batch_form.save_dir = folder.to_string_lossy().into_owned();
-                }
-                Task::none()
-            }
+            Message::BatchBrowseDir => Task::perform(
+                async move {
+                    rfd::AsyncFileDialog::new()
+                        .pick_folder()
+                        .await
+                        .map(|h| h.path().to_string_lossy().into_owned())
+                },
+                |opt| match opt {
+                    Some(dir) => Message::BatchSaveDirChanged(dir),
+                    None => Message::Noop,
+                },
+            ),
             Message::BatchSubmit => {
                 let urls = BatchUrlExpander::expand_pattern(&self.batch_form.template, 500);
                 if urls.is_empty() {
@@ -2326,25 +3190,34 @@ impl JustDownItApp {
             }
 
             // Media Converter & Shrink-to-Size Window handlers
-            Message::ConverterPickFiles => {
-                if let Some(files) = rfd::FileDialog::new()
-                    .add_filter(
-                        "Media",
-                        &[
-                            "mp4", "mkv", "webm", "avi", "mov", "mp3", "wav", "flac", "m4a",
-                            "opus", "ogg",
-                        ],
-                    )
-                    .pick_files()
-                {
-                    let paths = files
-                        .into_iter()
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .collect();
-                    return self.update(Message::ConverterFilesPicked(paths));
-                }
-                Task::none()
-            }
+            Message::ConverterPickFiles => Task::perform(
+                async move {
+                    rfd::AsyncFileDialog::new()
+                        .add_filter(
+                            "Media",
+                            &[
+                                "mp4", "mkv", "webm", "avi", "mov", "mp3", "wav", "flac", "m4a",
+                                "opus", "ogg",
+                            ],
+                        )
+                        .pick_files()
+                        .await
+                        .map(|files| {
+                            files
+                                .into_iter()
+                                .map(|h| h.path().to_string_lossy().into_owned())
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default()
+                },
+                |paths| {
+                    if paths.is_empty() {
+                        Message::Noop
+                    } else {
+                        Message::ConverterFilesPicked(paths)
+                    }
+                },
+            ),
             Message::ConverterFilesPicked(paths) => {
                 let first_new = paths.first().cloned();
                 self.converter_form.files.extend(paths);
@@ -2550,15 +3423,19 @@ impl JustDownItApp {
                 self.torrent_form.source = v;
                 Task::none()
             }
-            Message::TorrentPickFile => {
-                if let Some(p) = rfd::FileDialog::new()
-                    .add_filter("Torrent", &["torrent"])
-                    .pick_file()
-                {
-                    self.torrent_form.source = p.to_string_lossy().into_owned();
-                }
-                Task::none()
-            }
+            Message::TorrentPickFile => Task::perform(
+                async move {
+                    rfd::AsyncFileDialog::new()
+                        .add_filter("Torrent", &["torrent"])
+                        .pick_file()
+                        .await
+                        .map(|h| h.path().to_string_lossy().into_owned())
+                },
+                |opt| match opt {
+                    Some(path) => Message::TorrentSourceChanged(path),
+                    None => Message::Noop,
+                },
+            ),
             Message::TorrentSaveDirChanged(v) => {
                 self.torrent_form.save_dir = v;
                 Task::none()
@@ -2678,7 +3555,7 @@ impl JustDownItApp {
                 Task::batch([close_task, run_task])
             }
 
-            // Browser Download Popup handlers
+            // Browser Download Popup handlers (Confirm + Integrated Live Progress + Minimize to Main)
             Message::BrowserPopupFilenameChanged(v) => {
                 if let Some(p) = &mut self.browser_popup {
                     p.filename = v;
@@ -2691,34 +3568,131 @@ impl JustDownItApp {
                 }
                 Task::none()
             }
+            Message::BrowserPopupBrowseDir => Task::perform(
+                async move {
+                    rfd::AsyncFileDialog::new()
+                        .pick_folder()
+                        .await
+                        .map(|h| h.path().to_string_lossy().into_owned())
+                },
+                |opt| match opt {
+                    Some(dir) => Message::BrowserPopupSaveDirChanged(dir),
+                    None => Message::Noop,
+                },
+            ),
+            Message::BrowserPopupCopyUrl => {
+                if let Some(p) = &self.browser_popup {
+                    return iced::clipboard::write(p.url.clone());
+                }
+                Task::none()
+            }
             Message::BrowserPopupAccept(auto_start) => {
-                let Some(p) = self.browser_popup.take() else {
+                if !auto_start {
+                    // Add paused to queue and close popup
+                    let Some(p) = self.browser_popup.take() else {
+                        return Task::none();
+                    };
+                    let close_task = self.close_window_kind(&WindowKind::BrowserDownloadPopup);
+                    let Some(b) = self.backend.clone() else {
+                        return close_task;
+                    };
+                    let run_task = Task::perform(
+                        async move {
+                            b.engine
+                                .enqueue(DownloadRequest {
+                                    url: p.url,
+                                    filename: Some(p.filename),
+                                    save_directory: p.save_dir,
+                                    category: Some(p.category),
+                                    headers: p.headers,
+                                    cookies: p.cookies,
+                                    auto_start: false,
+                                    ..Default::default()
+                                })
+                                .await
+                                .map(|d| format!("Queued {}", d.filename))
+                                .map_err(|e| e.to_string())
+                        },
+                        Message::ActionDone,
+                    );
+                    return Task::batch([close_task, run_task]);
+                }
+
+                // Start immediately and stay on this popup in Live Progress mode
+                let Some(p) = &mut self.browser_popup else {
                     return Task::none();
                 };
-                let close_task = self.close_window_kind(&WindowKind::BrowserDownloadPopup);
-                let Some(b) = self.backend.clone() else {
-                    return close_task;
+                if p.starting || p.active_download_id.is_some() {
+                    return Task::none();
+                }
+                p.starting = true;
+                p.error = None;
+                let req = DownloadRequest {
+                    url: p.url.clone(),
+                    filename: Some(p.filename.clone()),
+                    save_directory: p.save_dir.clone(),
+                    category: Some(p.category.clone()),
+                    headers: p.headers.clone(),
+                    cookies: p.cookies.clone(),
+                    auto_start: true,
+                    ..Default::default()
                 };
-                let run_task = Task::perform(
+                let Some(b) = self.backend.clone() else {
+                    p.starting = false;
+                    p.error = Some("Download engine not ready.".into());
+                    return Task::none();
+                };
+                Task::perform(
                     async move {
                         b.engine
-                            .enqueue(DownloadRequest {
-                                url: p.url,
-                                filename: Some(p.filename),
-                                save_directory: p.save_dir,
-                                category: Some(p.category),
-                                headers: p.headers,
-                                cookies: p.cookies,
-                                auto_start,
-                                ..Default::default()
-                            })
+                            .enqueue(req)
                             .await
-                            .map(|d| format!("Captured {}", d.filename))
+                            .map(|d| (d.id, d.filename))
                             .map_err(|e| e.to_string())
                     },
-                    Message::ActionDone,
-                );
-                Task::batch([close_task, run_task])
+                    Message::BrowserPopupEnqueued,
+                )
+            }
+            Message::BrowserPopupEnqueued(res) => match res {
+                Ok((id, filename)) => {
+                    if let Some(p) = &mut self.browser_popup {
+                        p.starting = false;
+                        p.error = None;
+                        p.active_download_id = Some(id.clone());
+                        if !filename.is_empty() {
+                            p.filename = filename.clone();
+                        }
+                        p.speed_samples = VecDeque::from(vec![0.0; 42]);
+                    }
+                    self.selected_download_id = Some(id);
+                    if self.settings.enable_animations {
+                        self.tab_transition_t = 0.0;
+                        self.last_anim_tick = Some(std::time::Instant::now());
+                    }
+                    self.status_banner = Some(format!("Downloading {filename}"));
+                    self.reload_downloads_task()
+                }
+                Err(err) => {
+                    if let Some(p) = &mut self.browser_popup {
+                        p.starting = false;
+                        p.error = Some(err.clone());
+                    }
+                    self.status_banner = Some(format!("Error: {err}"));
+                    Task::none()
+                }
+            },
+            Message::BrowserPopupMinimizeToMain => {
+                if let Some(id) = self
+                    .browser_popup
+                    .as_ref()
+                    .and_then(|p| p.active_download_id.clone())
+                {
+                    self.selected_download_id = Some(id);
+                }
+                self.browser_popup = None;
+                let close_task = self.close_window_kind(&WindowKind::BrowserDownloadPopup);
+                let main_task = self.open_or_focus_window(WindowKind::Main);
+                Task::batch([close_task, main_task, self.reload_downloads_task()])
             }
             Message::BrowserPopupDismiss => {
                 self.browser_popup = None;
@@ -3016,6 +3990,19 @@ impl JustDownItApp {
             // Settings Window (8 tabs)
             Message::SetSettingsTab(t) => {
                 self.settings_tab = t;
+                if self.settings.enable_animations {
+                    self.tab_transition_t = 0.0;
+                    self.last_anim_tick = Some(std::time::Instant::now());
+                }
+                if t == SettingsTab::Updates {
+                    return self.update(Message::SettingsScanTools);
+                }
+                if t == SettingsTab::Integrations {
+                    return self.update(Message::SettingsScanBrowsers);
+                }
+                if t == SettingsTab::Diagnostics {
+                    self.activity_log_preview = ActivityLog::snapshot(240);
+                }
                 Task::none()
             }
             Message::SetThemeCategoryFilter(f) => {
@@ -3024,8 +4011,11 @@ impl JustDownItApp {
             }
             Message::SettingsSelectLanguage(lang) => {
                 self.draft_settings.language = lang.code().to_string();
-                self.settings.language = lang.code().to_string();
                 self.loc.set_language(lang);
+                crate::theme::set_active_language(self.loc.effective());
+                if let Some(t) = &self.tray {
+                    t.sync(&self.loc, self.settings.performance_mode);
+                }
                 Task::none()
             }
             Message::SettingsSelectThemePreset(preset_id) => {
@@ -3035,20 +4025,126 @@ impl JustDownItApp {
                 self.draft_settings.accent_color_hex = preset.accent_hex.to_string();
                 self.draft_settings.card_corner_radius = f64::from(preset.card_corner_radius);
                 self.draft_settings.button_corner_radius = f64::from(preset.button_corner_radius);
+                let mat = GlassMaterial::from_id(Some(preset.recommended_backdrop));
+                let (win_op, card_op, blur, _, _) = mat.recommended_tuning();
+                self.draft_settings.window_backdrop = mat.id().to_string();
+                self.draft_settings.window_opacity = win_op;
+                self.draft_settings.card_opacity = card_op;
+                self.draft_settings.backdrop_blur_strength = blur;
                 self.draft_settings.custom_surface_color_hex.clear();
                 self.draft_settings.custom_card_color_hex.clear();
                 self.draft_settings.custom_progress_color_hex.clear();
-                self.palette = AppearancePaletteBuilder::from_settings(&self.draft_settings);
+                self.apply_draft_appearance_preview();
                 Task::none()
             }
             Message::SettingsSetThemeMode(mode) => {
                 self.draft_settings.theme = mode;
-                self.palette = AppearancePaletteBuilder::from_settings(&self.draft_settings);
+                self.apply_draft_appearance_preview();
                 Task::none()
             }
             Message::SettingsAccentChanged(hex) => {
                 self.draft_settings.accent_color_hex = hex;
-                self.palette = AppearancePaletteBuilder::from_settings(&self.draft_settings);
+                self.apply_draft_appearance_preview();
+                Task::none()
+            }
+            Message::SettingsSurfaceColorChanged(hex) => {
+                self.draft_settings.custom_surface_color_hex = hex;
+                self.apply_draft_appearance_preview();
+                Task::none()
+            }
+            Message::SettingsCardColorChanged(hex) => {
+                self.draft_settings.custom_card_color_hex = hex;
+                self.apply_draft_appearance_preview();
+                Task::none()
+            }
+            Message::SettingsProgressColorChanged(hex) => {
+                self.draft_settings.custom_progress_color_hex = hex;
+                self.apply_draft_appearance_preview();
+                Task::none()
+            }
+            Message::SettingsClearCustomColor(slot) => {
+                match slot {
+                    0 => self.draft_settings.custom_surface_color_hex.clear(),
+                    1 => self.draft_settings.custom_card_color_hex.clear(),
+                    _ => self.draft_settings.custom_progress_color_hex.clear(),
+                }
+                self.apply_draft_appearance_preview();
+                Task::none()
+            }
+            Message::SettingsSelectFont(font_name) => {
+                self.draft_settings.font_family_name = font_name;
+                self.apply_draft_appearance_preview();
+                Task::none()
+            }
+            Message::SettingsCustomFontChanged(font_name) => {
+                self.draft_settings.font_family_name = font_name;
+                self.apply_draft_appearance_preview();
+                Task::none()
+            }
+            Message::SettingsBaseFontSizeChanged(sz) => {
+                self.draft_settings.base_font_size = f64::from(sz.clamp(11.0, 18.0));
+                self.apply_draft_appearance_preview();
+                Task::none()
+            }
+            Message::SettingsSidebarWidthChanged(w) => {
+                self.draft_settings.sidebar_width = f64::from(w.clamp(180.0, 340.0));
+                self.apply_draft_appearance_preview();
+                Task::none()
+            }
+            Message::SettingsNavWidthChanged(w) => {
+                self.draft_settings.settings_nav_width = f64::from(w.clamp(170.0, 320.0));
+                self.apply_draft_appearance_preview();
+                Task::none()
+            }
+            Message::SettingsCardMaxWidthChanged(w) => {
+                self.draft_settings.card_max_width = f64::from(w.clamp(640.0, 1600.0));
+                self.apply_draft_appearance_preview();
+                Task::none()
+            }
+            Message::SettingsTabPaddingChanged(px) => {
+                self.draft_settings.tab_padding_x = f64::from(px.clamp(6.0, 28.0));
+                self.apply_draft_appearance_preview();
+                Task::none()
+            }
+            Message::SettingsCardPaddingChanged(px) => {
+                self.draft_settings.card_padding = f64::from(px.clamp(8.0, 24.0));
+                self.apply_draft_appearance_preview();
+                Task::none()
+            }
+            Message::SettingsCardRadiusChanged(r) => {
+                self.draft_settings.card_corner_radius = f64::from(r.clamp(0.0, 22.0));
+                self.apply_draft_appearance_preview();
+                Task::none()
+            }
+            Message::SettingsButtonRadiusChanged(r) => {
+                self.draft_settings.button_corner_radius = f64::from(r.clamp(0.0, 18.0));
+                self.apply_draft_appearance_preview();
+                Task::none()
+            }
+            Message::SettingsSelectGlassMaterial(mat) => {
+                let (win_op, card_op, blur, card_r, btn_r) = mat.recommended_tuning();
+                self.draft_settings.window_backdrop = mat.id().to_string();
+                self.draft_settings.window_opacity = win_op;
+                self.draft_settings.card_opacity = card_op;
+                self.draft_settings.backdrop_blur_strength = blur;
+                self.draft_settings.card_corner_radius = card_r;
+                self.draft_settings.button_corner_radius = btn_r;
+                self.apply_draft_appearance_preview();
+                Task::none()
+            }
+            Message::SettingsWindowOpacityChanged(op) => {
+                self.draft_settings.window_opacity = f64::from(op.clamp(0.55, 1.0));
+                self.apply_draft_appearance_preview();
+                Task::none()
+            }
+            Message::SettingsCardOpacityChanged(op) => {
+                self.draft_settings.card_opacity = f64::from(op.clamp(0.45, 1.0));
+                self.apply_draft_appearance_preview();
+                Task::none()
+            }
+            Message::SettingsBackdropBlurChanged(blur) => {
+                self.draft_settings.backdrop_blur_strength = blur.clamp(0, 100);
+                self.apply_draft_appearance_preview();
                 Task::none()
             }
             Message::SettingsToggleGpu(v) => {
@@ -3087,17 +4183,40 @@ impl JustDownItApp {
                 self.draft_settings.auto_check_for_updates = v;
                 Task::none()
             }
+            Message::SettingsToggleAnimations(v) => {
+                self.draft_settings.enable_animations = v;
+                Task::none()
+            }
+            Message::SettingsModeToastDurationChanged(v) => {
+                self.draft_mode_toast_secs_text = v.clone();
+                if let Ok(secs) = v.trim().replace(',', ".").parse::<f64>() {
+                    let ms = (secs * 1000.0).round().clamp(500.0, 10_000.0) as u32;
+                    self.draft_settings.mode_toast_duration_ms = ms;
+                }
+                Task::none()
+            }
+            Message::SettingsModeToastPreset(ms) => {
+                let clamped = ms.clamp(500, 10_000);
+                self.draft_settings.mode_toast_duration_ms = clamped;
+                self.draft_mode_toast_secs_text = format!("{:.1}", clamped as f64 / 1000.0);
+                Task::none()
+            }
             Message::SettingsDownloadDirChanged(v) => {
                 self.draft_settings.default_download_directory = v;
                 Task::none()
             }
-            Message::SettingsBrowseDownloadDir => {
-                if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                    self.draft_settings.default_download_directory =
-                        folder.to_string_lossy().into_owned();
-                }
-                Task::none()
-            }
+            Message::SettingsBrowseDownloadDir => Task::perform(
+                async move {
+                    rfd::AsyncFileDialog::new()
+                        .pick_folder()
+                        .await
+                        .map(|h| h.path().to_string_lossy().into_owned())
+                },
+                |opt| match opt {
+                    Some(dir) => Message::SettingsDownloadDirChanged(dir),
+                    None => Message::Noop,
+                },
+            ),
             Message::SettingsMaxConnChanged(v) => {
                 self.draft_max_conn_text = v.clone();
                 if let Ok(n) = v.trim().parse::<i32>() {
@@ -3210,15 +4329,8 @@ impl JustDownItApp {
             }
             Message::SettingsCopyMcpSnippet => {
                 let snippet = self.mcp_stdio_config_snippet();
-                if self.clipboard.is_none() {
-                    self.clipboard = arboard::Clipboard::new().ok();
-                }
-                if let Some(cb) = self.clipboard.as_mut() {
-                    let _ = cb.set_text(snippet);
-                    self.status_banner =
-                        Some("Copied Stdio MCP config JSON to clipboard".to_string());
-                }
-                Task::none()
+                self.status_banner = Some("Copied Stdio MCP config JSON to clipboard".to_string());
+                iced::clipboard::write(snippet)
             }
             Message::SettingsToggleRemoteWeb(v) => {
                 self.draft_settings.remote_web_api_enabled = v;
@@ -3259,11 +4371,18 @@ impl JustDownItApp {
                 self.draft_settings.debrid_api_key = v;
                 Task::none()
             }
-            Message::SettingsImportTheme => {
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Themes", &["json", "yaml", "yml"])
-                    .pick_file()
-                {
+            Message::SettingsImportTheme => Task::perform(
+                async move {
+                    rfd::AsyncFileDialog::new()
+                        .add_filter("Themes", &["json", "yaml", "yml"])
+                        .pick_file()
+                        .await
+                        .map(|h| h.path().to_path_buf())
+                },
+                Message::SettingsThemeFilePicked,
+            ),
+            Message::SettingsThemeFilePicked(opt_path) => {
+                if let Some(path) = opt_path {
                     if std::fs::metadata(&path).is_ok_and(|m| m.len() <= 2 * 1024 * 1024) {
                         if let Ok(content) = std::fs::read_to_string(&path) {
                             let fname = path
@@ -3292,19 +4411,26 @@ impl JustDownItApp {
                 Task::none()
             }
             Message::SettingsExportTheme => {
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_file_name("justdownit-theme.json")
-                    .add_filter("JSON", &["json"])
-                    .save_file()
-                {
-                    if let Ok(json) =
-                        ExternalThemeImporter::export_justdownit_json(&self.draft_settings)
-                    {
-                        let _ = std::fs::write(&path, json);
-                        self.status_banner = Some(format!("Exported theme to {}", path.display()));
-                    }
-                }
-                Task::none()
+                let json = ExternalThemeImporter::export_justdownit_json(&self.draft_settings);
+                Task::perform(
+                    async move {
+                        let json = json.map_err(|e| e.to_string())?;
+                        let Some(handle) = rfd::AsyncFileDialog::new()
+                            .set_file_name("justdownit-theme.json")
+                            .add_filter("JSON", &["json"])
+                            .save_file()
+                            .await
+                        else {
+                            return Ok(String::new());
+                        };
+                        let path = handle.path().to_path_buf();
+                        tokio::fs::write(&path, json)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        Ok(format!("Exported theme to {}", path.display()))
+                    },
+                    Message::ActionDone,
+                )
             }
             Message::SettingsResetAppearance => {
                 let def = PortableSettings::default();
@@ -3314,20 +4440,161 @@ impl JustDownItApp {
                 self.draft_settings.custom_surface_color_hex = def.custom_surface_color_hex;
                 self.draft_settings.custom_card_color_hex = def.custom_card_color_hex;
                 self.draft_settings.custom_progress_color_hex = def.custom_progress_color_hex;
+                self.draft_settings.font_family_name = def.font_family_name;
+                self.draft_settings.base_font_size = def.base_font_size;
+                self.draft_settings.sidebar_width = def.sidebar_width;
+                self.draft_settings.settings_nav_width = def.settings_nav_width;
+                self.draft_settings.card_max_width = def.card_max_width;
+                self.draft_settings.tab_padding_x = def.tab_padding_x;
+                self.draft_settings.card_padding = def.card_padding;
                 self.draft_settings.card_corner_radius = def.card_corner_radius;
                 self.draft_settings.button_corner_radius = def.button_corner_radius;
-                self.palette = AppearancePaletteBuilder::from_settings(&self.draft_settings);
+                self.draft_settings.window_backdrop = def.window_backdrop;
+                self.draft_settings.window_opacity = def.window_opacity;
+                self.draft_settings.card_opacity = def.card_opacity;
+                self.draft_settings.backdrop_blur_strength = def.backdrop_blur_strength;
+                self.apply_draft_appearance_preview();
+                Task::none()
+            }
+            Message::SettingsScanBrowsers => {
+                let install_dir = self.boot.paths.install_dir().to_path_buf();
+                let data_dir = self.boot.paths.base_dir().to_path_buf();
+                let b_opt = self.backend.clone();
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            let ext_dir =
+                                ensure_extension_directory_synchronized(&install_dir, &data_dir)
+                                    .unwrap_or_else(|_| data_dir.join("extension"))
+                                    .to_string_lossy()
+                                    .into_owned();
+                            let detected = if let Some(b) = b_opt {
+                                b.browser_installer.detect_installed_browsers()
+                            } else {
+                                Vec::new()
+                            };
+                            (detected, ext_dir)
+                        })
+                        .await
+                        .unwrap_or_default()
+                    },
+                    |(browsers, ext_dir)| Message::SettingsBrowsersScanned(browsers, ext_dir),
+                )
+            }
+            Message::SettingsBrowsersScanned(browsers, ext_dir) => {
+                if !ext_dir.is_empty() {
+                    self.extension_staged_dir = ext_dir;
+                }
+                if let Some(found) = browsers
+                    .iter()
+                    .find_map(|b| b.discovered_extension_id.clone())
+                {
+                    if self.browser_extension_id_input.trim().is_empty() {
+                        self.browser_extension_id_input = found;
+                    }
+                }
+                self.detected_browsers = browsers;
+                Task::none()
+            }
+            Message::SettingsOpenExtensionFolder => {
+                let install_dir = self.boot.paths.install_dir().to_path_buf();
+                let data_dir = self.boot.paths.base_dir().to_path_buf();
+                let fallback = self.extension_staged_dir.clone();
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            let dir =
+                                ensure_extension_directory_synchronized(&install_dir, &data_dir)
+                                    .unwrap_or_else(|_| PathBuf::from(fallback));
+                            let _ = open::that(&dir);
+                            format!("Opened extension folder: {}", dir.display())
+                        })
+                        .await
+                        .map_err(|e| e.to_string())
+                    },
+                    Message::ActionDone,
+                )
+            }
+            Message::SettingsCopyExtensionPath => {
+                let path = self.extension_staged_dir.clone();
+                self.browser_install_summary = format!("Copied extension path: {path}");
+                self.status_banner = Some(self.browser_install_summary.clone());
+                iced::clipboard::write(path)
+            }
+            Message::SettingsCopyBrowserUrl(url) => {
+                self.browser_install_summary =
+                    format!("Copied '{url}' — paste into your browser address bar!");
+                iced::clipboard::write(url)
+            }
+            Message::SettingsExtensionIdChanged(v) => {
+                self.browser_extension_id_input = v;
+                Task::none()
+            }
+            Message::SettingsInstallBrowserWithId => {
+                let Some(b) = self.backend.clone() else {
+                    return Task::none();
+                };
+                let custom_id = self.browser_extension_id_input.trim().to_string();
+                Task::perform(
+                    async move {
+                        let opt = (!custom_id.is_empty()).then_some(custom_id.as_str());
+                        let res = b
+                            .browser_installer
+                            .auto_detect_and_install_all(opt)
+                            .map_err(|e| e.to_string())?;
+                        b.ipc_bridge
+                            .set_allowed_extension_ids(res.allowed_extension_ids.clone());
+                        Ok(res)
+                    },
+                    Message::SettingsBrowsersInstalled,
+                )
+            }
+            Message::SettingsUninstallBrowsers => {
+                let Some(b) = self.backend.clone() else {
+                    return Task::none();
+                };
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            b.browser_installer
+                                .uninstall_all()
+                                .map(|_| {
+                                    "Uninstalled NativeMessagingHost from all browsers.".to_string()
+                                })
+                                .map_err(|e| e.to_string())
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()))
+                    },
+                    Message::ActionDone,
+                )
+            }
+            Message::SettingsExtMinSizeChanged(v) => {
+                self.draft_ext_min_size_text = v.clone();
+                if let Ok(mb) = v.trim().parse::<i32>() {
+                    self.draft_settings.extension_intercept_min_size_mb = mb.clamp(0, 1024);
+                }
+                Task::none()
+            }
+            Message::SettingsExtMonitoredChanged(v) => {
+                self.draft_settings.extension_monitored_extensions = v;
+                Task::none()
+            }
+            Message::SettingsExtIgnoredChanged(v) => {
+                self.draft_settings.extension_ignored_domains = v;
                 Task::none()
             }
             Message::SettingsInstallBrowsers => {
                 let Some(b) = self.backend.clone() else {
                     return Task::none();
                 };
+                let custom_id = self.browser_extension_id_input.trim().to_string();
                 Task::perform(
                     async move {
+                        let opt = (!custom_id.is_empty()).then_some(custom_id.as_str());
                         let res = b
                             .browser_installer
-                            .auto_detect_and_install_all(None)
+                            .auto_detect_and_install_all(opt)
                             .map_err(|e| e.to_string())?;
                         b.ipc_bridge
                             .set_allowed_extension_ids(res.allowed_extension_ids.clone());
@@ -3339,6 +4606,9 @@ impl JustDownItApp {
             Message::SettingsBrowsersInstalled(res) => {
                 match res {
                     Ok(info) => {
+                        self.detected_browsers = info.browsers;
+                        self.extension_staged_dir = info.extension_directory;
+                        self.browser_extension_id_input = info.effective_extension_id;
                         self.browser_install_summary = info.summary_message.clone();
                         self.status_banner = Some(info.summary_message);
                     }
@@ -3353,6 +4623,10 @@ impl JustDownItApp {
                 let Some(b) = self.backend.clone() else {
                     return Task::none();
                 };
+                self.app_update_ui.stage = UpdateTransferStage::Checking;
+                self.app_update_ui.status_message = self.loc.tr("Update_StageChecking").to_string();
+                self.app_update_ui
+                    .push_log("Checking GitHub Releases API...");
                 Task::perform(
                     async move {
                         b.app_updater
@@ -3363,45 +4637,359 @@ impl JustDownItApp {
                     Message::AppUpdateChecked,
                 )
             }
+            Message::SettingsOpenUpdateDialog => {
+                let open_task = self.open_or_focus_window(WindowKind::AppUpdate);
+                if self.update_info.is_none() {
+                    return Task::batch([open_task, self.update(Message::SettingsCheckAppUpdate)]);
+                }
+                open_task
+            }
             Message::AppUpdateChecked(res) => {
                 match res {
                     Ok(info) => {
                         self.status_banner = Some(info.status_message.clone());
+                        self.app_update_ui.stage = UpdateTransferStage::Idle;
+                        self.app_update_ui.status_message = info.status_message.clone();
+                        self.app_update_ui.total_bytes = info.asset_size_bytes;
+                        self.app_update_ui.push_log(format!(
+                            "Latest release: v{} ({})",
+                            info.latest_version, info.status_message
+                        ));
                         self.update_info = Some(info);
                     }
-                    Err(e) => self.status_banner = Some(format!("Update check: {e}")),
+                    Err(e) => {
+                        self.status_banner = Some(format!("Update check: {e}"));
+                        self.app_update_ui.stage = UpdateTransferStage::Failed;
+                        self.app_update_ui.status_message = format!("Check failed: {e}");
+                        self.app_update_ui.push_log(format!("Error: {e}"));
+                    }
                 }
                 Task::none()
             }
-            Message::SettingsUpdateYtDlp => {
-                let Some(b) = self.backend.clone() else {
+            Message::AppUpdateStartDownload => {
+                let (Some(b), Some(info)) = (self.backend.clone(), self.update_info.clone()) else {
                     return Task::none();
                 };
+                if matches!(
+                    self.app_update_ui.stage,
+                    UpdateTransferStage::Downloading | UpdateTransferStage::VerifyingSha256
+                ) {
+                    return Task::none();
+                }
+                let shared = Arc::new(Mutex::new(UpdateDownloadProgress {
+                    stage: UpdateTransferStage::Downloading,
+                    downloaded_bytes: 0,
+                    total_bytes: info.asset_size_bytes,
+                    speed_bps: 0.0,
+                    eta_seconds: None,
+                    message: self.loc.tr("Update_StageDownloading").to_string(),
+                }));
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.update_progress_shared = Some(Arc::clone(&shared));
+                self.update_cancel_flag = Some(Arc::clone(&cancel));
+                self.app_update_ui.stage = UpdateTransferStage::Downloading;
+                self.app_update_ui.downloaded_bytes = 0;
+                self.app_update_ui.total_bytes = info.asset_size_bytes;
+                self.app_update_ui.speed_bps = 0.0;
+                self.app_update_ui.eta_seconds = None;
+                self.app_update_ui.sha256_verified = false;
+                self.app_update_ui.downloaded_path = None;
+                self.app_update_ui.push_log(format!(
+                    "Starting download: {} ({} bytes)",
+                    info.asset_name.as_deref().unwrap_or("release package"),
+                    info.asset_size_bytes
+                ));
+
+                let dest_dir = self.boot.paths.base_dir().join("updates");
                 Task::perform(
                     async move {
-                        b.tool_updater
-                            .update_yt_dlp()
+                        b.app_updater
+                            .download_and_verify_with_progress(&info, &dest_dir, cancel, move |p| {
+                                if let Ok(mut g) = shared.lock() {
+                                    *g = p;
+                                }
+                            })
                             .await
-                            .map(|p| format!("Updated yt-dlp at {}", p.display()))
                             .map_err(|e| e.to_string())
                     },
-                    Message::ActionDone,
+                    Message::AppUpdateDownloadFinished,
                 )
             }
-            Message::SettingsUpdateFfmpeg => {
+            Message::AppUpdateCancelDownload => {
+                if let Some(flag) = &self.update_cancel_flag {
+                    flag.store(true, Ordering::Relaxed);
+                }
+                self.app_update_ui.stage = UpdateTransferStage::Cancelled;
+                self.app_update_ui.speed_bps = 0.0;
+                self.app_update_ui.push_log("Download cancelled by user.");
+                Task::none()
+            }
+            Message::AppUpdateDownloadFinished(res) => {
+                self.update_progress_shared = None;
+                self.update_cancel_flag = None;
+                match res {
+                    Ok(path) => {
+                        self.app_update_ui.stage = UpdateTransferStage::Completed;
+                        self.app_update_ui.sha256_verified = true;
+                        self.app_update_ui.downloaded_path = Some(path.clone());
+                        self.app_update_ui.status_message =
+                            format!("SHA-256 verified! Saved to {}", path.display());
+                        self.app_update_ui.push_log(format!(
+                            "SHA-256 checksum verified OK -> {}",
+                            path.display()
+                        ));
+                        self.status_banner = Some(self.app_update_ui.status_message.clone());
+                    }
+                    Err(e) => {
+                        if self.app_update_ui.stage != UpdateTransferStage::Cancelled {
+                            self.app_update_ui.stage = UpdateTransferStage::Failed;
+                        }
+                        self.app_update_ui.speed_bps = 0.0;
+                        self.app_update_ui.status_message = e.clone();
+                        self.app_update_ui.push_log(format!("Failed: {e}"));
+                    }
+                }
+                Task::none()
+            }
+            Message::AppUpdateOpenDownloaded => {
+                if let Some(path) = self.app_update_ui.downloaded_path.clone() {
+                    return Task::perform(
+                        async move {
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let _ = jdi_platform::os_integration::reveal_in_file_manager(&path);
+                            })
+                            .await;
+                        },
+                        |_| Message::Noop,
+                    );
+                }
+                Task::none()
+            }
+            Message::SettingsScanTools => {
                 let Some(b) = self.backend.clone() else {
                     return Task::none();
                 };
+                self.tools_scanning = true;
+                let custom_curl = self.draft_settings.curl_impersonate_path.clone();
                 Task::perform(
                     async move {
-                        b.tool_updater
-                            .update_ffmpeg()
-                            .await
-                            .map(|p| format!("Updated FFmpeg at {}", p.display()))
-                            .map_err(|e| e.to_string())
+                        let opt = (!custom_curl.trim().is_empty()).then_some(custom_curl.as_str());
+                        b.tool_updater.inspect_all_tools(opt).await
                     },
-                    Message::ActionDone,
+                    Message::SettingsToolsScanned,
                 )
+            }
+            Message::SettingsToolsScanned(tools) => {
+                self.tools_scanning = false;
+                for t in &tools {
+                    if t.id == ManagedToolId::YtDlp {
+                        self.yt_dlp_installed = t.is_installed;
+                    } else if t.id == ManagedToolId::Ffmpeg {
+                        self.ffmpeg_installed = t.is_installed;
+                    }
+                }
+                self.managed_tools = tools;
+                Task::none()
+            }
+            Message::SettingsToolDownload(id) => {
+                let Some(b) = self.backend.clone() else {
+                    return Task::none();
+                };
+                if self.active_tool_transfers.contains_key(&id) {
+                    return Task::none();
+                }
+                let initial = ToolDownloadProgress::initial(
+                    id,
+                    ToolTransferStage::Resolving,
+                    "Resolving release...",
+                );
+                let shared = Arc::new(Mutex::new(initial.clone()));
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.tool_errors.remove(&id);
+                self.tool_progress_shared.insert(id, Arc::clone(&shared));
+                self.tool_cancel_flags.insert(id, Arc::clone(&cancel));
+                self.active_tool_transfers
+                    .insert(id, ToolTransferUiState::new(id, initial));
+                self.tool_drawer_anim_t.insert(
+                    id,
+                    if self.settings.enable_animations {
+                        0.0
+                    } else {
+                        1.0
+                    },
+                );
+                if self.settings.enable_animations {
+                    self.last_anim_tick = Some(std::time::Instant::now());
+                }
+                self.tool_busy
+                    .insert(id, format!("{}...", self.loc.tr("Tools_BtnDownload")));
+                ActivityLog::record(
+                    "INFO",
+                    "Tools",
+                    &format!("User started download for {}", id.display_name()),
+                );
+                Task::perform(
+                    async move {
+                        let res = b
+                            .tool_updater
+                            .install_tool_with_progress_cancellable(id, Some(cancel), move |p| {
+                                if let Ok(mut g) = shared.lock() {
+                                    *g = p;
+                                }
+                            })
+                            .await
+                            .map(|p| format!("Installed {} at {}", id.display_name(), p.display()))
+                            .map_err(|e| e.to_string());
+                        (id, res)
+                    },
+                    |(id, res)| Message::SettingsToolOpFinished(id, res),
+                )
+            }
+            Message::SettingsToolRepair(id) => {
+                let Some(b) = self.backend.clone() else {
+                    return Task::none();
+                };
+                if self.active_tool_transfers.contains_key(&id) {
+                    return Task::none();
+                }
+                let initial = ToolDownloadProgress::initial(
+                    id,
+                    ToolTransferStage::Resolving,
+                    "Preparing repair...",
+                );
+                let shared = Arc::new(Mutex::new(initial.clone()));
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.tool_errors.remove(&id);
+                self.tool_progress_shared.insert(id, Arc::clone(&shared));
+                self.tool_cancel_flags.insert(id, Arc::clone(&cancel));
+                self.active_tool_transfers
+                    .insert(id, ToolTransferUiState::new(id, initial));
+                self.tool_drawer_anim_t.insert(
+                    id,
+                    if self.settings.enable_animations {
+                        0.0
+                    } else {
+                        1.0
+                    },
+                );
+                if self.settings.enable_animations {
+                    self.last_anim_tick = Some(std::time::Instant::now());
+                }
+                self.tool_busy
+                    .insert(id, format!("{}...", self.loc.tr("Tools_BtnRepair")));
+                ActivityLog::record(
+                    "INFO",
+                    "Tools",
+                    &format!("User started repair for {}", id.display_name()),
+                );
+                Task::perform(
+                    async move {
+                        let res = b
+                            .tool_updater
+                            .repair_tool_with_progress_cancellable(id, Some(cancel), move |p| {
+                                if let Ok(mut g) = shared.lock() {
+                                    *g = p;
+                                }
+                            })
+                            .await
+                            .map(|info| {
+                                format!(
+                                    "Repaired {} ({})",
+                                    info.display_name,
+                                    info.version.unwrap_or_else(|| "OK".into())
+                                )
+                            })
+                            .map_err(|e| e.to_string());
+                        (id, res)
+                    },
+                    |(id, res)| Message::SettingsToolOpFinished(id, res),
+                )
+            }
+            Message::SettingsToolCancel(id) => {
+                if let Some(flag) = self.tool_cancel_flags.get(&id) {
+                    flag.store(true, Ordering::Release);
+                }
+                self.tool_busy
+                    .insert(id, format!("{}...", self.loc.tr("Tools_BtnCancel")));
+                ActivityLog::record(
+                    "WARN",
+                    "Tools",
+                    &format!("User cancelled transfer for {}", id.display_name()),
+                );
+                Task::none()
+            }
+            Message::SettingsToolDismissError(id) => {
+                self.tool_errors.remove(&id);
+                Task::none()
+            }
+            Message::SettingsToolDelete(id) => {
+                let Some(b) = self.backend.clone() else {
+                    return Task::none();
+                };
+                if self.active_tool_transfers.contains_key(&id) {
+                    return Task::none();
+                }
+                self.tool_errors.remove(&id);
+                self.tool_busy
+                    .insert(id, format!("{}...", self.loc.tr("Tools_BtnDelete")));
+                ActivityLog::record(
+                    "INFO",
+                    "Tools",
+                    &format!("User requested delete for {}", id.display_name()),
+                );
+                Task::perform(
+                    async move {
+                        let res = b
+                            .tool_updater
+                            .delete_tool(id)
+                            .await
+                            .map(|_| format!("Removed managed {}", id.display_name()))
+                            .map_err(|e| e.to_string());
+                        (id, res)
+                    },
+                    |(id, res)| Message::SettingsToolOpFinished(id, res),
+                )
+            }
+            Message::SettingsToolOpFinished(id, res) => {
+                self.tool_busy.remove(&id);
+                self.active_tool_transfers.remove(&id);
+                self.tool_drawer_anim_t.remove(&id);
+                self.tool_progress_shared.remove(&id);
+                let was_cancelled = self
+                    .tool_cancel_flags
+                    .remove(&id)
+                    .is_some_and(|f| f.load(Ordering::Acquire));
+                match res {
+                    Ok(msg) => {
+                        self.tool_errors.remove(&id);
+                        ActivityLog::record("INFO", "Tools", &msg);
+                        self.status_banner = Some(msg);
+                    }
+                    Err(e) => {
+                        if was_cancelled || e.to_ascii_lowercase().contains("canceled") {
+                            self.tool_errors.remove(&id);
+                            let msg = format!(
+                                "{}: {}",
+                                id.display_name(),
+                                self.loc.tr("Tools_Drawer_Cancelled")
+                            );
+                            ActivityLog::record("INFO", "Tools", &msg);
+                            self.status_banner = Some(msg);
+                        } else {
+                            let full = format!("{}: {e}", id.display_name());
+                            self.tool_errors.insert(id, e);
+                            ActivityLog::record("ERROR", "Tools", &full);
+                            self.status_banner = Some(full);
+                        }
+                    }
+                }
+                self.update(Message::SettingsScanTools)
+            }
+            Message::SettingsUpdateYtDlp => {
+                self.update(Message::SettingsToolDownload(ManagedToolId::YtDlp))
+            }
+            Message::SettingsUpdateFfmpeg => {
+                self.update(Message::SettingsToolDownload(ManagedToolId::Ffmpeg))
             }
             Message::SettingsCheckpointWal => {
                 let Some(b) = self.backend.clone() else {
@@ -3418,34 +5006,188 @@ impl JustDownItApp {
                     Message::ActionDone,
                 )
             }
+            Message::SettingsToggleDetailedLog(enabled) => {
+                self.draft_settings.enable_detailed_activity_log = enabled;
+                self.settings.enable_detailed_activity_log = enabled;
+                let sink =
+                    enabled.then(|| self.boot.paths.base_dir().join("logs").join("activity.log"));
+                ActivityLog::set_file_sink(sink);
+                ActivityLog::record(
+                    "INFO",
+                    "Diagnostics",
+                    if enabled {
+                        "Detailed file activity logging enabled"
+                    } else {
+                        "Detailed file activity logging disabled"
+                    },
+                );
+                self.activity_log_preview = ActivityLog::snapshot(240);
+                Task::none()
+            }
+            Message::SettingsRefreshActivityLog => {
+                self.activity_log_preview = ActivityLog::snapshot(240);
+                Task::none()
+            }
+            Message::SettingsCopyActivityLog => {
+                let snap = ActivityLog::snapshot(500);
+                self.status_banner = Some("Activity log copied to clipboard".to_string());
+                iced::clipboard::write(snap)
+            }
+            Message::SettingsOpenLogsFolder => {
+                let dir = self.boot.paths.base_dir().join("logs");
+                let _ = std::fs::create_dir_all(&dir);
+                self.update(Message::OpenExternalUrl(dir.to_string_lossy().into_owned()))
+            }
+            Message::SettingsClearActivityLog => {
+                ActivityLog::clear_all();
+                ActivityLog::record("INFO", "Diagnostics", "Activity logs cleared by user");
+                self.activity_log_preview = ActivityLog::snapshot(240);
+                self.status_banner = Some("Activity logs cleared".to_string());
+                Task::none()
+            }
             Message::SettingsSave => {
+                let prev_mini = self.settings.enable_mini_widget;
+                let prev_drop = self.settings.enable_drop_zone;
                 self.settings = self.draft_settings.clone();
+                let sink = self
+                    .settings
+                    .enable_detailed_activity_log
+                    .then(|| self.boot.paths.base_dir().join("logs").join("activity.log"));
+                ActivityLog::set_file_sink(sink);
+                ActivityLog::record("INFO", "Settings", "Settings saved & applied");
                 self.sync_draft_text_fields();
                 self.refresh_palette_and_loc();
                 let mut tasks = Vec::new();
-                if self.settings.enable_mini_widget {
-                    tasks.push(self.open_or_focus_window(WindowKind::MiniWidget));
-                } else {
+                if !self.settings.enable_mini_widget {
                     tasks.push(self.close_window_kind(&WindowKind::MiniWidget));
+                } else if !prev_mini {
+                    tasks.push(self.open_or_focus_window(WindowKind::MiniWidget));
                 }
-                if self.settings.enable_drop_zone {
-                    tasks.push(self.open_or_focus_window(WindowKind::DropZone));
-                } else {
+                if !self.settings.enable_drop_zone {
                     tasks.push(self.close_window_kind(&WindowKind::DropZone));
+                } else if !prev_drop {
+                    tasks.push(self.open_or_focus_window(WindowKind::DropZone));
                 }
                 if let Some(b) = self.backend.clone() {
                     let s = self.settings.clone();
+                    let saved_msg = self.loc.tr("Banner_SettingsSaved").to_string();
                     tasks.push(Task::perform(
                         async move {
                             b.apply_settings(&s)
                                 .await
-                                .map(|_| "Settings saved & applied".to_string())
+                                .map(|_| saved_msg)
                                 .map_err(|e| e.to_string())
                         },
                         Message::ActionDone,
                     ));
                 }
                 Task::batch(tasks)
+            }
+
+            // Animations, Mode Toast & Donate handlers
+            Message::AnimTick => {
+                if let Some(toast) = &self.mode_toast {
+                    if toast.is_expired() {
+                        self.mode_toast = None;
+                    }
+                }
+                let now = std::time::Instant::now();
+                let dt = self
+                    .last_anim_tick
+                    .map(|prev| now.saturating_duration_since(prev).as_secs_f32())
+                    .unwrap_or(0.016)
+                    .clamp(0.001, 0.05);
+                self.last_anim_tick = Some(now);
+
+                if self.settings.enable_animations {
+                    let target_insp = if self.inspector_expanded { 152.0 } else { 0.0 };
+                    self.inspector_anim_height = crate::theme::smooth_damp(
+                        self.inspector_anim_height,
+                        target_insp,
+                        20.0,
+                        dt,
+                    );
+                    if (self.inspector_anim_height - target_insp).abs() <= 1.0 {
+                        self.inspector_anim_height = target_insp;
+                    }
+
+                    let target_cat = if self.categories_expanded { 1.0 } else { 0.0 };
+                    self.categories_anim_t =
+                        crate::theme::smooth_damp(self.categories_anim_t, target_cat, 20.0, dt);
+                    if (self.categories_anim_t - target_cat).abs() <= 0.015 {
+                        self.categories_anim_t = target_cat;
+                    }
+
+                    let target_seg = if self.segment_tray_expanded { 1.0 } else { 0.0 };
+                    self.segment_tray_anim_t =
+                        crate::theme::smooth_damp(self.segment_tray_anim_t, target_seg, 20.0, dt);
+                    if (self.segment_tray_anim_t - target_seg).abs() <= 0.015 {
+                        self.segment_tray_anim_t = target_seg;
+                    }
+
+                    if self.sidebar_view_anim_t < 1.0 {
+                        self.sidebar_view_anim_t = (self.sidebar_view_anim_t + dt * 5.2).min(1.0);
+                        if self.sidebar_view_anim_t >= 0.985 {
+                            self.sidebar_view_anim_t = 1.0;
+                        }
+                    }
+                    if self.tab_transition_t < 1.0 {
+                        self.tab_transition_t = (self.tab_transition_t + dt * 5.0).min(1.0);
+                        if self.tab_transition_t >= 0.985 {
+                            self.tab_transition_t = 1.0;
+                        }
+                    }
+                    if self.window_open_anim_t < 1.0 {
+                        self.window_open_anim_t = (self.window_open_anim_t + dt * 4.8).min(1.0);
+                        if self.window_open_anim_t >= 0.985 {
+                            self.window_open_anim_t = 1.0;
+                        }
+                    }
+                    for val in self.tool_drawer_anim_t.values_mut() {
+                        *val = crate::theme::smooth_damp(*val, 1.0, 19.0, dt);
+                        if *val >= 0.985 {
+                            *val = 1.0;
+                        }
+                    }
+                    if self
+                        .mode_anim_start
+                        .is_some_and(|t| t.elapsed() >= Duration::from_millis(650))
+                    {
+                        self.mode_anim_start = None;
+                    }
+                } else {
+                    self.inspector_anim_height = if self.inspector_expanded { 152.0 } else { 0.0 };
+                    self.categories_anim_t = if self.categories_expanded { 1.0 } else { 0.0 };
+                    self.segment_tray_anim_t = if self.segment_tray_expanded { 1.0 } else { 0.0 };
+                    self.sidebar_view_anim_t = 1.0;
+                    self.tab_transition_t = 1.0;
+                    self.window_open_anim_t = 1.0;
+                    for val in self.tool_drawer_anim_t.values_mut() {
+                        *val = 1.0;
+                    }
+                    self.mode_anim_start = None;
+                }
+                if !self.has_active_animation() {
+                    self.last_anim_tick = None;
+                }
+                Task::none()
+            }
+            Message::DismissModeToast => {
+                self.mode_toast = None;
+                Task::none()
+            }
+            Message::DonateSelectTier(idx) => {
+                self.donate_selected_tier = idx.min(4);
+                self.donate_copied_feedback = None;
+                if self.settings.enable_animations {
+                    self.tab_transition_t = 0.0;
+                }
+                Task::none()
+            }
+            Message::DonateCopyField(val) => {
+                self.donate_copied_feedback =
+                    Some(format!("{} {val}", self.loc.tr("Donate_CopiedPrefix")));
+                iced::clipboard::write(val)
             }
 
             // Legal Notice, Power Countdown & external URLs
@@ -3502,10 +5244,15 @@ impl JustDownItApp {
                 self.power_countdown = None;
                 self.close_window_kind(&WindowKind::PowerCountdown)
             }
-            Message::OpenExternalUrl(url) => {
-                let _ = open::that(url);
-                Task::none()
-            }
+            Message::OpenExternalUrl(url) => Task::perform(
+                async move {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = open::that(url);
+                    })
+                    .await;
+                },
+                |_| Message::Noop,
+            ),
             Message::DismissBanner => {
                 self.status_banner = None;
                 Task::none()
@@ -3570,4 +5317,39 @@ fn infer_filename_hint(url: &str) -> String {
         .and_then(|n| n.to_str())
         .unwrap_or_default()
         .to_string()
+}
+
+fn is_known_media_platform_or_playlist(raw_url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let path_lower = parsed.path().to_ascii_lowercase();
+    if path_lower.ends_with(".m3u8") || path_lower.ends_with(".mpd") {
+        return true;
+    }
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    matches!(
+        host.as_str(),
+        "youtube.com"
+            | "www.youtube.com"
+            | "m.youtube.com"
+            | "music.youtube.com"
+            | "youtu.be"
+            | "tiktok.com"
+            | "www.tiktok.com"
+            | "vm.tiktok.com"
+            | "vimeo.com"
+            | "www.vimeo.com"
+            | "soundcloud.com"
+            | "www.soundcloud.com"
+            | "twitch.tv"
+            | "www.twitch.tv"
+            | "bilibili.com"
+            | "www.bilibili.com"
+            | "dailymotion.com"
+            | "www.dailymotion.com"
+    )
 }
