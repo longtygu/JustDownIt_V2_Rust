@@ -200,8 +200,11 @@ impl GitHubAppUpdater {
         });
         let client = reqwest::Client::builder()
             .user_agent(format!("JustDownIt-V2-Updater/{current_version}"))
+            .no_gzip()
+            .no_deflate()
+            .no_brotli()
             .connect_timeout(Duration::from_secs(15))
-            .read_timeout(Duration::from_secs(30))
+            .read_timeout(Duration::from_secs(45))
             .redirect(redirect_policy)
             .build()
             .expect("reqwest client");
@@ -432,6 +435,7 @@ impl GitHubAppUpdater {
         let resp = self
             .client
             .get(validated_url)
+            .header(reqwest::header::ACCEPT, "application/octet-stream")
             .send()
             .await
             .map_err(|e| CoreError::Http {
@@ -478,9 +482,9 @@ impl GitHubAppUpdater {
 
                 let now = Instant::now();
                 let dt = now.duration_since(last_report).as_secs_f64();
-                if dt >= 0.12 {
+                if last_bytes == 0 || dt >= 0.12 {
                     let delta_b = downloaded_bytes.saturating_sub(last_bytes) as f64;
-                    let inst_speed = delta_b / dt.max(0.001);
+                    let inst_speed = delta_b / dt.max(0.005);
                     smoothed_speed = if smoothed_speed <= 0.0 {
                         inst_speed
                     } else {

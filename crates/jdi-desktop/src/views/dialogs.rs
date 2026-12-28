@@ -2773,7 +2773,7 @@ fn view_app_update(app: &JustDownItApp, window_id: window::Id) -> Element<'_, Me
                     )
                     .padding([4, 6])
                 )
-                .height(Length::Fixed(132.0))
+                .height(Length::Fixed(142.0))
                 .style(move |_, st| p.scrollable_style(st))
             )
             .padding(8)
@@ -2854,7 +2854,7 @@ fn view_app_update(app: &JustDownItApp, window_id: window::Id) -> Element<'_, Me
             .color(p.text_muted),
         );
     } else {
-        for line in &ui.logs {
+        for line in ui.logs.iter().rev() {
             log_col = log_col.push(
                 text(line)
                     .font(mono_font(Weight::Normal))
@@ -2912,7 +2912,7 @@ fn view_app_update(app: &JustDownItApp, window_id: window::Id) -> Element<'_, Me
                 .color(p.text_muted),
             container(
                 scrollable(log_col)
-                    .height(Length::Fixed(78.0))
+                    .height(Length::Fixed(72.0))
                     .style(move |_, st| p.scrollable_style(st))
             )
             .padding([6, 8])
@@ -2943,22 +2943,44 @@ fn view_app_update(app: &JustDownItApp, window_id: window::Id) -> Element<'_, Me
         .on_press(Message::AppUpdateCancelDownload)
         .into()
     } else if ui.downloaded_path.is_some() {
-        button(
-            text(loc.tr("Update_BtnOpenFile"))
-                .font(ui_semibold())
-                .size(FONT_SM)
-                .color(Color::WHITE),
-        )
-        .padding([8, 16])
-        .style(move |_, st| p.colored_button(p.success, st))
-        .on_press(Message::AppUpdateOpenDownloaded)
+        row![
+            button(
+                text(loc.tr("Update_BtnOpenFile"))
+                    .font(ui_medium())
+                    .size(FONT_SM)
+            )
+            .padding([8, 13])
+            .style(move |_, st| p.secondary_button(false, st))
+            .on_press(Message::AppUpdateOpenDownloaded),
+            button(
+                row![
+                    icon(IconKind::Download, 13.0, Color::WHITE),
+                    text(loc.tr("Update_BtnInstallNow"))
+                        .font(ui_semibold())
+                        .size(FONT_SM)
+                        .color(Color::WHITE),
+                ]
+                .spacing(6)
+                .align_y(Vertical::Center)
+            )
+            .padding([8, 16])
+            .style(move |_, st| p.colored_button(p.success, st))
+            .on_press(Message::AppUpdateInstallNow),
+        ]
+        .spacing(8)
+        .align_y(Vertical::Center)
         .into()
     } else {
         let mut dl_btn = button(
-            text(loc.tr("Update_BtnDownloadNow"))
-                .font(ui_semibold())
-                .size(FONT_SM)
-                .color(Color::WHITE),
+            row![
+                icon(IconKind::Download, 13.0, Color::WHITE),
+                text(loc.tr("Update_BtnDownloadNow"))
+                    .font(ui_semibold())
+                    .size(FONT_SM)
+                    .color(Color::WHITE),
+            ]
+            .spacing(6)
+            .align_y(Vertical::Center),
         )
         .padding([8, 16])
         .style(move |_, st| p.primary_button(st));
@@ -2999,7 +3021,26 @@ fn view_app_update(app: &JustDownItApp, window_id: window::Id) -> Element<'_, Me
     .spacing(8)
     .align_y(Vertical::Center);
 
-    column![release_desc_card, transfer_card, footer]
-        .spacing(12)
-        .into()
+    let scroll_body = scrollable(
+        column![release_desc_card, transfer_card]
+            .spacing(12)
+            .padding(Padding {
+                top: 0.0,
+                right: 6.0,
+                bottom: 4.0,
+                left: 0.0,
+            }),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .style(move |_, st| p.scrollable_style(st));
+
+    column![
+        scroll_body,
+        Rule::horizontal(1).style(move |_| p.divider_rule()),
+        footer,
+    ]
+    .spacing(10)
+    .height(Length::Fill)
+    .into()
 }

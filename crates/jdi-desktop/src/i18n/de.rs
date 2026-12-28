@@ -388,6 +388,7 @@ pub fn lookup(key: &str) -> Option<&'static str> {
         "Update_StageCancelled" => "Download abgebrochen",
         "Update_StageFailed" => "Update fehlgeschlagen",
         "Update_BtnDownloadNow" => "Laden & Prüfen",
+        "Update_BtnInstallNow" => "Jetzt installieren & neu starten",
         "Update_BtnCancelDownload" => "Abbrechen",
         "Update_BtnOpenFile" => "Installer / Ordner öffnen",
         "Update_BtnRecheck" => "Erneut prüfen",

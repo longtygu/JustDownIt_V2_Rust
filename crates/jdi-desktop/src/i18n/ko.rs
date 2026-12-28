@@ -388,6 +388,7 @@ pub fn lookup(key: &str) -> Option<&'static str> {
         "Update_StageCancelled" => "다운로드 취소됨",
         "Update_StageFailed" => "업데이트 실패",
         "Update_BtnDownloadNow" => "다운로드 및 검증",
+        "Update_BtnInstallNow" => "지금 설치 및 재시작",
         "Update_BtnCancelDownload" => "취소",
         "Update_BtnOpenFile" => "설치 파일 / 폴더 열기",
         "Update_BtnRecheck" => "다시 확인",

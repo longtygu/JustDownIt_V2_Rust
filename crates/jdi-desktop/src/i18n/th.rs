@@ -388,6 +388,7 @@ pub fn lookup(key: &str) -> Option<&'static str> {
         "Update_StageCancelled" => "ยกเลิกการดาวน์โหลดแล้ว",
         "Update_StageFailed" => "อัปเดตล้มเหลว",
         "Update_BtnDownloadNow" => "ดาวน์โหลดและยืนยัน",
+        "Update_BtnInstallNow" => "ติดตั้งและรีสตาร์ททันที",
         "Update_BtnCancelDownload" => "ยกเลิก",
         "Update_BtnOpenFile" => "เปิดไฟล์ติดตั้ง / โฟลเดอร์",
         "Update_BtnRecheck" => "ตรวจซ้ำ",

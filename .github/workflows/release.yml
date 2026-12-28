@@ -120,38 +120,30 @@ jobs:
           if-no-files-found: ignore
 
   build-macos:
-    name: Package macOS (${{ matrix.arch_label }})
+    name: Package macOS (arm64 + x64)
     needs: [verify-version]
-    runs-on: macos-15
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        include:
-          - arch_label: arm64
-            rust_target: aarch64-apple-darwin
-          - arch_label: x64
-            rust_target: x86_64-apple-darwin
+    runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.rust_target }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - name: Cache Cargo build
         uses: Swatinem/rust-cache@v2
 
-      - name: Build & Package macOS .app (ad-hoc signed) + .dmg
+      - name: Build & Package macOS Apple Silicon (arm64) + Intel (x64) .dmg
         run: |
           chmod +x packaging/macos/package-macos.sh
-          ./packaging/macos/package-macos.sh "${{ needs.verify-version.outputs.version }}" "${{ matrix.arch_label }}" "${{ matrix.rust_target }}"
+          ./packaging/macos/package-macos.sh "${{ needs.verify-version.outputs.version }}" "arm64" "aarch64-apple-darwin"
+          ./packaging/macos/package-macos.sh "${{ needs.verify-version.outputs.version }}" "x64" "x86_64-apple-darwin"
 
-      - name: Upload macOS artifact
+      - name: Upload macOS artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: release-macos-${{ matrix.arch_label }}
+          name: release-macos
           path: dist/*.dmg
 
   publish:

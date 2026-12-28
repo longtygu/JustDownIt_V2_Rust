@@ -388,6 +388,7 @@ pub fn lookup(key: &str) -> Option<&'static str> {
         "Update_StageCancelled" => "Загрузка отменена",
         "Update_StageFailed" => "Ошибка обновления",
         "Update_BtnDownloadNow" => "Скачать и проверить",
+        "Update_BtnInstallNow" => "Установить и перезапустить",
         "Update_BtnCancelDownload" => "Отменить загрузку",
         "Update_BtnOpenFile" => "Открыть установщик / папку",
         "Update_BtnRecheck" => "Проверить снова",

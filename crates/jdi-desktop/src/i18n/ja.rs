@@ -388,6 +388,7 @@ pub fn lookup(key: &str) -> Option<&'static str> {
         "Update_StageCancelled" => "キャンセルされました",
         "Update_StageFailed" => "更新に失敗しました",
         "Update_BtnDownloadNow" => "ダウンロードして検証",
+        "Update_BtnInstallNow" => "インストールして再起動",
         "Update_BtnCancelDownload" => "中止",
         "Update_BtnOpenFile" => "インストーラー / フォルダを開く",
         "Update_BtnRecheck" => "再確認",

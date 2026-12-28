@@ -86,7 +86,7 @@ pub fn view(app: &JustDownItApp, window_id: window::Id) -> Element<'_, Message> 
         .map(|u| {
             (
                 format!("Update v{}", u.latest_version),
-                Message::OpenWindow(WindowKind::Settings),
+                Message::SettingsOpenUpdateDialog,
             )
         });
 

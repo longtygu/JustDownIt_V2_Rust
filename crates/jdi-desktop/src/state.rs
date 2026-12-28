@@ -791,6 +791,8 @@ pub enum Message {
     AppUpdateStartDownload,
     AppUpdateCancelDownload,
     AppUpdateDownloadFinished(std::result::Result<PathBuf, String>),
+    AppUpdateInstallNow,
+    AppUpdateInstallLaunched(std::result::Result<(String, bool), String>),
     AppUpdateOpenDownloaded,
     SettingsScanTools,
     SettingsToolsScanned(Vec<ManagedToolInfo>),
@@ -1569,7 +1571,7 @@ impl JustDownItApp {
             WindowKind::TaskDetails(_) => (Size::new(780.0, 560.0), window::Level::Normal, true),
             WindowKind::QueueManager => (Size::new(740.0, 560.0), window::Level::Normal, true),
             WindowKind::CategoryRules => (Size::new(780.0, 600.0), window::Level::Normal, true),
-            WindowKind::AppUpdate => (Size::new(700.0, 580.0), window::Level::Normal, true),
+            WindowKind::AppUpdate => (Size::new(740.0, 640.0), window::Level::Normal, true),
             WindowKind::Donate => (Size::new(710.0, 645.0), window::Level::Normal, false),
             WindowKind::LegalNotice => (Size::new(760.0, 600.0), window::Level::AlwaysOnTop, true),
             WindowKind::PowerCountdown => {
@@ -5082,7 +5084,18 @@ impl JustDownItApp {
             }
             Message::SettingsOpenUpdateDialog => {
                 let open_task = self.open_or_focus_window(WindowKind::AppUpdate);
-                if self.update_info.is_none() {
+                let busy = matches!(
+                    self.app_update_ui.stage,
+                    UpdateTransferStage::Checking
+                        | UpdateTransferStage::Downloading
+                        | UpdateTransferStage::VerifyingSha256
+                );
+                let should_check = !busy
+                    && self
+                        .update_info
+                        .as_ref()
+                        .is_none_or(|u| !u.is_update_available);
+                if should_check {
                     return Task::batch([open_task, self.update(Message::SettingsCheckAppUpdate)]);
                 }
                 open_task
@@ -5194,6 +5207,74 @@ impl JustDownItApp {
                 }
                 Task::none()
             }
+            Message::AppUpdateInstallNow => {
+                let Some(path) = self.app_update_ui.downloaded_path.clone() else {
+                    return Task::none();
+                };
+                let latest_ver = self
+                    .update_info
+                    .as_ref()
+                    .map(|u| u.latest_version.clone())
+                    .unwrap_or_else(|| "latest".to_string());
+                let updates_dir = self.boot.paths.base_dir().join("updates");
+                self.app_update_ui
+                    .push_log(format!("Launching verified update: {}", path.display()));
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            let ext = path
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .unwrap_or_default()
+                                .to_ascii_lowercase();
+                            if ext == "zip" {
+                                let out_dir =
+                                    updates_dir.join(format!("JustDownIt_v2_v{latest_ver}"));
+                                jdi_core::updates::github_updater::extract_update_zip_safely(
+                                    &path, &out_dir,
+                                )
+                                .map_err(|e| e.to_string())?;
+                                let _ = open::that(&out_dir);
+                                Ok((
+                                    format!("Extracted portable update to {}", out_dir.display()),
+                                    false,
+                                ))
+                            } else {
+                                open::that(&path).map_err(|e| {
+                                    format!("Failed to launch installer {}: {e}", path.display())
+                                })?;
+                                // Exit gracefully on Windows Setup.exe so Inno Setup can replace binaries cleanly.
+                                let should_exit = cfg!(windows) && ext == "exe";
+                                Ok((
+                                    format!("Launched installer {}", path.display()),
+                                    should_exit,
+                                ))
+                            }
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()))
+                    },
+                    Message::AppUpdateInstallLaunched,
+                )
+            }
+            Message::AppUpdateInstallLaunched(res) => match res {
+                Ok((msg, should_exit)) => {
+                    self.app_update_ui.status_message = msg.clone();
+                    self.app_update_ui.push_log(msg.clone());
+                    self.status_banner = Some(msg);
+                    if should_exit {
+                        return self.update(Message::QuitApp);
+                    }
+                    Task::none()
+                }
+                Err(e) => {
+                    self.app_update_ui.status_message = e.clone();
+                    self.app_update_ui
+                        .push_log(format!("Install launch error: {e}"));
+                    self.status_banner = Some(e);
+                    Task::none()
+                }
+            },
             Message::AppUpdateOpenDownloaded => {
                 if let Some(path) = self.app_update_ui.downloaded_path.clone() {
                     return Task::perform(
