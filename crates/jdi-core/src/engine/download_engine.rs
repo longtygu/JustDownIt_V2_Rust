@@ -11,7 +11,9 @@ use uuid::Uuid;
 
 use crate::automation::post_processor::{PostProcessOptions, PostProcessor};
 use crate::automation::site_rules::SiteRulesService;
-use crate::eco::eco_power::{compute_policy, EcoPolicy, EcoPowerService, PowerProfile};
+use crate::eco::eco_power::{
+    compute_policy, effective_speed_limit_bps, EcoPolicy, EcoPowerService, PowerProfile,
+};
 use crate::engine::backpressure::DiskBackpressureController;
 use crate::engine::bandwidth::TokenBucketBandwidthLimiter;
 use crate::engine::hash_verifier::HashVerifier;
@@ -138,26 +140,30 @@ impl DownloadEngine {
         queued_hint: usize,
     ) -> EcoPolicy {
         let clamped_req = requested_connections.clamp(1, 48);
-        if let Some(eco) = self.eco_power.read().as_ref() {
-            return eco.policy_for_download(clamped_req, file_total_bytes, queued_hint);
-        }
         let settings = self.settings.read().clone();
-        let profile = match self.platform.power().power_source() {
-            PowerSource::Battery => PowerProfile::Battery,
-            _ => PowerProfile::Ac,
+        let policy = if let Some(eco) = self.eco_power.read().as_ref() {
+            eco.policy_for_download(clamped_req, file_total_bytes, queued_hint)
+        } else {
+            let profile = match self.platform.power().power_source() {
+                PowerSource::Battery => PowerProfile::Battery,
+                _ => PowerProfile::Ac,
+            };
+            let fullscreen = self.platform.power().is_fullscreen_app_active();
+            let active = self.active_tasks.lock().len().max(1);
+            compute_policy(
+                &settings,
+                profile,
+                false,
+                active,
+                fullscreen,
+                clamped_req,
+                file_total_bytes,
+                queued_hint.max(active),
+            )
         };
-        let fullscreen = self.platform.power().is_fullscreen_app_active();
-        let active = self.active_tasks.lock().len().max(1);
-        compute_policy(
-            &settings,
-            profile,
-            false,
-            active,
-            fullscreen,
-            clamped_req,
-            file_total_bytes,
-            queued_hint.max(active),
-        )
+        let eff_limit = effective_speed_limit_bps(&settings, policy.effective_mode);
+        self.limiter.set_global_limit(eff_limit);
+        policy
     }
 
     fn sync_eco_active_count(&self) {
@@ -231,15 +237,18 @@ impl DownloadEngine {
     }
 
     pub fn update_settings(&self, new_settings: PortableSettings) {
+        let resolved_mode = if let Some(eco) = self.eco_power.read().as_ref() {
+            eco.update_settings(new_settings.clone());
+            eco.resolve_effective_mode(0, self.active_tasks.lock().len())
+        } else {
+            new_settings.performance_mode
+        };
         self.limiter
-            .set_global_limit(new_settings.global_speed_limit_bps.max(0) as u64);
+            .set_global_limit(effective_speed_limit_bps(&new_settings, resolved_mode));
         let desired_ram_mb =
             (new_settings.max_write_buffer_ram_mb.max(16) as usize).clamp(16, 1024);
         if self.backpressure.read().max_ram_mb() != desired_ram_mb {
             *self.backpressure.write() = Arc::new(DiskBackpressureController::new(desired_ram_mb));
-        }
-        if let Some(eco) = self.eco_power.read().as_ref() {
-            eco.update_settings(new_settings.clone());
         }
         *self.settings.write() = new_settings;
 

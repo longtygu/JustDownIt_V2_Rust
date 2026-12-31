@@ -161,6 +161,22 @@ impl ToolTransferUiState {
 }
 
 #[derive(Debug, Clone)]
+pub struct DownloadContextMenu {
+    pub download_id: String,
+    pub position: iced::Point,
+}
+
+pub fn performance_mode_index(mode: DownloadPerformanceMode) -> usize {
+    match mode {
+        DownloadPerformanceMode::Eco => 0,
+        DownloadPerformanceMode::Balance => 1,
+        DownloadPerformanceMode::Turbo => 2,
+        DownloadPerformanceMode::Heavy24x7 => 3,
+        DownloadPerformanceMode::Auto => 4,
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct AppUpdateUiState {
     pub stage: UpdateTransferStage,
     pub downloaded_bytes: u64,
@@ -170,6 +186,7 @@ pub struct AppUpdateUiState {
     pub status_message: String,
     pub downloaded_path: Option<PathBuf>,
     pub sha256_verified: bool,
+    pub speed_samples: Vec<f64>,
     pub logs: Vec<String>,
 }
 
@@ -184,6 +201,7 @@ impl Default for AppUpdateUiState {
             status_message: String::new(),
             downloaded_path: None,
             sha256_verified: false,
+            speed_samples: Vec::new(),
             logs: Vec::new(),
         }
     }
@@ -197,6 +215,14 @@ impl AppUpdateUiState {
                 (self.downloaded_bytes as f64 / self.total_bytes as f64).clamp(0.0, 1.0) as f32
             }
             _ => 0.0,
+        }
+    }
+
+    pub fn push_speed_sample(&mut self, bps: f64) {
+        self.speed_samples.push(bps.max(0.0));
+        if self.speed_samples.len() > 64 {
+            let excess = self.speed_samples.len() - 64;
+            self.speed_samples.drain(0..excess);
         }
     }
 
@@ -543,6 +569,8 @@ pub enum Message {
     OpenDownloadedFile(String),
     RevealDownloadFolder(String),
     CopyDownloadUrl(String),
+    CopyDownloadFilename(String),
+    RestartDownload(String),
     PreviewDownload(String),
     PreviewStarted(std::result::Result<String, String>),
     VerifyDownloadHash(String),
@@ -551,6 +579,11 @@ pub enum Message {
     ToggleSegmentTray,
     ToggleCompactSegments,
     SetPerformanceMode(DownloadPerformanceMode),
+    CursorMoved(window::Id, iced::Point),
+    MainWindowResized(window::Id, Size),
+    DownloadListScrolled,
+    OpenRowContextMenu(String),
+    CloseContextMenu,
 
     // Add Download Dialog
     AddUrlChanged(String),
@@ -718,6 +751,19 @@ pub enum Message {
     SettingsGlobalLimitChanged(String),
     SettingsStepGlobalLimit(i64),
     SettingsSetDraftPerformanceMode(DownloadPerformanceMode),
+    SettingsModeProfileConnsChanged(String),
+    SettingsModeProfileStepConns(i32),
+    SettingsModeProfileConcurrentChanged(String),
+    SettingsModeProfileStepConcurrent(i32),
+    SettingsModeProfileSpeedCapChanged(String),
+    SettingsModeProfileStepSpeedCap(i64),
+    SettingsModeProfileToggleEcoQos(bool),
+    SettingsModeProfileTogglePreventSleep(bool),
+    SettingsToggleAutoEcoBattery(bool),
+    SettingsToggleAutoEcoMinimized(bool),
+    SettingsAutoTurboLargeFileChanged(String),
+    SettingsStepAutoTurboLargeFile(i32),
+    SettingsResetModeProfiles,
     SettingsTogglePreventSleep(bool),
     SettingsToggleAutoTurbo(bool),
     SettingsToggleAutoReconnect(bool),
@@ -910,6 +956,10 @@ pub struct JustDownItApp {
     pub draft_remote_port_text: String,
     pub draft_mode_toast_secs_text: String,
     pub draft_ext_min_size_text: String,
+    pub draft_mode_conns_text: String,
+    pub draft_mode_concurrent_text: String,
+    pub draft_mode_speed_cap_text: String,
+    pub draft_auto_turbo_mb_text: String,
 
     // Per-Site Rules draft form (V1 parity)
     pub site_rule_draft_domain: String,
@@ -918,11 +968,16 @@ pub struct JustDownItApp {
     pub site_rule_draft_seq: bool,
     pub site_rule_draft_tls: bool,
 
-    // Smooth 60 FPS animation & floating Mode Switch Toast state
+    // Smooth 60 FPS animation, right-click context menu & floating Mode Switch Toast state
     pub mode_toast: Option<ModeToastState>,
     pub prev_performance_mode: DownloadPerformanceMode,
+    pub mode_slide_pos: f32,
     pub mode_anim_start: Option<std::time::Instant>,
     pub last_anim_tick: Option<std::time::Instant>,
+    pub last_list_scroll_at: Option<std::time::Instant>,
+    pub cursor_position: iced::Point,
+    pub main_window_size: Size,
+    pub context_menu: Option<DownloadContextMenu>,
     pub inspector_anim_height: f32,
     pub categories_anim_t: f32,
     pub segment_tray_anim_t: f32,
@@ -1049,6 +1104,22 @@ impl JustDownItApp {
                 settings.mode_toast_duration_ms as f64 / 1000.0
             ),
             draft_ext_min_size_text: settings.extension_intercept_min_size_mb.to_string(),
+            draft_mode_conns_text: settings
+                .performance_mode_profiles
+                .profile(settings.performance_mode)
+                .max_connections
+                .to_string(),
+            draft_mode_concurrent_text: settings
+                .performance_mode_profiles
+                .profile(settings.performance_mode)
+                .max_concurrent_downloads
+                .to_string(),
+            draft_mode_speed_cap_text: settings
+                .performance_mode_profiles
+                .profile(settings.performance_mode)
+                .speed_limit_kbps
+                .to_string(),
+            draft_auto_turbo_mb_text: settings.auto_turbo_large_file_mb.to_string(),
             site_rule_draft_domain: String::new(),
             site_rule_draft_max_conn: String::new(),
             site_rule_draft_speed_kbps: String::new(),
@@ -1056,8 +1127,13 @@ impl JustDownItApp {
             site_rule_draft_tls: false,
             mode_toast: None,
             prev_performance_mode: settings.performance_mode,
+            mode_slide_pos: performance_mode_index(settings.performance_mode) as f32,
             mode_anim_start: None,
             last_anim_tick: None,
+            last_list_scroll_at: None,
+            cursor_position: iced::Point::ORIGIN,
+            main_window_size: Size::new(1280.0, 780.0),
+            context_menu: None,
             inspector_anim_height: 152.0,
             categories_anim_t: 0.0,
             segment_tray_anim_t: 1.0,
@@ -1175,6 +1251,11 @@ impl JustDownItApp {
             format!("{:.1}", settings.mode_toast_duration_ms as f64 / 1000.0);
         let draft_ext_min_size_text = settings.extension_intercept_min_size_mb.to_string();
         let init_perf_mode = settings.performance_mode;
+        let init_mode_prof = settings
+            .performance_mode_profiles
+            .profile(init_perf_mode)
+            .clone();
+        let init_auto_turbo_mb = settings.auto_turbo_large_file_mb;
         let default_ext_dir = boot
             .paths
             .base_dir()
@@ -1249,6 +1330,10 @@ impl JustDownItApp {
             draft_remote_port_text,
             draft_mode_toast_secs_text,
             draft_ext_min_size_text,
+            draft_mode_conns_text: init_mode_prof.max_connections.to_string(),
+            draft_mode_concurrent_text: init_mode_prof.max_concurrent_downloads.to_string(),
+            draft_mode_speed_cap_text: init_mode_prof.speed_limit_kbps.to_string(),
+            draft_auto_turbo_mb_text: init_auto_turbo_mb.to_string(),
             site_rule_draft_domain: String::new(),
             site_rule_draft_max_conn: String::new(),
             site_rule_draft_speed_kbps: String::new(),
@@ -1256,8 +1341,13 @@ impl JustDownItApp {
             site_rule_draft_tls: false,
             mode_toast: None,
             prev_performance_mode: init_perf_mode,
+            mode_slide_pos: performance_mode_index(init_perf_mode) as f32,
             mode_anim_start: None,
             last_anim_tick: None,
+            last_list_scroll_at: None,
+            cursor_position: iced::Point::ORIGIN,
+            main_window_size: Size::new(1280.0, 780.0),
+            context_menu: None,
             inspector_anim_height: 152.0,
             categories_anim_t: 0.0,
             segment_tray_anim_t: 1.0,
@@ -1457,9 +1547,11 @@ impl JustDownItApp {
         let target_seg = if self.segment_tray_expanded { 1.0 } else { 0.0 };
         let seg_moving = (self.segment_tray_anim_t - target_seg).abs() > 0.006;
         let tool_drawer_moving = self.tool_drawer_anim_t.values().any(|&v| v < 0.992);
-        let mode_moving = self
-            .mode_anim_start
-            .is_some_and(|t| t.elapsed() < Duration::from_millis(280));
+        let target_mode_pos = performance_mode_index(self.settings.performance_mode) as f32;
+        let mode_moving = (self.mode_slide_pos - target_mode_pos).abs() > 0.004
+            || self
+                .mode_anim_start
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(320));
         insp_moving
             || cat_moving
             || seg_moving
@@ -1528,6 +1620,16 @@ impl JustDownItApp {
                 iced::Event::Window(window::Event::FileDropped(path)) => {
                     Some(Message::FileDropped(id, path))
                 }
+                iced::Event::Window(window::Event::Resized(size)) => {
+                    Some(Message::MainWindowResized(id, size))
+                }
+                iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
+                    Some(Message::CursorMoved(id, position))
+                }
+                iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                    key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                    ..
+                }) => Some(Message::CloseContextMenu),
                 _ => None,
             }),
         ];
@@ -1671,6 +1773,14 @@ impl JustDownItApp {
             .draft_settings
             .extension_intercept_min_size_mb
             .to_string();
+        let prof = self
+            .draft_settings
+            .performance_mode_profiles
+            .profile(self.draft_settings.performance_mode);
+        self.draft_mode_conns_text = prof.max_connections.to_string();
+        self.draft_mode_concurrent_text = prof.max_concurrent_downloads.to_string();
+        self.draft_mode_speed_cap_text = prof.speed_limit_kbps.to_string();
+        self.draft_auto_turbo_mb_text = self.draft_settings.auto_turbo_large_file_mb.to_string();
     }
 
     fn reload_downloads_task(&mut self) -> Task<Message> {
@@ -1716,6 +1826,9 @@ impl JustDownItApp {
                     }
                     self.settings = loaded_settings.clone();
                     self.draft_settings = loaded_settings.clone();
+                    self.prev_performance_mode = self.settings.performance_mode;
+                    self.mode_slide_pos =
+                        performance_mode_index(self.settings.performance_mode) as f32;
                     self.sync_draft_text_fields();
                     self.refresh_palette_and_loc();
                     let sink = loaded_settings
@@ -1878,7 +1991,13 @@ impl JustDownItApp {
                     let rev = b.engine.data_revision();
                     let rev_changed = rev != self.last_seen_engine_rev;
                     let safety_refresh = self.tick_counter.is_multiple_of(60);
-                    if (rev_changed || safety_refresh) && !self.downloads_reload_in_flight {
+                    let actively_scrolling = self
+                        .last_list_scroll_at
+                        .is_some_and(|t| t.elapsed() < Duration::from_millis(320));
+                    if (rev_changed || safety_refresh)
+                        && !self.downloads_reload_in_flight
+                        && !actively_scrolling
+                    {
                         self.last_seen_engine_rev = rev;
                         let bc_opt = self.backend.clone();
                         let sel_logs_id = if self.inspector_tab == InspectorTab::Logs
@@ -1910,6 +2029,7 @@ impl JustDownItApp {
                         self.app_update_ui.total_bytes = snap.total_bytes;
                         self.app_update_ui.speed_bps = snap.speed_bps;
                         self.app_update_ui.eta_seconds = snap.eta_seconds;
+                        self.app_update_ui.push_speed_sample(snap.speed_bps);
                         if !snap.message.is_empty() {
                             self.app_update_ui.status_message = snap.message.clone();
                         }
@@ -2225,6 +2345,7 @@ impl JustDownItApp {
             }
 
             Message::OpenWindow(kind) => {
+                self.context_menu = None;
                 if kind == WindowKind::Settings {
                     self.draft_settings = self.settings.clone();
                     self.sync_draft_text_fields();
@@ -2563,6 +2684,7 @@ impl JustDownItApp {
                 Task::none()
             }
             Message::StartDownload(id) | Message::ResumeDownload(id) => {
+                self.context_menu = None;
                 let Some(b) = self.backend.clone() else {
                     return Task::none();
                 };
@@ -2582,6 +2704,7 @@ impl JustDownItApp {
                 )
             }
             Message::PauseDownload(id) => {
+                self.context_menu = None;
                 let Some(b) = self.backend.clone() else {
                     return Task::none();
                 };
@@ -2612,6 +2735,7 @@ impl JustDownItApp {
                 )
             }
             Message::DeleteDownload(id, delete_file) => {
+                self.context_menu = None;
                 let Some(b) = self.backend.clone() else {
                     return Task::none();
                 };
@@ -2707,6 +2831,7 @@ impl JustDownItApp {
                 )
             }
             Message::OpenDownloadedFile(id) => {
+                self.context_menu = None;
                 if let Some(d) = self.downloads.iter().find(|d| d.id == id) {
                     let target = if std::path::Path::new(&d.final_path).exists() {
                         d.final_path.clone()
@@ -2718,6 +2843,7 @@ impl JustDownItApp {
                 Task::none()
             }
             Message::RevealDownloadFolder(id) => {
+                self.context_menu = None;
                 if let Some(d) = self.downloads.iter().find(|d| d.id == id) {
                     let path = if std::path::Path::new(&d.final_path).exists() {
                         PathBuf::from(&d.final_path)
@@ -2729,6 +2855,7 @@ impl JustDownItApp {
                 Task::none()
             }
             Message::CopyDownloadUrl(id) => {
+                self.context_menu = None;
                 if let Some(d) = self.downloads.iter().find(|d| d.id == id) {
                     let url = d.url.clone();
                     self.last_clipboard_text = url.clone();
@@ -2853,6 +2980,10 @@ impl JustDownItApp {
                 self.draft_settings.apply_performance_mode(mode);
                 self.sync_draft_text_fields();
                 self.mode_anim_start = Some(std::time::Instant::now());
+                self.last_anim_tick = Some(std::time::Instant::now());
+                if !self.settings.enable_animations {
+                    self.mode_slide_pos = performance_mode_index(mode) as f32;
+                }
                 self.mode_toast = Some(ModeToastState {
                     mode,
                     shown_at: std::time::Instant::now(),
@@ -2874,6 +3005,70 @@ impl JustDownItApp {
                     );
                 }
                 Task::none()
+            }
+            Message::CursorMoved(win_id, pos) => {
+                if self.windows.get(&win_id) == Some(&WindowKind::Main) {
+                    self.cursor_position = pos;
+                }
+                Task::none()
+            }
+            Message::MainWindowResized(win_id, size) => {
+                if self.windows.get(&win_id) == Some(&WindowKind::Main)
+                    && size.width >= 600.0
+                    && size.height >= 400.0
+                {
+                    self.main_window_size = size;
+                }
+                self.context_menu = None;
+                Task::none()
+            }
+            Message::DownloadListScrolled => {
+                self.last_list_scroll_at = Some(std::time::Instant::now());
+                if self.context_menu.is_some() {
+                    self.context_menu = None;
+                }
+                Task::none()
+            }
+            Message::OpenRowContextMenu(id) => {
+                self.context_menu = Some(DownloadContextMenu {
+                    download_id: id.clone(),
+                    position: self.cursor_position,
+                });
+                self.update(Message::SelectDownload(id))
+            }
+            Message::CloseContextMenu => {
+                self.context_menu = None;
+                Task::none()
+            }
+            Message::CopyDownloadFilename(id) => {
+                self.context_menu = None;
+                if let Some(item) = self.downloads.iter().find(|d| d.id == id) {
+                    let name = item.filename.clone();
+                    self.status_banner = Some(format!("Copied: {name}"));
+                    return iced::clipboard::write(name);
+                }
+                Task::none()
+            }
+            Message::RestartDownload(id) => {
+                self.context_menu = None;
+                let Some(b) = self.backend.clone() else {
+                    return Task::none();
+                };
+                let settings_snapshot = self.settings.clone();
+                Task::perform(
+                    async move {
+                        let _ = b.engine.pause(&id).await;
+                        let _ = b
+                            .ensure_torrent_ready_for_item(&id, &settings_snapshot)
+                            .await;
+                        b.engine
+                            .resume(&id)
+                            .await
+                            .map(|_| "Restarted download".to_string())
+                            .map_err(|e| e.to_string())
+                    },
+                    Message::ActionDone,
+                )
             }
 
             // Add Download Dialog handlers
@@ -4398,20 +4593,40 @@ impl JustDownItApp {
             Message::SettingsMaxConnChanged(v) => {
                 self.draft_max_conn_text = v.clone();
                 if let Ok(n) = v.trim().parse::<i32>() {
-                    self.draft_settings.default_max_connections = n.clamp(1, 48);
+                    let clamped = n.clamp(1, 48);
+                    let mode = self.draft_settings.performance_mode;
+                    self.draft_settings.default_max_connections = clamped;
+                    self.draft_settings
+                        .performance_mode_profiles
+                        .profile_mut(mode)
+                        .max_connections = clamped;
+                    self.draft_mode_conns_text = clamped.to_string();
                 }
                 Task::none()
             }
             Message::SettingsStepMaxConn(delta) => {
                 let next = (self.draft_settings.default_max_connections + delta).clamp(1, 48);
+                let mode = self.draft_settings.performance_mode;
                 self.draft_settings.default_max_connections = next;
+                self.draft_settings
+                    .performance_mode_profiles
+                    .profile_mut(mode)
+                    .max_connections = next;
                 self.draft_max_conn_text = next.to_string();
+                self.draft_mode_conns_text = next.to_string();
                 Task::none()
             }
             Message::SettingsMaxConcurrentChanged(v) => {
                 self.draft_max_concurrent_text = v.clone();
                 if let Ok(n) = v.trim().parse::<i32>() {
-                    self.draft_settings.max_concurrent_downloads = n.clamp(1, 16);
+                    let clamped = n.clamp(1, 16);
+                    let mode = self.draft_settings.performance_mode;
+                    self.draft_settings.max_concurrent_downloads = clamped;
+                    self.draft_settings
+                        .performance_mode_profiles
+                        .profile_mut(mode)
+                        .max_concurrent_downloads = clamped;
+                    self.draft_mode_concurrent_text = clamped.to_string();
                 }
                 Task::none()
             }
@@ -4434,8 +4649,152 @@ impl JustDownItApp {
                 self.sync_draft_text_fields();
                 Task::none()
             }
-            Message::SettingsTogglePreventSleep(v) => {
+            Message::SettingsModeProfileConnsChanged(v) => {
+                self.draft_mode_conns_text = v.clone();
+                if let Ok(n) = v.trim().parse::<i32>() {
+                    let clamped = n.clamp(1, 48);
+                    let mode = self.draft_settings.performance_mode;
+                    self.draft_settings
+                        .performance_mode_profiles
+                        .profile_mut(mode)
+                        .max_connections = clamped;
+                    self.draft_settings.default_max_connections = clamped;
+                    self.draft_max_conn_text = clamped.to_string();
+                }
+                Task::none()
+            }
+            Message::SettingsModeProfileStepConns(delta) => {
+                let mode = self.draft_settings.performance_mode;
+                let cur = self
+                    .draft_settings
+                    .performance_mode_profiles
+                    .profile(mode)
+                    .max_connections;
+                let next = (cur + delta).clamp(1, 48);
+                self.draft_settings
+                    .performance_mode_profiles
+                    .profile_mut(mode)
+                    .max_connections = next;
+                self.draft_settings.default_max_connections = next;
+                self.draft_mode_conns_text = next.to_string();
+                self.draft_max_conn_text = next.to_string();
+                Task::none()
+            }
+            Message::SettingsModeProfileConcurrentChanged(v) => {
+                self.draft_mode_concurrent_text = v.clone();
+                if let Ok(n) = v.trim().parse::<i32>() {
+                    let clamped = n.clamp(1, 16);
+                    let mode = self.draft_settings.performance_mode;
+                    self.draft_settings
+                        .performance_mode_profiles
+                        .profile_mut(mode)
+                        .max_concurrent_downloads = clamped;
+                    self.draft_settings.max_concurrent_downloads = clamped;
+                    self.draft_max_concurrent_text = clamped.to_string();
+                }
+                Task::none()
+            }
+            Message::SettingsModeProfileStepConcurrent(delta) => {
+                let mode = self.draft_settings.performance_mode;
+                let cur = self
+                    .draft_settings
+                    .performance_mode_profiles
+                    .profile(mode)
+                    .max_concurrent_downloads;
+                let next = (cur + delta).clamp(1, 16);
+                self.draft_settings
+                    .performance_mode_profiles
+                    .profile_mut(mode)
+                    .max_concurrent_downloads = next;
+                self.draft_settings.max_concurrent_downloads = next;
+                self.draft_mode_concurrent_text = next.to_string();
+                self.draft_max_concurrent_text = next.to_string();
+                Task::none()
+            }
+            Message::SettingsModeProfileSpeedCapChanged(v) => {
+                self.draft_mode_speed_cap_text = v.clone();
+                if let Ok(kbps) = v.trim().parse::<i64>() {
+                    let clamped = kbps.max(0);
+                    let mode = self.draft_settings.performance_mode;
+                    self.draft_settings
+                        .performance_mode_profiles
+                        .profile_mut(mode)
+                        .speed_limit_kbps = clamped;
+                }
+                Task::none()
+            }
+            Message::SettingsModeProfileStepSpeedCap(delta) => {
+                let mode = self.draft_settings.performance_mode;
+                let cur = self
+                    .draft_settings
+                    .performance_mode_profiles
+                    .profile(mode)
+                    .speed_limit_kbps;
+                let next = (cur + delta).max(0);
+                self.draft_settings
+                    .performance_mode_profiles
+                    .profile_mut(mode)
+                    .speed_limit_kbps = next;
+                self.draft_mode_speed_cap_text = next.to_string();
+                Task::none()
+            }
+            Message::SettingsModeProfileToggleEcoQos(v) => {
+                let mode = self.draft_settings.performance_mode;
+                self.draft_settings
+                    .performance_mode_profiles
+                    .profile_mut(mode)
+                    .low_impact_eco_qos = v;
+                self.draft_settings.low_impact_performance_mode = v;
+                Task::none()
+            }
+            Message::SettingsModeProfileTogglePreventSleep(v) => {
+                let mode = self.draft_settings.performance_mode;
+                self.draft_settings
+                    .performance_mode_profiles
+                    .profile_mut(mode)
+                    .prevent_sleep = v;
                 self.draft_settings.prevent_sleep_while_downloading = v;
+                Task::none()
+            }
+            Message::SettingsToggleAutoEcoBattery(v) => {
+                self.draft_settings.auto_eco_on_battery = v;
+                Task::none()
+            }
+            Message::SettingsToggleAutoEcoMinimized(v) => {
+                self.draft_settings.auto_eco_on_minimized = v;
+                Task::none()
+            }
+            Message::SettingsAutoTurboLargeFileChanged(v) => {
+                self.draft_auto_turbo_mb_text = v.clone();
+                if let Ok(mb) = v.trim().parse::<i32>() {
+                    self.draft_settings.auto_turbo_large_file_mb = mb.clamp(32, 10_240);
+                }
+                Task::none()
+            }
+            Message::SettingsStepAutoTurboLargeFile(delta) => {
+                let next = (self.draft_settings.auto_turbo_large_file_mb + delta).clamp(32, 10_240);
+                self.draft_settings.auto_turbo_large_file_mb = next;
+                self.draft_auto_turbo_mb_text = next.to_string();
+                Task::none()
+            }
+            Message::SettingsResetModeProfiles => {
+                let cur_mode = self.draft_settings.performance_mode;
+                self.draft_settings.performance_mode_profiles =
+                    jdi_core::models::PerformanceModeProfiles::default();
+                self.draft_settings.auto_eco_on_battery = true;
+                self.draft_settings.auto_eco_on_minimized = true;
+                self.draft_settings.auto_turbo_large_file_mb = 64;
+                self.draft_settings.apply_performance_mode(cur_mode);
+                self.sync_draft_text_fields();
+                Task::none()
+            }
+            Message::SettingsTogglePreventSleep(v) => {
+                let mode = self.draft_settings.performance_mode;
+                self.draft_settings.prevent_sleep_while_downloading = v;
+                self.draft_settings
+                    .performance_mode_profiles
+                    .profile_mut(mode)
+                    .prevent_sleep = v;
                 Task::none()
             }
             Message::SettingsToggleAutoTurbo(v) => {
@@ -4447,7 +4806,12 @@ impl JustDownItApp {
                 Task::none()
             }
             Message::SettingsToggleLowImpact(v) => {
+                let mode = self.draft_settings.performance_mode;
                 self.draft_settings.low_impact_performance_mode = v;
+                self.draft_settings
+                    .performance_mode_profiles
+                    .profile_mut(mode)
+                    .low_impact_eco_qos = v;
                 Task::none()
             }
             Message::SettingsMinFreeDiskChanged(v) => {
@@ -5147,7 +5511,15 @@ impl JustDownItApp {
                 )
             }
             Message::SettingsOpenUpdateDialog => {
-                let open_task = self.open_or_focus_window(WindowKind::AppUpdate);
+                // Embed the entire App Update view directly inside Settings -> Updates tab
+                // instead of opening a separate popup window.
+                if !self.windows.values().any(|k| *k == WindowKind::Settings) {
+                    self.draft_settings = self.settings.clone();
+                    self.sync_draft_text_fields();
+                }
+                self.settings_tab = SettingsTab::Updates;
+                let close_old = self.close_window_kind(&WindowKind::AppUpdate);
+                let open_settings = self.open_or_focus_window(WindowKind::Settings);
                 let busy = matches!(
                     self.app_update_ui.stage,
                     UpdateTransferStage::Checking
@@ -5160,9 +5532,13 @@ impl JustDownItApp {
                         .as_ref()
                         .is_none_or(|u| !u.is_update_available);
                 if should_check {
-                    return Task::batch([open_task, self.update(Message::SettingsCheckAppUpdate)]);
+                    return Task::batch([
+                        close_old,
+                        open_settings,
+                        self.update(Message::SettingsCheckAppUpdate),
+                    ]);
                 }
-                open_task
+                Task::batch([close_old, open_settings])
             }
             Message::AppUpdateChecked(res) => {
                 match res {
@@ -5214,6 +5590,7 @@ impl JustDownItApp {
                 self.app_update_ui.eta_seconds = None;
                 self.app_update_ui.sha256_verified = false;
                 self.app_update_ui.downloaded_path = None;
+                self.app_update_ui.speed_samples.clear();
                 self.app_update_ui.push_log(format!(
                     "Starting download: {} ({} bytes)",
                     info.asset_name.as_deref().unwrap_or("release package"),
@@ -5637,6 +6014,13 @@ impl JustDownItApp {
                 let prev_mini = self.settings.enable_mini_widget;
                 let prev_drop = self.settings.enable_drop_zone;
                 self.settings = self.draft_settings.clone();
+                if self.settings.enable_animations {
+                    self.mode_anim_start = Some(std::time::Instant::now());
+                    self.last_anim_tick = Some(std::time::Instant::now());
+                } else {
+                    self.mode_slide_pos =
+                        performance_mode_index(self.settings.performance_mode) as f32;
+                }
                 let sink = self
                     .settings
                     .enable_detailed_activity_log
@@ -5737,9 +6121,16 @@ impl JustDownItApp {
                             *val = 1.0;
                         }
                     }
+                    let target_mode_pos =
+                        performance_mode_index(self.settings.performance_mode) as f32;
+                    self.mode_slide_pos =
+                        crate::theme::smooth_damp(self.mode_slide_pos, target_mode_pos, 18.0, dt);
+                    if (self.mode_slide_pos - target_mode_pos).abs() <= 0.004 {
+                        self.mode_slide_pos = target_mode_pos;
+                    }
                     if self
                         .mode_anim_start
-                        .is_some_and(|t| t.elapsed() >= Duration::from_millis(280))
+                        .is_some_and(|t| t.elapsed() >= Duration::from_millis(320))
                     {
                         self.mode_anim_start = None;
                     }
@@ -5753,6 +6144,8 @@ impl JustDownItApp {
                     for val in self.tool_drawer_anim_t.values_mut() {
                         *val = 1.0;
                     }
+                    self.mode_slide_pos =
+                        performance_mode_index(self.settings.performance_mode) as f32;
                     self.mode_anim_start = None;
                 }
                 if !self.has_active_animation() {
@@ -5767,9 +6160,6 @@ impl JustDownItApp {
             Message::DonateSelectTier(idx) => {
                 self.donate_selected_tier = idx.min(4);
                 self.donate_copied_feedback = None;
-                if self.settings.enable_animations {
-                    self.tab_transition_t = 0.0;
-                }
                 Task::none()
             }
             Message::DonateCopyField(val) => {

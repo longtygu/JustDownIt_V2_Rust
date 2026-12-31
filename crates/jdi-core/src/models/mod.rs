@@ -13,4 +13,7 @@ pub use enums::{
     DownloadStatus, HashAlgorithmType, PostCompletionAction, PostProcessActionType, PowerSource,
     ProxyType,
 };
-pub use settings::{CustomPostProcessRule, PortableSettings, SiteRule};
+pub use settings::{
+    CustomPostProcessRule, PerformanceModeProfile, PerformanceModeProfiles, PortableSettings,
+    SiteRule,
+};

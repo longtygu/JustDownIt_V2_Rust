@@ -311,7 +311,7 @@ impl MediaToolUpdaterService {
             }
         });
         let client = reqwest::Client::builder()
-            .user_agent("JustDownIt/1.0.4")
+            .user_agent("JustDownIt/1.0.5")
             .redirect(https_only)
             .connect_timeout(Duration::from_secs(15))
             .read_timeout(Duration::from_secs(30))
@@ -329,7 +329,7 @@ impl MediaToolUpdaterService {
         let mut svc = Self::new(bin_dir);
         if trimmed.starts_with("http://") {
             svc.client = reqwest::Client::builder()
-                .user_agent("JustDownIt/1.0.4")
+                .user_agent("JustDownIt/1.0.5")
                 .redirect(reqwest::redirect::Policy::limited(5))
                 .connect_timeout(Duration::from_secs(15))
                 .read_timeout(Duration::from_secs(30))

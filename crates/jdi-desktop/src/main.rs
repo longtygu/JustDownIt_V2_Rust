@@ -138,6 +138,8 @@ fn main() -> iced::Result {
         JustDownItApp::update,
         JustDownItApp::view,
     )
+    .font(jdi_desktop::theme::NOTO_SANS_REGULAR_TTF)
+    .font(jdi_desktop::theme::NOTO_SANS_BOLD_TTF)
     .settings(iced::Settings {
         default_font: jdi_desktop::theme::ui_regular(),
         default_text_size: iced::Pixels(startup_text_size),

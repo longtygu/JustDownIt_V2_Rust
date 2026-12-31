@@ -9,8 +9,9 @@ To respect upstream licenses and multimedia codec patent rules, **JustDownIt V2 
 - **yt-dlp** (`https://github.com/yt-dlp/yt-dlp`) — The Unlicense (Public Domain)
 - **FFmpeg** (`https://ffmpeg.org`) — LGPL v2.1+ / GPL v2+ depending on the upstream build configuration selected by the user
 
-## 2. Design Attribution
+## 2. Bundled Fonts & Design Attribution
 
+- **Google Noto Sans** (`https://github.com/notofonts/noto-fonts`) — SIL Open Font License, Version 1.1 (OFL-1.1). `NotoSans-Regular.ttf` and `NotoSans-Bold.ttf` are embedded in `jdi-desktop` as the default cross-platform multilingual UI font with full Vietnamese, Latin, Greek, and Cyrillic glyph support.
 - **Prism Download Manager** (`https://github.com/FortoGraphy/prism-download-manager`) — MIT License, Copyright (c) 2026 Jan Sechovec and Prism contributors. Inspired selected patterns in `jdi-core::engine::zone`, `jdi-core::media::converter` (Shrink-to-Size), `jdi-core::media::sponsorblock`, `jdi-native-host` (Stdio MCP/CLI), and Sigstore build provenance in Release CI.
 
 ## 3. Rust Crate Dependencies

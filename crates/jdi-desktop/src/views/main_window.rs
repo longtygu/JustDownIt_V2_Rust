@@ -1,8 +1,8 @@
 use iced::alignment::Vertical;
 use iced::font::Weight;
 use iced::widget::{
-    button, column, container, horizontal_space, pick_list, progress_bar, row, scrollable, stack,
-    text_input, tooltip, vertical_space, Column, Row, Rule,
+    button, column, container, horizontal_space, mouse_area, pick_list, progress_bar, row,
+    scrollable, stack, text_input, tooltip, vertical_space, Column, Row, Rule,
 };
 use iced::{window, Background, Border, Color, Element, Length, Padding, Shadow};
 use jdi_core::models::{ChunkState, DownloadPerformanceMode, DownloadProtocol, DownloadStatus};
@@ -139,17 +139,240 @@ pub fn view(app: &JustDownItApp, window_id: window::Id) -> Element<'_, Message> 
 
     root = root.push(body).push(h_divider(p)).push(statusbar);
 
-    let base_view = container(root)
+    let base_view: Element<'_, Message> = container(root)
         .width(Length::Fill)
         .height(Length::Fill)
-        .style(move |_| p.surface_container());
+        .style(move |_| p.surface_container())
+        .into();
 
+    let mut layers = stack![base_view];
     if let Some(toast) = &app.mode_toast {
-        let overlay = build_mode_toast_overlay(app, toast);
-        return stack![base_view, overlay].into();
+        layers = layers.push(build_mode_toast_overlay(app, toast));
+    }
+    if let Some(ctx) = &app.context_menu {
+        if let Some(overlay) = build_row_context_menu_overlay(app, ctx) {
+            layers = layers.push(overlay);
+        }
     }
 
-    base_view.into()
+    layers.into()
+}
+
+fn build_row_context_menu_overlay<'a>(
+    app: &'a JustDownItApp,
+    ctx: &'a crate::state::DownloadContextMenu,
+) -> Option<Element<'a, Message>> {
+    let item = app.downloads.iter().find(|d| d.id == ctx.download_id)?;
+    let p = app.palette;
+    let loc = &app.loc;
+    let live = app.live_snapshots.get(&item.id);
+    let st = live.map(|s| s.status).unwrap_or(item.status);
+    let is_active = matches!(
+        st,
+        DownloadStatus::Downloading
+            | DownloadStatus::Probing
+            | DownloadStatus::Verifying
+            | DownloadStatus::PostProcessing
+            | DownloadStatus::Seeding
+    );
+    let is_completed = st == DownloadStatus::Completed;
+
+    let menu_w = 236.0_f32;
+    let menu_h = 388.0_f32;
+    let max_x = (app.main_window_size.width - menu_w - 12.0).max(8.0);
+    let max_y = (app.main_window_size.height - menu_h - 12.0).max(40.0);
+    let x = ctx.position.x.clamp(8.0, max_x);
+    let y = ctx.position.y.clamp(40.0, max_y);
+
+    let menu_item = |ic: IconKind,
+                     ic_col: Color,
+                     label: &'static str,
+                     txt_col: Color,
+                     msg: Message|
+     -> Element<'a, Message> {
+        button(
+            row![
+                icon(ic, 13.0, ic_col),
+                text(label)
+                    .font(ui_medium())
+                    .size(12.0)
+                    .color(txt_col)
+                    .wrapping(iced::widget::text::Wrapping::None),
+            ]
+            .spacing(9)
+            .align_y(Vertical::Center),
+        )
+        .width(Length::Fill)
+        .padding([6, 10])
+        .style(move |_, status| {
+            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: if hovered {
+                    Some(Background::Color(mix(
+                        p.card,
+                        p.accent,
+                        if p.is_dark { 0.24 } else { 0.14 },
+                    )))
+                } else {
+                    None
+                },
+                text_color: txt_col,
+                border: Border {
+                    color: Color::TRANSPARENT,
+                    width: 0.0,
+                    radius: 6.0.into(),
+                },
+                shadow: Shadow::default(),
+            }
+        })
+        .on_press(msg)
+        .into()
+    };
+
+    let id = item.id.clone();
+    let header_name = truncate_filename(&item.filename, 26);
+
+    let mut items = Column::new().spacing(2);
+    items = items.push(
+        container(
+            text(header_name)
+                .font(ui_bold())
+                .size(11.0)
+                .color(p.text_muted)
+                .wrapping(iced::widget::text::Wrapping::None),
+        )
+        .padding([4, 10]),
+    );
+    items = items.push(h_divider(p));
+
+    if is_active {
+        items = items.push(menu_item(
+            IconKind::Pause,
+            p.warning,
+            loc.tr("Action_Pause"),
+            p.text_primary,
+            Message::PauseDownload(id.clone()),
+        ));
+    } else if !is_completed {
+        items = items.push(menu_item(
+            IconKind::Play,
+            p.success,
+            loc.tr("Action_Resume"),
+            p.text_primary,
+            Message::ResumeDownload(id.clone()),
+        ));
+    }
+
+    if !is_completed {
+        items = items.push(menu_item(
+            IconKind::Refresh,
+            p.accent_vivid,
+            loc.tr("Ctx_RetryRestart"),
+            p.text_primary,
+            Message::RestartDownload(id.clone()),
+        ));
+    }
+
+    items = items.push(h_divider(p));
+
+    if is_completed {
+        items = items.push(menu_item(
+            IconKind::CheckCircle,
+            p.success,
+            loc.tr("Ctx_OpenFile"),
+            p.text_primary,
+            Message::OpenDownloadedFile(id.clone()),
+        ));
+    }
+    items = items.push(menu_item(
+        IconKind::Folder,
+        Color::from_rgb8(0xFB, 0xBF, 0x24),
+        loc.tr("Ctx_OpenFolder"),
+        p.text_primary,
+        Message::RevealDownloadFolder(id.clone()),
+    ));
+    items = items.push(menu_item(
+        IconKind::Copy,
+        p.text_secondary,
+        loc.tr("Ctx_CopyUrl"),
+        p.text_primary,
+        Message::CopyDownloadUrl(id.clone()),
+    ));
+    items = items.push(menu_item(
+        IconKind::Copy,
+        p.text_secondary,
+        loc.tr("Ctx_CopyFilename"),
+        p.text_primary,
+        Message::CopyDownloadFilename(id.clone()),
+    ));
+
+    items = items.push(h_divider(p));
+
+    items = items.push(menu_item(
+        IconKind::Plug,
+        p.accent_vivid,
+        loc.tr("Ctx_RefreshAddress"),
+        p.text_primary,
+        Message::OpenWindow(WindowKind::RefreshAddress(id.clone())),
+    ));
+    items = items.push(menu_item(
+        IconKind::Info,
+        p.text_secondary,
+        loc.tr("Ctx_Properties"),
+        p.text_primary,
+        Message::OpenWindow(WindowKind::TaskDetails(id.clone())),
+    ));
+
+    items = items.push(h_divider(p));
+
+    items = items.push(menu_item(
+        IconKind::Trash,
+        p.warning,
+        loc.tr("Ctx_RemoveFromList"),
+        p.text_primary,
+        Message::DeleteDownload(id.clone(), false),
+    ));
+    items = items.push(menu_item(
+        IconKind::Trash,
+        p.danger,
+        loc.tr("Ctx_DeleteWithFile"),
+        p.danger,
+        Message::DeleteDownload(id, true),
+    ));
+
+    let menu_card = container(items)
+        .width(Length::Fixed(menu_w))
+        .padding(6)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(p.card)),
+            text_color: Some(p.text_primary),
+            border: Border {
+                color: with_alpha(p.accent, 0.55),
+                width: 1.25,
+                radius: 10.0.into(),
+            },
+            shadow: Shadow::default(),
+        });
+
+    let backdrop = mouse_area(
+        container(horizontal_space())
+            .width(Length::Fill)
+            .height(Length::Fill),
+    )
+    .on_press(Message::CloseContextMenu)
+    .on_right_press(Message::CloseContextMenu);
+
+    let positioned = container(menu_card)
+        .padding(Padding {
+            top: y,
+            right: 0.0,
+            bottom: 0.0,
+            left: x,
+        })
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+    Some(stack![backdrop, positioned].into())
 }
 
 fn build_mode_toast_overlay<'a>(
@@ -484,15 +707,25 @@ fn build_sidebar(app: &JustDownItApp) -> Element<'_, Message> {
                    filter: SidebarFilter|
      -> Element<'_, Message> {
         let selected = app.sidebar_filter == filter;
+        let on_solid = selected && p.sidebar_selected_uses_solid_accent();
         let label_font = if selected { ui_semibold() } else { ui_medium() };
-        let badge_text_col = if selected {
+        let badge_text_col = if on_solid {
+            Color::WHITE
+        } else if selected {
             p.accent_vivid
         } else {
             p.text_secondary
         };
+        let active_icon_col = if on_solid {
+            Color::WHITE
+        } else if selected {
+            p.text_primary
+        } else {
+            icon_col
+        };
         button(
             row![
-                icon(kind, 14.0, if selected { p.text_primary } else { icon_col }),
+                icon(kind, 14.0, active_icon_col),
                 text(label).font(label_font).size(FONT_SM),
                 horizontal_space(),
                 container(
@@ -1564,11 +1797,15 @@ fn build_workspace(app: &JustDownItApp) -> Element<'_, Message> {
                 )
                 .push(status_pill);
 
-            let row_btn = button(row_content)
-                .width(Length::Fill)
-                .padding([9, 16])
-                .style(move |_, st| p.v1_table_row_button(is_selected, st))
-                .on_press(Message::SelectDownload(id_clone));
+            let id_for_ctx = id_clone.clone();
+            let row_btn = mouse_area(
+                button(row_content)
+                    .width(Length::Fill)
+                    .padding([9, 16])
+                    .style(move |_, st| p.v1_table_row_button(is_selected, st))
+                    .on_press(Message::SelectDownload(id_clone)),
+            )
+            .on_right_press(Message::OpenRowContextMenu(id_for_ctx));
 
             list = list.push(row_btn).push(h_divider(p));
 
@@ -1606,22 +1843,26 @@ fn build_workspace(app: &JustDownItApp) -> Element<'_, Message> {
             list = list.push(more_bar);
         }
 
-        let view_slide = ((1.0 - ease_out_quint(app.sidebar_view_anim_t)) * 10.0).max(0.0);
-        column![
-            header,
-            h_divider(p),
-            scrollable(container(list).padding(Padding {
-                top: view_slide,
-                right: 0.0,
-                bottom: 0.0,
-                left: 0.0,
-            }))
+        // Stable scrollable ID + deferring non-critical DB reloads while scrolling keeps
+        // wheel/trackpad scrolling buttery smooth with zero mid-scroll layout jump.
+        let scroll_id = scrollable::Id::new("jdi_main_download_list");
+        let list_scroll = scrollable(list)
+            .id(scroll_id)
+            .direction(scrollable::Direction::Vertical(
+                scrollable::Scrollbar::new()
+                    .width(8)
+                    .margin(2)
+                    .scroller_width(6),
+            ))
+            .on_scroll(|_| Message::DownloadListScrolled)
             .height(Length::Fill)
-            .style(move |_, st| p.scrollable_style(st)),
-        ]
-        .height(Length::Fill)
-        .width(Length::Fill)
-        .into()
+            .width(Length::Fill)
+            .style(move |_, st| p.scrollable_style(st));
+
+        column![header, h_divider(p), list_scroll]
+            .height(Length::Fill)
+            .width(Length::Fill)
+            .into()
     };
 
     // 3. Exact V1 Collapsible Slide-Up Live Inspector Drawer
@@ -2041,65 +2282,108 @@ fn build_status_bar(app: &JustDownItApp) -> Element<'_, Message> {
         ),
     ];
 
-    let anim_t = app.mode_anim_progress();
+    // Continuous 60fps sliding pill highlight across all 5 equal-width mode slots
+    const SLOT_W: f32 = 88.0;
+    const SLOT_H: f32 = 26.0;
+    const SLOT_GAP: f32 = 3.0;
+    let slide_pos = app.mode_slide_pos.clamp(0.0, 4.0);
+    let idx_lo = (slide_pos.floor() as usize).min(4);
+    let idx_hi = (slide_pos.ceil() as usize).min(4);
+    let frac = slide_pos - (idx_lo as f32);
+    let pill_color = mix(modes[idx_lo].3, modes[idx_hi].3, frac);
+    let pill_left = slide_pos * (SLOT_W + SLOT_GAP);
+    let track_total_w = SLOT_W * 5.0 + SLOT_GAP * 4.0;
     let glow = app.mode_pulse_intensity();
     let cur_color = mode_signature_color(cur_mode);
 
-    let mut switcher_row = row![].spacing(3).align_y(Vertical::Center);
-    for (mode, label, kind, fill) in modes {
-        let active = cur_mode == mode;
-        let is_leaving = !active && app.prev_performance_mode == mode && anim_t < 0.99;
-        let active_alpha = if active {
-            anim_t
-        } else if is_leaving {
-            1.0 - anim_t
-        } else {
-            0.0
-        };
-        let ic_col = if active_alpha > 0.01 {
-            mix(p.text_secondary, Color::WHITE, active_alpha)
-        } else {
-            p.text_secondary
-        };
-        let txt_col = if active_alpha > 0.01 {
-            mix(p.text_secondary, Color::WHITE, active_alpha)
-        } else {
-            p.text_secondary
-        };
+    let sliding_pill_layer = container(
+        container(horizontal_space())
+            .width(Length::Fixed(SLOT_W))
+            .height(Length::Fixed(SLOT_H))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(pill_color)),
+                text_color: None,
+                border: Border {
+                    color: with_alpha(Color::WHITE, 0.30),
+                    width: 1.0,
+                    radius: 10.0.into(),
+                },
+                shadow: Shadow::default(),
+            }),
+    )
+    .padding(Padding {
+        top: 0.0,
+        right: 0.0,
+        bottom: 0.0,
+        left: pill_left,
+    })
+    .width(Length::Fixed(track_total_w))
+    .height(Length::Fixed(SLOT_H));
+
+    let mut switcher_row = row![]
+        .spacing(SLOT_GAP)
+        .align_y(Vertical::Center)
+        .width(Length::Fixed(track_total_w))
+        .height(Length::Fixed(SLOT_H));
+
+    for (idx, (mode, label, kind, _fill)) in modes.into_iter().enumerate() {
+        let proximity = (1.0 - (idx as f32 - slide_pos).abs()).clamp(0.0, 1.0);
+        let fg = mix(p.text_secondary, Color::WHITE, proximity);
         switcher_row = switcher_row.push(
             button(
-                row![
-                    icon(kind, 12.5, ic_col),
-                    text(label).font(ui_semibold()).size(12.0).color(txt_col),
-                ]
-                .spacing(5)
-                .align_y(Vertical::Center),
+                container(
+                    row![
+                        icon(kind, 12.0, fg),
+                        text(label)
+                            .font(ui_semibold())
+                            .size(11.5)
+                            .color(fg)
+                            .wrapping(iced::widget::text::Wrapping::None),
+                    ]
+                    .spacing(4)
+                    .align_y(Vertical::Center),
+                )
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .center_x(Length::Fill)
+                .center_y(Length::Fill),
             )
-            .padding([5, 12])
+            .width(Length::Fixed(SLOT_W))
+            .height(Length::Fixed(SLOT_H))
+            .padding(0)
             .style(move |_, st| {
-                let mut style = p.segmented_pill_button(active, fill, 11.0, st);
-                if active && anim_t < 0.995 {
-                    style.background =
-                        Some(Background::Color(with_alpha(fill, 0.20 + 0.80 * anim_t)));
-                    style.text_color = txt_col;
-                } else if is_leaving {
-                    let fade = 1.0 - anim_t;
-                    style.background = Some(Background::Color(with_alpha(fill, fade)));
-                    style.text_color = txt_col;
+                let hovered = matches!(st, button::Status::Hovered) && proximity < 0.5;
+                button::Style {
+                    background: if hovered {
+                        Some(Background::Color(with_alpha(
+                            p.text_primary,
+                            if p.is_dark { 0.08 } else { 0.06 },
+                        )))
+                    } else {
+                        None
+                    },
+                    text_color: fg,
+                    border: Border {
+                        color: Color::TRANSPARENT,
+                        width: 0.0,
+                        radius: 10.0.into(),
+                    },
+                    shadow: Shadow::default(),
                 }
-                style
             })
             .on_press(Message::SetPerformanceMode(mode)),
         );
     }
 
-    let switcher_capsule = container(switcher_row).padding(3).style(move |_| {
-        let mut st = p.segmented_track_container(14.0);
-        if glow > 0.01 {
-            st.border.color = mix(p.card_border, cur_color, 0.45 * glow);
-        }
-        st
-    });
+    let switcher_capsule = container(stack![sliding_pill_layer, switcher_row])
+        .padding(3)
+        .style(move |_| {
+            let mut st = p.segmented_track_container(13.0);
+            if glow > 0.01 {
+                st.border.color = mix(p.card_border, cur_color, 0.50 * glow);
+            }
+            st
+        });
 
     container(
         row![

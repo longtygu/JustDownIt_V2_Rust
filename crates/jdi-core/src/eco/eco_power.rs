@@ -188,7 +188,7 @@ impl EcoPowerService {
     ) -> DownloadPerformanceMode {
         let st = self.state.lock();
         resolve_mode(
-            st.settings.performance_mode,
+            &st.settings,
             st.profile,
             st.is_background,
             st.fullscreen_active,
@@ -259,24 +259,29 @@ impl EcoPowerService {
 }
 
 fn resolve_mode(
-    configured: DownloadPerformanceMode,
+    settings: &PortableSettings,
     profile: PowerProfile,
     is_background: bool,
     fullscreen_active: bool,
     file_total_bytes: i64,
     queued_count: usize,
 ) -> DownloadPerformanceMode {
-    if configured != DownloadPerformanceMode::Auto {
-        return configured;
+    if settings.performance_mode != DownloadPerformanceMode::Auto {
+        return settings.performance_mode;
     }
 
-    if profile == PowerProfile::Battery || fullscreen_active || is_background {
+    if (profile == PowerProfile::Battery && settings.auto_eco_on_battery)
+        || fullscreen_active
+        || (is_background && settings.auto_eco_on_minimized)
+    {
         return DownloadPerformanceMode::Eco;
     }
     if queued_count >= 20 {
         return DownloadPerformanceMode::Heavy24x7;
     }
-    if file_total_bytes >= LARGE_FILE_THRESHOLD_BYTES {
+    let turbo_threshold_bytes =
+        (settings.auto_turbo_large_file_mb.clamp(32, 10_240) as i64) * 1024 * 1024;
+    if file_total_bytes >= turbo_threshold_bytes {
         return DownloadPerformanceMode::Turbo;
     }
     DownloadPerformanceMode::Balance
@@ -296,7 +301,7 @@ pub fn compute_policy(
     queued_count: usize,
 ) -> EcoPolicy {
     let mut effective = resolve_mode(
-        settings.performance_mode,
+        settings,
         profile,
         is_background,
         fullscreen_active,
@@ -312,6 +317,9 @@ pub fn compute_policy(
     let concurrent = active_downloads.max(1);
     let base_retries = settings.max_retries.clamp(1, 30) as u32;
     let base_timeout = settings.read_timeout_seconds.clamp(5, 120) as u64;
+    let mode_prof = settings.performance_mode_profiles.profile(effective);
+    let prof_conns = mode_prof.max_connections.clamp(1, 48) as usize;
+    let prof_concurrent = mode_prof.max_concurrent_downloads.clamp(1, 16) as usize;
 
     let (
         mut max_conns,
@@ -324,88 +332,89 @@ pub fn compute_policy(
         auto_reconnect,
     ) = match effective {
         DownloadPerformanceMode::Eco => {
-            let cap = (8 / concurrent).clamp(2, ECO_MAX_CONNECTIONS);
+            let cap = (prof_conns.max(2) * 2 / concurrent).clamp(1, prof_conns.max(2));
             let conns = requested_connections.min(cap).max(1);
             (
                 conns,
                 conns.min(2),
-                settings.max_concurrent_downloads.clamp(1, 2) as usize,
+                prof_concurrent,
                 4 * 1024 * 1024,
-                true,
+                mode_prof.low_impact_eco_qos,
                 base_retries.clamp(3, 8),
                 base_timeout.max(20),
                 settings.auto_reconnect_on_network_drop,
             )
         }
         DownloadPerformanceMode::Balance => {
-            let cap = (48 / concurrent).clamp(4, BALANCE_MAX_CONNECTIONS);
+            let cap = (48 / concurrent).clamp(4, prof_conns.max(4));
             let conns = requested_connections.min(cap).max(1);
             (
                 conns,
                 conns.min(8),
-                settings.max_concurrent_downloads.clamp(1, 8) as usize,
+                prof_concurrent,
                 settings
                     .buffer_flush_size_ac_bytes
                     .clamp(512 * 1024, 4 * 1024 * 1024) as usize,
-                settings.low_impact_performance_mode,
+                mode_prof.low_impact_eco_qos,
                 base_retries.clamp(4, 10),
                 base_timeout,
                 settings.auto_reconnect_on_network_drop,
             )
         }
         DownloadPerformanceMode::Turbo => {
+            let turbo_ceiling = prof_conns.clamp(8, TURBO_MAX_CONNECTIONS);
             let turbo_boost = if settings.enable_turbo_auto_scaling && file_total_bytes > 0 {
                 if file_total_bytes >= 64 * 1024 * 1024 {
-                    TURBO_MAX_CONNECTIONS
+                    turbo_ceiling
                 } else if file_total_bytes >= 16 * 1024 * 1024 {
-                    32
+                    turbo_ceiling.min(32)
                 } else if file_total_bytes >= 4 * 1024 * 1024 {
-                    16
+                    turbo_ceiling.min(16)
                 } else {
-                    requested_connections.max(8)
+                    requested_connections.max(8).min(turbo_ceiling)
                 }
             } else {
-                requested_connections.max(24)
+                requested_connections.max(turbo_ceiling.min(24))
             };
-            let shared_budget = (64 / concurrent).clamp(8, TURBO_MAX_CONNECTIONS);
+            let shared_budget = (64 / concurrent).clamp(8, turbo_ceiling);
             let conns = requested_connections
                 .max(turbo_boost)
                 .min(shared_budget)
-                .clamp(1, TURBO_MAX_CONNECTIONS);
+                .clamp(1, turbo_ceiling);
             (
                 conns,
                 conns.min(16),
-                settings.max_concurrent_downloads.clamp(1, 10) as usize,
+                prof_concurrent,
                 1024 * 1024,
-                false,
+                mode_prof.low_impact_eco_qos,
                 base_retries.clamp(5, 12),
                 base_timeout.clamp(8, 30),
                 settings.auto_reconnect_on_network_drop,
             )
         }
         DownloadPerformanceMode::Heavy24x7 => {
-            let cap = (32 / concurrent).clamp(4, HEAVY_MAX_CONNECTIONS);
+            let cap = (32 / concurrent).clamp(2, prof_conns.max(2));
             let conns = requested_connections.min(cap).max(1);
             (
                 conns,
                 conns.min(4),
-                HEAVY_MAX_CONCURRENT_FILES,
+                prof_concurrent,
                 4 * 1024 * 1024,
-                true,
+                mode_prof.low_impact_eco_qos,
                 base_retries.max(15),
                 base_timeout.max(30),
                 true,
             )
         }
         DownloadPerformanceMode::Auto => {
-            let cap = (48 / concurrent).clamp(4, BALANCE_MAX_CONNECTIONS);
+            let cap = (48 / concurrent).clamp(4, prof_conns.max(4));
             let conns = requested_connections.min(cap).max(1);
             (
                 conns,
                 conns.min(8),
-                settings.max_concurrent_downloads.clamp(1, 8) as usize,
+                prof_concurrent,
                 2 * 1024 * 1024,
-                false,
+                mode_prof.low_impact_eco_qos,
                 base_retries.clamp(5, 10),
                 base_timeout,
                 true,
@@ -427,10 +436,10 @@ pub fn compute_policy(
 
     // Only throttle the GUI process with OS EcoQoS / PRIO_DARWIN_BG when explicitly requested
     // by Eco/Heavy24x7 mode or on battery — never throttle an interactive idle GUI on AC power.
-    let eco_qos_enabled = mode_eco_qos || profile == PowerProfile::Battery;
+    let eco_qos_enabled =
+        mode_eco_qos || (profile == PowerProfile::Battery && settings.auto_eco_on_battery);
     let prevent_sleep = active_downloads > 0
-        && (settings.prevent_sleep_while_downloading
-            || effective == DownloadPerformanceMode::Heavy24x7);
+        && (mode_prof.prevent_sleep || effective == DownloadPerformanceMode::Heavy24x7);
 
     let effective_max = max_conns.max(1);
     EcoPolicy {
@@ -447,5 +456,25 @@ pub fn compute_policy(
         max_retries,
         read_timeout_secs,
         auto_reconnect,
+    }
+}
+
+/// Computes the effective aggregate speed cap (bytes/sec) combining the global cap
+/// with the active/resolved performance mode's per-mode cap (0 = unlimited).
+pub fn effective_speed_limit_bps(
+    settings: &PortableSettings,
+    effective_mode: DownloadPerformanceMode,
+) -> u64 {
+    let mode_cap_bps = settings
+        .performance_mode_profiles
+        .profile(effective_mode)
+        .speed_limit_kbps
+        .max(0) as u64
+        * 1024;
+    let global_cap_bps = settings.global_speed_limit_bps.max(0) as u64;
+    match (global_cap_bps, mode_cap_bps) {
+        (0, m) => m,
+        (g, 0) => g,
+        (g, m) => g.min(m),
     }
 }

@@ -3,10 +3,12 @@ use std::sync::OnceLock;
 use iced::alignment::Vertical;
 use iced::font::Weight;
 use iced::widget::{
-    button, column, container, horizontal_space, image, progress_bar, row, scrollable, text_input,
-    Column, Rule,
+    button, column, container, horizontal_space, image, mouse_area, progress_bar, row, scrollable,
+    stack, text_input, Column, Rule,
 };
-use iced::{window, Background, Border, Color, ContentFit, Element, Length, Padding, Shadow};
+use iced::{
+    mouse, window, Background, Border, Color, ContentFit, Element, Length, Padding, Shadow,
+};
 use jdi_core::media::converter::ShrinkPreset;
 use jdi_core::media::sponsorblock::SponsorBlockMode;
 use jdi_core::models::{CategoryRuleType, DownloadPerformanceMode, PostCompletionAction};
@@ -24,7 +26,7 @@ use crate::theme::{
 };
 use crate::widgets::brand::{app_icon_handle, donate_qr_handle};
 use crate::widgets::icons::{icon, IconKind};
-use crate::widgets::speed_graph::{grid_speed_graph, speed_graph};
+use crate::widgets::speed_graph::{continuous_grid_speed_graph, grid_speed_graph, speed_graph};
 use crate::widgets::titlebar::themed_titlebar;
 use crate::widgets::toggle::themed_toggle_label;
 
@@ -84,7 +86,12 @@ pub fn view<'a>(
         Message::WindowCloseRequested(window_id),
     );
 
-    let open_slide = ((1.0 - ease_out_quint(app.window_open_anim_t)) * 14.0).max(0.0);
+    // Keep Donate window rock-solid (zero top-padding slide jump when interacting with tiers/copy)
+    let open_slide = if matches!(kind, WindowKind::Donate) {
+        0.0
+    } else {
+        ((1.0 - ease_out_quint(app.window_open_anim_t)) * 14.0).max(0.0)
+    };
     container(column![
         titlebar,
         Rule::horizontal(1).style(move |_| p.divider_rule()),
@@ -2121,6 +2128,7 @@ fn view_donate(app: &JustDownItApp, window_id: window::Id) -> Element<'_, Messag
     }
 
     // Right column: Crisp white VietQR card showing the selected tier's QR code
+    // Fixed outer height ensures switching tiers NEVER shifts window height or bounces layout.
     let qr_card = container(
         column![
             container(
@@ -2149,11 +2157,12 @@ fn view_donate(app: &JustDownItApp, window_id: window::Id) -> Element<'_, Messag
         .spacing(6)
         .align_x(iced::Alignment::Center),
     )
-    .width(Length::Fixed(238.0));
+    .width(Length::Fixed(238.0))
+    .height(Length::Fixed(308.0));
 
     let top_grid = row![tiers_col, qr_card].spacing(18);
 
-    // Bottom card: Bank details with inline Copy buttons
+    // Bottom card: Bank details with inline Copy buttons (locked 38px row height prevents jitter)
     let bank_row = |label: &'static str,
                     value: &'static str,
                     mono: bool,
@@ -2166,18 +2175,21 @@ fn view_donate(app: &JustDownItApp, window_id: window::Id) -> Element<'_, Messag
                 .font(mono_font(Weight::Bold))
                 .size(12.5)
                 .color(val_col)
+                .wrapping(iced::widget::text::Wrapping::None)
                 .width(Length::Fill)
         } else {
             text(value)
                 .font(ui_semibold())
                 .size(12.5)
                 .color(val_col)
+                .wrapping(iced::widget::text::Wrapping::None)
                 .width(Length::Fill)
         };
         let mut r = row![
             text(label)
                 .size(FONT_SM)
                 .color(p.text_secondary)
+                .wrapping(iced::widget::text::Wrapping::None)
                 .width(Length::Fixed(136.0)),
             val_text,
         ]
@@ -2191,7 +2203,12 @@ fn view_donate(app: &JustDownItApp, window_id: window::Id) -> Element<'_, Messag
                     .on_press(Message::DonateCopyField(value.to_string())),
             );
         }
-        container(r).padding([8, 14]).width(Length::Fill).into()
+        container(r)
+            .padding([0, 14])
+            .height(Length::Fixed(38.0))
+            .width(Length::Fill)
+            .align_y(Vertical::Center)
+            .into()
     };
 
     let bank_card = container(
@@ -2261,29 +2278,40 @@ fn view_donate(app: &JustDownItApp, window_id: window::Id) -> Element<'_, Messag
     ));
 
     let copy_pill: Element<'_, Message> = if let Some(msg) = &app.donate_copied_feedback {
-        container(text(msg).font(ui_semibold()).size(11.0).color(p.success))
-            .padding([4, 10])
-            .style(move |_| p.badge_container(with_alpha(p.success, 0.14), p.success))
-            .into()
+        container(
+            text(msg)
+                .font(ui_semibold())
+                .size(11.0)
+                .color(p.success)
+                .wrapping(iced::widget::text::Wrapping::None),
+        )
+        .padding([4, 10])
+        .style(move |_| p.badge_container(with_alpha(p.success, 0.14), p.success))
+        .into()
     } else {
         horizontal_space().width(Length::Shrink).into()
     };
 
-    let footer = row![
-        star_btn,
-        github_btn,
-        copy_pill,
-        horizontal_space(),
-        button(
-            text(loc.tr("Common_Close"))
-                .font(ui_semibold())
-                .size(FONT_MD)
-        )
-        .padding([7, 18])
-        .style(move |_, st| p.secondary_button(false, st))
-        .on_press(Message::WindowCloseRequested(window_id)),
-    ]
-    .spacing(8)
+    let footer = container(
+        row![
+            star_btn,
+            github_btn,
+            copy_pill,
+            horizontal_space(),
+            button(
+                text(loc.tr("Common_Close"))
+                    .font(ui_semibold())
+                    .size(FONT_MD)
+            )
+            .padding([7, 18])
+            .style(move |_, st| p.secondary_button(false, st))
+            .on_press(Message::WindowCloseRequested(window_id)),
+        ]
+        .spacing(8)
+        .align_y(Vertical::Center),
+    )
+    .height(Length::Fixed(36.0))
+    .width(Length::Fill)
     .align_y(Vertical::Center);
 
     column![subtitle_banner, top_grid, bank_card, footer]
@@ -2426,41 +2454,41 @@ fn view_mini_widget(app: &JustDownItApp, window_id: window::Id) -> Element<'_, M
         );
     }
 
-    let card = column![
-        row![
-            button(
-                row![
-                    image::Image::new(app_icon_handle())
-                        .width(Length::Fixed(16.0))
-                        .height(Length::Fixed(16.0))
-                        .content_fit(ContentFit::Contain),
-                    text("JustDownIt V2")
-                        .font(ui_semibold())
-                        .size(11.5)
-                        .color(text_hi),
-                ]
-                .spacing(6)
-                .align_y(Vertical::Center)
-            )
-            .padding([3, 7])
-            .style(move |_, st| dark_btn(st))
-            .on_press(Message::DragWindow(window_id)),
-            horizontal_space(),
-            button(icon(IconKind::Plus, 10.5, cyan))
-                .padding([4, 7])
-                .style(move |_, st| dark_btn(st))
-                .on_press(Message::OpenWindow(WindowKind::AddDownload)),
-            button(text(loc.tr("Tray_ShowMain")).font(ui_medium()).size(10.0))
-                .padding([3, 7])
-                .style(move |_, st| dark_btn(st))
-                .on_press(Message::OpenWindow(WindowKind::Main)),
-            button(icon(IconKind::Close, 10.0, text_dim))
-                .padding([4, 6])
-                .style(move |_, st| dark_btn(st))
-                .on_press(Message::WindowCloseRequested(window_id)),
-        ]
-        .spacing(4)
-        .align_y(Vertical::Center),
+    // Use `mouse_area().on_press(DragWindow)` (fires on mouse DOWN, unlike `button` which fires
+    // on mouse UP!) so the floating Mini Widget can be smoothly grabbed and moved anywhere on screen.
+    let drag_handle = mouse_area(
+        container(
+            row![
+                image::Image::new(app_icon_handle())
+                    .width(Length::Fixed(16.0))
+                    .height(Length::Fixed(16.0))
+                    .content_fit(ContentFit::Contain),
+                text("JustDownIt V2")
+                    .font(ui_semibold())
+                    .size(11.5)
+                    .color(text_hi)
+                    .wrapping(iced::widget::text::Wrapping::None),
+            ]
+            .spacing(6)
+            .align_y(Vertical::Center),
+        )
+        .padding([4, 8])
+        .width(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(dark_inner)),
+            text_color: Some(text_hi),
+            border: Border {
+                color: dark_border,
+                width: 1.0,
+                radius: 6.0.into(),
+            },
+            shadow: Shadow::default(),
+        }),
+    )
+    .interaction(mouse::Interaction::Grab)
+    .on_press(Message::DragWindow(window_id));
+
+    let speed_drag_strip = mouse_area(
         row![
             text(format_speed(app.aggregate_speed_bps))
                 .font(ui_bold())
@@ -2477,7 +2505,36 @@ fn view_mini_widget(app: &JustDownItApp, window_id: window::Id) -> Element<'_, M
             .size(11.0)
             .color(text_dim),
         ]
+        .align_y(Vertical::Center)
+        .width(Length::Fill),
+    )
+    .interaction(mouse::Interaction::Grab)
+    .on_press(Message::DragWindow(window_id));
+
+    let card = column![
+        row![
+            drag_handle,
+            button(icon(IconKind::Plus, 10.5, cyan))
+                .padding([4, 7])
+                .style(move |_, st| dark_btn(st))
+                .on_press(Message::OpenWindow(WindowKind::AddDownload)),
+            button(
+                text(loc.tr("Tray_ShowMain"))
+                    .font(ui_medium())
+                    .size(10.0)
+                    .wrapping(iced::widget::text::Wrapping::None)
+            )
+            .padding([3, 7])
+            .style(move |_, st| dark_btn(st))
+            .on_press(Message::OpenWindow(WindowKind::Main)),
+            button(icon(IconKind::Close, 10.0, text_dim))
+                .padding([4, 6])
+                .style(move |_, st| dark_btn(st))
+                .on_press(Message::WindowCloseRequested(window_id)),
+        ]
+        .spacing(4)
         .align_y(Vertical::Center),
+        speed_drag_strip,
         container(mode_row)
             .padding(3)
             .width(Length::Fill)
@@ -2513,25 +2570,56 @@ fn view_mini_widget(app: &JustDownItApp, window_id: window::Id) -> Element<'_, M
 
 fn view_drop_zone(app: &JustDownItApp, window_id: window::Id) -> Element<'_, Message> {
     let p = app.palette;
+    let loc = &app.loc;
+
+    let header_drag = mouse_area(
+        container(
+            row![
+                icon(IconKind::Download, 12.0, p.accent),
+                text(loc.tr("Widget_DropZone_Title"))
+                    .font(ui_semibold())
+                    .size(11.5)
+                    .color(p.accent)
+                    .wrapping(iced::widget::text::Wrapping::None),
+            ]
+            .spacing(5)
+            .align_y(Vertical::Center),
+        )
+        .padding([3, 8])
+        .width(Length::Fill)
+        .style(move |_| p.inner_card_container()),
+    )
+    .interaction(mouse::Interaction::Grab)
+    .on_press(Message::DragWindow(window_id));
+
+    let body_drag = mouse_area(
+        container(
+            text("Drop .torrent, media, or theme files here")
+                .size(11.5)
+                .color(p.text_secondary),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .center_x(Length::Fill)
+        .center_y(Length::Fill),
+    )
+    .interaction(mouse::Interaction::Grab)
+    .on_press(Message::DragWindow(window_id));
 
     container(
         column![
             row![
-                button(text("Drop Zone").size(11).color(p.accent))
-                    .padding([2, 6])
-                    .style(move |_, st| p.secondary_button(false, st))
-                    .on_press(Message::DragWindow(window_id)),
-                horizontal_space(),
+                header_drag,
                 button(icon(IconKind::Close, 10.0, p.text_primary))
                     .padding([4, 6])
                     .style(move |_, st| p.secondary_button(false, st))
                     .on_press(Message::WindowCloseRequested(window_id)),
-            ],
-            text("Drop .torrent, media, or theme files here")
-                .size(11.5)
-                .color(p.text_secondary),
-            button(text("+ Add URL").size(11.5))
-                .padding([5, 12])
+            ]
+            .spacing(6)
+            .align_y(Vertical::Center),
+            body_drag,
+            button(text("+ Add URL").font(ui_semibold()).size(11.5))
+                .padding([5, 14])
                 .style(move |_, st| p.primary_button(st))
                 .on_press(Message::OpenWindow(WindowKind::AddDownload)),
         ]
@@ -2730,20 +2818,23 @@ fn view_app_update(app: &JustDownItApp, window_id: window::Id) -> Element<'_, Me
                         text(title_txt)
                             .font(ui_bold())
                             .size(p.sz(FONT_SUBTITLE))
-                            .color(p.text_primary),
+                            .color(p.text_primary)
+                            .width(Length::Fill),
                         container(
                             text(format!("{cur_ver} -> {latest_ver}"))
                                 .font(ui_semibold())
                                 .size(11.0)
                                 .color(if is_avail { p.success } else { p.accent_vivid })
+                                .wrapping(iced::widget::text::Wrapping::None)
                         )
-                        .padding([2, 8])
+                        .padding([3, 10])
+                        .width(Length::Shrink)
                         .style(move |_| {
                             let c = if is_avail { p.success } else { p.accent };
                             p.badge_container(with_alpha(c, 0.16), c)
                         }),
                     ]
-                    .spacing(8)
+                    .spacing(10)
                     .align_y(Vertical::Center),
                     text(format!(
                         "{} {published_txt}   |   {} {asset_txt}   |   SHA-256: {sha_preview}",
@@ -2882,19 +2973,63 @@ fn view_app_update(app: &JustDownItApp, window_id: window::Id) -> Element<'_, Me
                 .style(move |_| p.badge_container(with_alpha(stage_color, 0.16), stage_color)),
             ]
             .align_y(Vertical::Center),
-            row![
-                progress_bar(0.0..=100.0, pct)
-                    .height(Length::Fixed(10.0))
-                    .width(Length::Fill)
-                    .style(move |_| p.progress_bar_style()),
-                text(format!("{pct:.1}%"))
-                    .font(ui_bold())
-                    .size(12.0)
-                    .color(p.accent_vivid)
-                    .width(Length::Fixed(52.0)),
-            ]
-            .spacing(10)
-            .align_y(Vertical::Center),
+            stack![
+                continuous_grid_speed_graph(
+                    &ui.speed_samples,
+                    74.0,
+                    p.accent_vivid,
+                    p.card_border,
+                    p.graph_bg,
+                ),
+                container(
+                    row![
+                        container(
+                            text(format!("{pct:.1}%"))
+                                .font(ui_bold())
+                                .size(11.5)
+                                .color(Color::WHITE)
+                                .wrapping(iced::widget::text::Wrapping::None)
+                        )
+                        .padding([2, 8])
+                        .style(|_| container::Style {
+                            background: Some(Background::Color(Color::from_rgba8(
+                                15, 23, 42, 0.72
+                            ))),
+                            text_color: Some(Color::WHITE),
+                            border: Border {
+                                color: Color::TRANSPARENT,
+                                width: 0.0,
+                                radius: 5.0.into(),
+                            },
+                            shadow: Shadow::default(),
+                        }),
+                        horizontal_space(),
+                        container(
+                            text(speed_txt.clone())
+                                .font(ui_bold())
+                                .size(11.0)
+                                .color(Color::from_rgb8(0x7D, 0xD3, 0xFC))
+                                .wrapping(iced::widget::text::Wrapping::None)
+                        )
+                        .padding([2, 8])
+                        .style(|_| container::Style {
+                            background: Some(Background::Color(Color::from_rgba8(
+                                15, 23, 42, 0.68
+                            ))),
+                            text_color: Some(Color::WHITE),
+                            border: Border {
+                                color: Color::TRANSPARENT,
+                                width: 0.0,
+                                radius: 5.0.into(),
+                            },
+                            shadow: Shadow::default(),
+                        }),
+                    ]
+                    .align_y(Vertical::Center),
+                )
+                .padding([6, 8])
+                .width(Length::Fill),
+            ],
             row![
                 metric_cell(loc.tr("Update_Speed"), speed_txt, p.accent_vivid),
                 metric_cell(

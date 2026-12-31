@@ -17,29 +17,42 @@ pub const FONT_BODY: f32 = 13.5;
 pub const FONT_SUBTITLE: f32 = 15.5;
 pub const FONT_TITLE: f32 = 18.5;
 
-/// Built-in font family presets shown in Appearance Settings (Arial is the unified default).
+/// Embedded Google Noto Sans (SIL OFL 1.1) with complete Vietnamese, Latin, Greek & Cyrillic glyphs.
+pub const NOTO_SANS_REGULAR_TTF: &[u8] =
+    include_bytes!("../../../../assets/Fonts/NotoSans-Regular.ttf");
+pub const NOTO_SANS_BOLD_TTF: &[u8] = include_bytes!("../../../../assets/Fonts/NotoSans-Bold.ttf");
+
+/// Built-in font family presets shown in Appearance Settings.
+/// Noto Sans is the embedded multilingual default; Vietnamese-optimized faces are listed first.
 pub const FONT_PRESETS: &[&str] = &[
-    "Arial",
+    "Noto Sans",
+    "Be Vietnam Pro",
+    "Inter",
+    "Roboto",
+    "Open Sans",
+    "IBM Plex Sans",
+    "Plus Jakarta Sans",
+    "Nunito",
+    "Lexend",
     "Segoe UI",
+    "Arial",
     "Tahoma",
     "Verdana",
     "Calibri",
     "Trebuchet MS",
+    "SF Pro",
+    "Ubuntu",
     "Georgia",
     "Times New Roman",
     "Consolas",
-    "Inter",
-    "Roboto",
-    "SF Pro",
-    "Noto Sans",
-    "Ubuntu",
+    "JetBrains Mono",
 ];
 
 use crate::i18n::Language;
 
 fn active_font_slot() -> &'static RwLock<&'static str> {
     static SLOT: OnceLock<RwLock<&'static str>> = OnceLock::new();
-    SLOT.get_or_init(|| RwLock::new("Arial"))
+    SLOT.get_or_init(|| RwLock::new("Noto Sans"))
 }
 
 fn active_language_slot() -> &'static RwLock<Language> {
@@ -69,7 +82,7 @@ fn intern_font_name(name: &str) -> &'static str {
         || trimmed.eq_ignore_ascii_case("default")
         || trimmed.eq_ignore_ascii_case("system")
     {
-        return "Arial";
+        return "Noto Sans";
     }
     for &preset in FONT_PRESETS {
         if preset.eq_ignore_ascii_case(trimmed) {
@@ -84,7 +97,7 @@ fn intern_font_name(name: &str) -> &'static str {
     }
     // Cap custom interned font names so repeated typing in custom font input never leaks unboundedly.
     if guard.len() >= 32 {
-        return "Arial";
+        return "Noto Sans";
     }
     let leaked: &'static str = Box::leak(trimmed.to_string().into_boxed_str());
     guard.push(leaked);
@@ -104,16 +117,17 @@ pub fn set_active_font_family(name: &str) {
 }
 
 pub fn active_font_family() -> &'static str {
-    active_font_slot().read().map(|r| *r).unwrap_or("Arial")
+    active_font_slot().read().map(|r| *r).unwrap_or("Noto Sans")
 }
 
 fn normalize_weight_for_family(family_name: &str, weight: Weight) -> Weight {
-    // Classic 2-weight system faces (Arial, Tahoma, Malgun Gothic, Leelawadee UI, Yu Gothic UI, etc.)
-    // primarily ship Regular (400) and Bold (700) faces. Mapping Medium -> Normal and Semibold -> Bold
-    // ensures cosmic-text always matches the exact face cleanly rather than missing glyphs.
+    // Classic 2-weight faces & our embedded Regular/Bold Noto Sans pair primarily ship
+    // Regular (400) and Bold (700). Mapping Medium -> Normal and Semibold -> Bold guarantees
+    // cosmic-text always selects crisp exact glyphs on Windows/Linux/macOS.
     let two_weight_face = matches!(
         family_name.to_ascii_lowercase().as_str(),
-        "arial"
+        "noto sans"
+            | "arial"
             | "tahoma"
             | "verdana"
             | "georgia"
@@ -143,7 +157,15 @@ pub fn ui_font(weight: Weight) -> Font {
     let lang = active_language();
     let is_latin_only_face = matches!(
         name.to_ascii_lowercase().as_str(),
-        "arial"
+        "noto sans"
+            | "be vietnam pro"
+            | "open sans"
+            | "ibm plex sans"
+            | "plus jakarta sans"
+            | "nunito"
+            | "lexend"
+            | "jetbrains mono"
+            | "arial"
             | "segoe ui"
             | "calibri"
             | "verdana"
@@ -395,13 +417,18 @@ pub enum OsChromeStyle {
     UbuntuYaru,
     KaliXfce,
     BraunTactile,
+    IndigoBento,
+    CyanOutline,
+    PlumSunset,
+    ObsidianCobalt,
+    OrchidSlate,
 }
 
 impl OsChromeStyle {
     pub fn is_left_traffic_lights(self) -> bool {
         matches!(
             self,
-            Self::MacOsAqua | Self::MacOsGraphite | Self::AppleLiquidGlass
+            Self::MacOsAqua | Self::MacOsGraphite | Self::AppleLiquidGlass | Self::PlumSunset
         )
     }
 
@@ -414,6 +441,17 @@ impl OsChromeStyle {
 
     pub fn is_tactile_hardware(self) -> bool {
         matches!(self, Self::BraunTactile)
+    }
+
+    pub fn is_curated_bento(self) -> bool {
+        matches!(
+            self,
+            Self::IndigoBento
+                | Self::CyanOutline
+                | Self::PlumSunset
+                | Self::ObsidianCobalt
+                | Self::OrchidSlate
+        )
     }
 
     pub fn uses_sharp_window_corners(self) -> bool {
@@ -440,6 +478,11 @@ impl OsChromeStyle {
             Self::UbuntuYaru => "Ubuntu Yaru HeaderBar",
             Self::KaliXfce => "Kali Linux XFCE Tactical Header",
             Self::BraunTactile => "Braun / TE Tactile Hardware",
+            Self::IndigoBento => "Indigo Bento — Soft Rounded",
+            Self::CyanOutline => "Cyan-Violet Outlined Bento",
+            Self::PlumSunset => "Plum Sunset — macOS Glass",
+            Self::ObsidianCobalt => "Obsidian Carbon — Flat Minimal",
+            Self::OrchidSlate => "Orchid Slate — Vivid Gradient Bar",
             Self::Fluent => "Windows 11 Fluent Chrome",
         }
     }
@@ -845,14 +888,23 @@ impl AppearancePalette {
         }
     }
 
+    pub fn sidebar_selected_uses_solid_accent(&self) -> bool {
+        self.chrome_style == OsChromeStyle::IndigoBento
+    }
+
     pub fn count_badge_container(&self, selected: bool) -> container::Style {
+        let on_solid = selected && self.sidebar_selected_uses_solid_accent();
         container::Style {
-            background: Some(Background::Color(if selected {
+            background: Some(Background::Color(if on_solid {
+                with_alpha(Color::WHITE, 0.24)
+            } else if selected {
                 with_alpha(self.accent, if self.is_dark { 0.30 } else { 0.18 })
             } else {
                 self.badge_bg
             })),
-            text_color: Some(if selected {
+            text_color: Some(if on_solid {
+                Color::WHITE
+            } else if selected {
                 self.accent_vivid
             } else {
                 self.text_secondary
@@ -874,6 +926,8 @@ impl AppearancePalette {
             GlassMaterial::Win7Aero | GlassMaterial::Ios26LiquidGlass
         ) {
             1.5
+        } else if self.chrome_style == OsChromeStyle::CyanOutline {
+            1.25
         } else {
             1.0
         };
@@ -1175,6 +1229,67 @@ impl AppearancePalette {
     /// Flat V1 DataGrid row style (0px corners, crisp 1px bottom hairline, deep Royal Blue
     /// selection highlight matching original JustDownIt V1 MainWindow.xaml).
     pub fn v1_table_row_button(&self, selected: bool, status: button::Status) -> button::Style {
+        if self.chrome_style == OsChromeStyle::PlumSunset {
+            // ASO.dev signature: luminous soft-lavender border highlight around the active row
+            let bg = if selected {
+                match status {
+                    button::Status::Hovered => {
+                        if self.is_dark {
+                            Color::from_rgb8(0x3B, 0x22, 0x5E)
+                        } else {
+                            Color::from_rgb8(0xF3, 0xE2, 0xFA)
+                        }
+                    }
+                    button::Status::Pressed => {
+                        if self.is_dark {
+                            Color::from_rgb8(0x43, 0x27, 0x6B)
+                        } else {
+                            Color::from_rgb8(0xEB, 0xD4, 0xF5)
+                        }
+                    }
+                    _ => {
+                        if self.is_dark {
+                            Color::from_rgb8(0x32, 0x1C, 0x52)
+                        } else {
+                            Color::from_rgb8(0xF8, 0xEC, 0xFC)
+                        }
+                    }
+                }
+            } else {
+                match status {
+                    button::Status::Hovered => mix(
+                        self.window_surface,
+                        Color::from_rgb8(0xC7, 0x92, 0xEA),
+                        if self.is_dark { 0.11 } else { 0.08 },
+                    ),
+                    button::Status::Pressed => mix(
+                        self.window_surface,
+                        self.accent,
+                        if self.is_dark { 0.16 } else { 0.10 },
+                    ),
+                    _ => self.window_surface,
+                }
+            };
+            let glow_border = if self.is_dark {
+                Color::from_rgb8(0xC7, 0x92, 0xEA)
+            } else {
+                Color::from_rgb8(0xC0, 0x26, 0xD3)
+            };
+            return button::Style {
+                background: Some(Background::Color(bg)),
+                text_color: self.text_primary,
+                border: Border {
+                    color: if selected {
+                        glow_border
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                    width: if selected { 1.5 } else { 0.0 },
+                    radius: if selected { 6.0 } else { 0.0 }.into(),
+                },
+                shadow: Shadow::default(),
+            };
+        }
         if self.chrome_style.is_tactile_hardware() && !self.is_dark {
             let bg = if selected {
                 match status {
@@ -1320,6 +1435,82 @@ impl AppearancePalette {
     }
 
     pub fn sidebar_item_button(&self, selected: bool, status: button::Status) -> button::Style {
+        if self.chrome_style == OsChromeStyle::IndigoBento && selected {
+            // Smarthome Indigo Bento signature: solid vibrant Indigo active pill with crisp white text
+            let bg = match status {
+                button::Status::Hovered => mix(self.accent, Color::WHITE, 0.10),
+                button::Status::Pressed => mix(self.accent, Color::BLACK, 0.10),
+                _ => self.accent,
+            };
+            return button::Style {
+                background: Some(Background::Color(bg)),
+                text_color: Color::WHITE,
+                border: Border {
+                    color: with_alpha(Color::WHITE, 0.22),
+                    width: 1.0,
+                    radius: self.button_radius.into(),
+                },
+                shadow: Shadow::default(),
+            };
+        }
+        if self.chrome_style == OsChromeStyle::ObsidianCobalt && selected {
+            // Obsidian Carbon Bento signature: elevated slate pill with crisp Electric Cobalt border
+            let base = if self.is_dark {
+                Color::from_rgb8(0x22, 0x26, 0x33)
+            } else {
+                Color::from_rgb8(0xE8, 0xEE, 0xFF)
+            };
+            let bg = match status {
+                button::Status::Hovered => mix(base, self.accent, 0.16),
+                button::Status::Pressed => mix(base, self.accent, 0.24),
+                _ => base,
+            };
+            return button::Style {
+                background: Some(Background::Color(bg)),
+                text_color: if self.is_dark {
+                    Color::WHITE
+                } else {
+                    Color::from_rgb8(0x1D, 0x4E, 0xD8)
+                },
+                border: Border {
+                    color: with_alpha(self.accent, if self.is_dark { 0.72 } else { 0.55 }),
+                    width: 1.0,
+                    radius: self.button_radius.into(),
+                },
+                shadow: Shadow::default(),
+            };
+        }
+        if self.chrome_style == OsChromeStyle::PlumSunset && selected {
+            // ASO.dev Plum Glass signature: frosted plum-lavender active nav capsule
+            let base = if self.is_dark {
+                Color::from_rgb8(0x3D, 0x22, 0x61)
+            } else {
+                Color::from_rgb8(0xF0, 0xDC, 0xF8)
+            };
+            let bg = match status {
+                button::Status::Hovered => mix(base, self.accent, 0.18),
+                button::Status::Pressed => mix(base, self.accent, 0.26),
+                _ => base,
+            };
+            return button::Style {
+                background: Some(Background::Color(bg)),
+                text_color: if self.is_dark {
+                    Color::WHITE
+                } else {
+                    Color::from_rgb8(0x4A, 0x12, 0x5E)
+                },
+                border: Border {
+                    color: if self.is_dark {
+                        Color::from_rgb8(0xC7, 0x92, 0xEA)
+                    } else {
+                        Color::from_rgb8(0xC0, 0x26, 0xD3)
+                    },
+                    width: 1.0,
+                    radius: self.button_radius.into(),
+                },
+                shadow: Shadow::default(),
+            };
+        }
         let bg = if selected {
             Some(Background::Color(mix(
                 self.panel,
@@ -1546,7 +1737,7 @@ pub const BUILT_IN_PRESETS: &[ThemePresetDefinition] = &[
         recommended_backdrop: "None",
         category: "OS Skin",
         chrome_style: OsChromeStyle::Fluent,
-        recommended_font: "Arial",
+        recommended_font: "Noto Sans",
         dark_title_bar_start_hex: "#0D111A",
         dark_title_bar_end_hex: "#0D111A",
         light_title_bar_start_hex: "#F3F4F7",
@@ -1847,7 +2038,7 @@ pub const BUILT_IN_PRESETS: &[ThemePresetDefinition] = &[
         recommended_backdrop: "Ios26LiquidGlass",
         category: "OS Skin",
         chrome_style: OsChromeStyle::AppleLiquidGlass,
-        recommended_font: "Arial",
+        recommended_font: "Noto Sans",
         dark_title_bar_start_hex: "#222224",
         dark_title_bar_end_hex: "#1A1A1C",
         light_title_bar_start_hex: "#FFFFFF",
@@ -1977,7 +2168,7 @@ pub const BUILT_IN_PRESETS: &[ThemePresetDefinition] = &[
         has_gloss_highlight: false,
         has_classic_bevel: false,
     },
-    // ==================== 11 CURATED MODERN & DEVELOPER STYLES ====================
+    // ==================== 16 CURATED MODERN & DEVELOPER STYLES ====================
     ThemePresetDefinition {
         id: "BraunTactile",
         display_name: "Braun / TE — Tactile Studio",
@@ -1999,13 +2190,168 @@ pub const BUILT_IN_PRESETS: &[ThemePresetDefinition] = &[
         recommended_backdrop: "None",
         category: "Style",
         chrome_style: OsChromeStyle::BraunTactile,
-        recommended_font: "Arial",
+        recommended_font: "Noto Sans",
         dark_title_bar_start_hex: "#17181B",
         dark_title_bar_end_hex: "#141518",
         light_title_bar_start_hex: "#D5D7DB",
         light_title_bar_end_hex: "#CECFD4",
         title_bar_text_dark_hex: "#F1F2F4",
         title_bar_text_light_hex: "#1C1E22",
+        has_gloss_highlight: false,
+        has_classic_bevel: false,
+    },
+    ThemePresetDefinition {
+        id: "IndigoBento",
+        display_name: "Indigo Bento — Smarthome",
+        description:
+            "Soft rounded bento cards, crisp lavender-white / deep indigo surfaces & vivid Indigo-Royal gradient chrome",
+        recommended_mode: "Light",
+        dark_surface_hex: "#121426",
+        dark_panel_hex: "#181B32",
+        dark_card_hex: "#202442",
+        dark_card_inner_hex: "#292E54",
+        light_surface_hex: "#F5F6FC",
+        light_panel_hex: "#ECEEF9",
+        light_card_hex: "#FFFFFF",
+        light_card_inner_hex: "#EDEFF8",
+        accent_hex: "#6356E5",
+        progress_hex: "#4C6EF5",
+        card_corner_radius: 14.0,
+        button_corner_radius: 10.0,
+        recommended_backdrop: "None",
+        category: "Style",
+        chrome_style: OsChromeStyle::IndigoBento,
+        recommended_font: "Noto Sans",
+        dark_title_bar_start_hex: "#4338CA",
+        dark_title_bar_end_hex: "#2563EB",
+        light_title_bar_start_hex: "#6D5CE7",
+        light_title_bar_end_hex: "#4C6EF5",
+        title_bar_text_dark_hex: "#FFFFFF",
+        title_bar_text_light_hex: "#FFFFFF",
+        has_gloss_highlight: false,
+        has_classic_bevel: false,
+    },
+    ThemePresetDefinition {
+        id: "CyanOutline",
+        display_name: "Cyan Outline — Clean IoT",
+        description:
+            "Crisp 1.25px lavender-slate outlined cards, Cyan-to-Violet gradient chrome & dual Cyan/Violet accents",
+        recommended_mode: "Light",
+        dark_surface_hex: "#0E1621",
+        dark_panel_hex: "#131F2E",
+        dark_card_hex: "#182638",
+        dark_card_inner_hex: "#203249",
+        light_surface_hex: "#F8FAFD",
+        light_panel_hex: "#EAF4FB",
+        light_card_hex: "#FFFFFF",
+        light_card_inner_hex: "#F1F4FA",
+        accent_hex: "#097AB0",
+        progress_hex: "#8B5CF6",
+        card_corner_radius: 12.0,
+        button_corner_radius: 10.0,
+        recommended_backdrop: "None",
+        category: "Style",
+        chrome_style: OsChromeStyle::CyanOutline,
+        recommended_font: "Noto Sans",
+        dark_title_bar_start_hex: "#0A6D9E",
+        dark_title_bar_end_hex: "#6D46D6",
+        light_title_bar_start_hex: "#0978AC",
+        light_title_bar_end_hex: "#6D45D9",
+        title_bar_text_dark_hex: "#FFFFFF",
+        title_bar_text_light_hex: "#FFFFFF",
+        has_gloss_highlight: false,
+        has_classic_bevel: false,
+    },
+    ThemePresetDefinition {
+        id: "PlumSunset",
+        display_name: "Plum Sunset — ASO Glass",
+        description:
+            "Deep plum-noir layers with macOS traffic lights, Sunset Peach & Hot Rose accents & luminous row outline",
+        recommended_mode: "Dark",
+        dark_surface_hex: "#160B26",
+        dark_panel_hex: "#1E0F33",
+        dark_card_hex: "#271540",
+        dark_card_inner_hex: "#331D52",
+        light_surface_hex: "#FBF7FC",
+        light_panel_hex: "#F4EAF7",
+        light_card_hex: "#FFFFFF",
+        light_card_inner_hex: "#F1E4F6",
+        accent_hex: "#D82D6C",
+        progress_hex: "#FF9F68",
+        card_corner_radius: 12.0,
+        button_corner_radius: 8.0,
+        recommended_backdrop: "None",
+        category: "Style",
+        chrome_style: OsChromeStyle::PlumSunset,
+        recommended_font: "Noto Sans",
+        dark_title_bar_start_hex: "#221138",
+        dark_title_bar_end_hex: "#31184E",
+        light_title_bar_start_hex: "#F4E9F8",
+        light_title_bar_end_hex: "#FCE8F2",
+        title_bar_text_dark_hex: "#F8F2FC",
+        title_bar_text_light_hex: "#261138",
+        has_gloss_highlight: false,
+        has_classic_bevel: false,
+    },
+    ThemePresetDefinition {
+        id: "ObsidianCobalt",
+        display_name: "Obsidian Cobalt — Carbon Bento",
+        description:
+            "Ultra-clean pure obsidian / studio white surfaces, razor hairline borders & Electric Cobalt Blue accent",
+        recommended_mode: "Dark",
+        dark_surface_hex: "#0E1014",
+        dark_panel_hex: "#12141A",
+        dark_card_hex: "#171920",
+        dark_card_inner_hex: "#20232C",
+        light_surface_hex: "#F6F7FA",
+        light_panel_hex: "#EEF0F5",
+        light_card_hex: "#FFFFFF",
+        light_card_inner_hex: "#E8EBF2",
+        accent_hex: "#3B66FF",
+        progress_hex: "#4A74FF",
+        card_corner_radius: 12.0,
+        button_corner_radius: 8.0,
+        recommended_backdrop: "None",
+        category: "Style",
+        chrome_style: OsChromeStyle::ObsidianCobalt,
+        recommended_font: "Noto Sans",
+        dark_title_bar_start_hex: "#0E1014",
+        dark_title_bar_end_hex: "#0E1014",
+        light_title_bar_start_hex: "#FFFFFF",
+        light_title_bar_end_hex: "#F6F7FA",
+        title_bar_text_dark_hex: "#F4F6FA",
+        title_bar_text_light_hex: "#0F1117",
+        has_gloss_highlight: false,
+        has_classic_bevel: false,
+    },
+    ThemePresetDefinition {
+        id: "OrchidSlate",
+        display_name: "Orchid Slate — Midnight Glow",
+        description:
+            "Midnight blue-slate tiles crowned by a vivid Violet-to-Pink gradient header with Orchid & Cyan dual accents",
+        recommended_mode: "Dark",
+        dark_surface_hex: "#202537",
+        dark_panel_hex: "#262C42",
+        dark_card_hex: "#2E354F",
+        dark_card_inner_hex: "#38415F",
+        light_surface_hex: "#F2F4FA",
+        light_panel_hex: "#E7ECF7",
+        light_card_hex: "#FFFFFF",
+        light_card_inner_hex: "#ECEFF8",
+        accent_hex: "#C42E91",
+        progress_hex: "#38BDF8",
+        card_corner_radius: 12.0,
+        button_corner_radius: 9.0,
+        recommended_backdrop: "None",
+        category: "Style",
+        chrome_style: OsChromeStyle::OrchidSlate,
+        recommended_font: "Noto Sans",
+        dark_title_bar_start_hex: "#6E4ED6",
+        dark_title_bar_end_hex: "#C2277B",
+        light_title_bar_start_hex: "#6848CC",
+        light_title_bar_end_hex: "#BA2273",
+        title_bar_text_dark_hex: "#FFFFFF",
+        title_bar_text_light_hex: "#FFFFFF",
         has_gloss_highlight: false,
         has_classic_bevel: false,
     },
@@ -2373,6 +2719,7 @@ impl AppearancePaletteBuilder {
         let is_high_contrast = preset.id.eq_ignore_ascii_case("HighContrast");
         let is_classic_os = preset.chrome_style.is_classic_os();
         let is_tactile = preset.chrome_style.is_tactile_hardware();
+        let is_curated_bento = preset.chrome_style.is_curated_bento();
         let glass_material = GlassMaterial::from_id(backdrop_type);
         let is_liquid_glass = glass_material == GlassMaterial::Ios26LiquidGlass
             || preset.chrome_style == OsChromeStyle::AppleLiquidGlass;
@@ -2390,7 +2737,7 @@ impl AppearancePaletteBuilder {
 
         let o = window_opacity.clamp(0.30, 1.0) as f32;
         let card_alpha = card_opacity.clamp(0.40, 1.0) as f32;
-        let tint = if is_classic_os || is_tactile {
+        let tint = if is_classic_os || is_tactile || is_curated_bento {
             0.0
         } else {
             card_tint_strength.clamp(0.0, 0.40) as f32
@@ -2469,7 +2816,8 @@ impl AppearancePaletteBuilder {
             (GlassMaterial::Solid, true) => Color::from_rgb8(0x2D, 0x34, 0x42),
             (GlassMaterial::Solid, false) => Color::WHITE,
         };
-        let mut surface_rgb = if is_high_contrast || is_classic_os || is_tactile {
+        let mut surface_rgb = if is_high_contrast || is_classic_os || is_tactile || is_curated_bento
+        {
             base_surface
         } else {
             mix(base_surface, accent, 0.035)
@@ -2578,6 +2926,20 @@ impl AppearancePaletteBuilder {
             } else {
                 Color::from_rgb8(0xB4, 0xB7, 0xBE)
             }
+        } else if is_curated_bento {
+            match (preset.chrome_style, is_dark) {
+                (OsChromeStyle::IndigoBento, true) => Color::from_rgb8(0x36, 0x3D, 0x69),
+                (OsChromeStyle::IndigoBento, false) => Color::from_rgb8(0xD7, 0xDB, 0xF0),
+                (OsChromeStyle::CyanOutline, true) => Color::from_rgb8(0x3E, 0x51, 0x74),
+                (OsChromeStyle::CyanOutline, false) => Color::from_rgb8(0xBA, 0xB3, 0xDA),
+                (OsChromeStyle::PlumSunset, true) => Color::from_rgb8(0x4B, 0x2E, 0x70),
+                (OsChromeStyle::PlumSunset, false) => Color::from_rgb8(0xDB, 0xC4, 0xE6),
+                (OsChromeStyle::ObsidianCobalt, true) => Color::from_rgb8(0x26, 0x2A, 0x35),
+                (OsChromeStyle::ObsidianCobalt, false) => Color::from_rgb8(0xD4, 0xDA, 0xE4),
+                (OsChromeStyle::OrchidSlate, true) => Color::from_rgb8(0x41, 0x4B, 0x6D),
+                (OsChromeStyle::OrchidSlate, false) => Color::from_rgb8(0xCD, 0xD5, 0xE8),
+                _ => Color::from_rgb8(0x34, 0x38, 0x41),
+            }
         } else if preset.has_classic_bevel {
             if is_dark {
                 Color::from_rgb8(0x52, 0x58, 0x62)
@@ -2671,10 +3033,15 @@ impl AppearancePaletteBuilder {
                 )
             }
         } else if is_dark {
+            let muted = if preset.chrome_style == OsChromeStyle::OrchidSlate {
+                Color::from_rgb8(0xA3, 0xB0, 0xC7)
+            } else {
+                Color::from_rgb8(0x7D, 0x88, 0x9B)
+            };
             (
                 Color::from_rgb8(0xF3, 0xF6, 0xFC),
                 Color::from_rgb8(0xB4, 0xBE, 0xCE),
-                Color::from_rgb8(0x7D, 0x88, 0x9B),
+                muted,
             )
         } else {
             (
@@ -2790,7 +3157,7 @@ impl AppearancePaletteBuilder {
             settings_nav_width: 226.0,
             tab_padding_x: 12.0,
             font_scale: 1.0,
-            font_family: "Arial",
+            font_family: "Noto Sans",
             glass_material,
             chrome_style: preset.chrome_style,
             has_gloss_highlight: preset.has_gloss_highlight || is_win7_aero || is_liquid_glass,

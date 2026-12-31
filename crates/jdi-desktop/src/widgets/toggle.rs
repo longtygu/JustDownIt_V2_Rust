@@ -146,6 +146,139 @@ fn toggle_metrics(
                 false,
             )
         }
+        OsChromeStyle::IndigoBento => {
+            let active_fill = p.accent;
+            let inactive_fill = if p.is_dark {
+                Color::from_rgb8(0x2B, 0x30, 0x54)
+            } else {
+                Color::from_rgb8(0xDD, 0xE0, 0xF2)
+            };
+            let inactive_border = if p.is_dark {
+                Color::from_rgb8(0x3E, 0x45, 0x73)
+            } else {
+                Color::from_rgb8(0xC7, 0xCC, 0xE8)
+            };
+            (
+                44.0,
+                22.0,
+                11.0,
+                16.0,
+                8.0,
+                active_fill,
+                inactive_fill,
+                with_alpha(active_fill, 0.85),
+                inactive_border,
+                Color::WHITE,
+                false,
+            )
+        }
+        OsChromeStyle::CyanOutline => {
+            let active_fill = p.accent;
+            let inactive_fill = if p.is_dark {
+                Color::from_rgb8(0x1E, 0x2D, 0x42)
+            } else {
+                Color::from_rgb8(0xF2, 0xF1, 0xFA)
+            };
+            let active_border = Color::from_rgb8(0x8B, 0x5C, 0xF6);
+            let inactive_border = if p.is_dark {
+                Color::from_rgb8(0x47, 0x5B, 0x80)
+            } else {
+                Color::from_rgb8(0xB4, 0xAC, 0xD6)
+            };
+            (
+                44.0,
+                22.0,
+                11.0,
+                16.0,
+                8.0,
+                active_fill,
+                inactive_fill,
+                active_border,
+                inactive_border,
+                Color::WHITE,
+                true,
+            )
+        }
+        OsChromeStyle::PlumSunset => {
+            let active_fill = p.accent;
+            let inactive_fill = if p.is_dark {
+                Color::from_rgb8(0x36, 0x1E, 0x57)
+            } else {
+                Color::from_rgb8(0xE8, 0xD7, 0xF0)
+            };
+            let active_border = Color::from_rgb8(0xFF, 0x9F, 0x68);
+            let inactive_border = if p.is_dark {
+                Color::from_rgb8(0x57, 0x35, 0x82)
+            } else {
+                Color::from_rgb8(0xCF, 0xB3, 0xDE)
+            };
+            (
+                44.0,
+                22.0,
+                11.0,
+                16.0,
+                8.0,
+                active_fill,
+                inactive_fill,
+                active_border,
+                inactive_border,
+                Color::WHITE,
+                false,
+            )
+        }
+        OsChromeStyle::ObsidianCobalt => {
+            let active_fill = p.accent;
+            let inactive_fill = if p.is_dark {
+                Color::from_rgb8(0x23, 0x27, 0x33)
+            } else {
+                Color::from_rgb8(0xD3, 0xD8, 0xE3)
+            };
+            let inactive_border = if p.is_dark {
+                Color::from_rgb8(0x34, 0x39, 0x48)
+            } else {
+                Color::from_rgb8(0xB8, 0xC0, 0xD0)
+            };
+            (
+                42.0,
+                21.0,
+                10.5,
+                15.0,
+                7.5,
+                active_fill,
+                inactive_fill,
+                with_alpha(active_fill, 0.90),
+                inactive_border,
+                Color::WHITE,
+                false,
+            )
+        }
+        OsChromeStyle::OrchidSlate => {
+            let active_fill = p.accent;
+            let inactive_fill = if p.is_dark {
+                Color::from_rgb8(0x39, 0x42, 0x61)
+            } else {
+                Color::from_rgb8(0xD5, 0xDC, 0xEC)
+            };
+            let active_border = Color::from_rgb8(0xF5, 0x84, 0xC8);
+            let inactive_border = if p.is_dark {
+                Color::from_rgb8(0x52, 0x5E, 0x85)
+            } else {
+                Color::from_rgb8(0xB6, 0xC1, 0xDA)
+            };
+            (
+                44.0,
+                22.0,
+                11.0,
+                16.0,
+                8.0,
+                active_fill,
+                inactive_fill,
+                active_border,
+                inactive_border,
+                Color::WHITE,
+                false,
+            )
+        }
         _ => {
             // Fluent / Windows 11 / Win7 Aero / Linux / Modern Styles:
             // Matches the signature JustDownIt emerald-teal pill switch with `|` / `o` indicator!

@@ -3315,6 +3315,8 @@ dependencies = [
  "num-traits",
  "png 0.18.1",
  "tiff 0.11.3",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -3410,7 +3412,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jdi-core"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "async-trait",
  "axum 0.7.9",
@@ -3456,7 +3458,7 @@ dependencies = [
 
 [[package]]
 name = "jdi-data"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3471,7 +3473,7 @@ dependencies = [
 
 [[package]]
 name = "jdi-desktop"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "arboard",
  "chrono",
@@ -3500,7 +3502,7 @@ dependencies = [
 
 [[package]]
 name = "jdi-native-host"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "jdi-platform",
  "serde_json",
@@ -3509,7 +3511,7 @@ dependencies = [
 
 [[package]]
 name = "jdi-platform"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -3532,7 +3534,7 @@ dependencies = [
 
 [[package]]
 name = "jdi-web"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "axum 0.7.9",
  "chrono",

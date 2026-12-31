@@ -72,8 +72,8 @@ fn make_item(
 }
 
 #[test]
-fn test_all_26_theme_presets_and_palette_builder_math() {
-    assert_eq!(BUILT_IN_PRESETS.len(), 26);
+fn test_all_31_theme_presets_and_palette_builder_math() {
+    assert_eq!(BUILT_IN_PRESETS.len(), 31);
     let os_count = BUILT_IN_PRESETS
         .iter()
         .filter(|p| p.category == "OS Skin")
@@ -83,7 +83,7 @@ fn test_all_26_theme_presets_and_palette_builder_math() {
         .filter(|p| p.category == "Style")
         .count();
     assert_eq!(os_count, 15);
-    assert_eq!(style_count, 11);
+    assert_eq!(style_count, 16);
 
     let braun = AppearancePaletteBuilder::resolve_preset(Some("BraunTactile"));
     assert_eq!(braun.id, "BraunTactile");
@@ -91,6 +91,69 @@ fn test_all_26_theme_presets_and_palette_builder_math() {
     assert_eq!(braun.recommended_mode, "Light");
     assert_eq!(braun.accent_hex, "#F05819");
     assert!(braun.chrome_style.is_tactile_hardware());
+
+    // Verify all 5 curated Bento/Glass dashboard presets (each supports both Dark & Light modes)
+    let curated_expected = [
+        ("IndigoBento", OsChromeStyle::IndigoBento, "Light", false),
+        ("CyanOutline", OsChromeStyle::CyanOutline, "Light", false),
+        ("PlumSunset", OsChromeStyle::PlumSunset, "Dark", true),
+        (
+            "ObsidianCobalt",
+            OsChromeStyle::ObsidianCobalt,
+            "Dark",
+            false,
+        ),
+        ("OrchidSlate", OsChromeStyle::OrchidSlate, "Dark", false),
+    ];
+    for (id, expected_chrome, expected_mode, expects_left_traffic) in curated_expected {
+        let preset = AppearancePaletteBuilder::resolve_preset(Some(id));
+        assert_eq!(preset.id, id);
+        assert_eq!(preset.category, "Style");
+        assert_eq!(preset.chrome_style, expected_chrome);
+        assert_eq!(preset.recommended_mode, expected_mode);
+        assert!(preset.chrome_style.is_curated_bento());
+        assert_eq!(
+            preset.chrome_style.is_left_traffic_lights(),
+            expects_left_traffic
+        );
+
+        let dark = AppearancePaletteBuilder::build(
+            true,
+            Some(preset.accent_hex),
+            1.0,
+            Some(preset.recommended_backdrop),
+            1.0,
+            0.0,
+            0,
+            Some(preset.id),
+            None,
+            None,
+            None,
+            preset.card_corner_radius,
+            preset.button_corner_radius,
+        );
+        let light = AppearancePaletteBuilder::build(
+            false,
+            Some(preset.accent_hex),
+            1.0,
+            Some(preset.recommended_backdrop),
+            1.0,
+            0.0,
+            0,
+            Some(preset.id),
+            None,
+            None,
+            None,
+            preset.card_corner_radius,
+            preset.button_corner_radius,
+        );
+        assert!(dark.is_dark);
+        assert!(!light.is_dark);
+        assert_ne!(dark.window_surface, light.window_surface);
+        assert_ne!(dark.card_border, light.card_border);
+        assert_eq!(dark.primary_button_fg(), iced::Color::WHITE);
+        assert_eq!(light.primary_button_fg(), iced::Color::WHITE);
+    }
 
     for preset in BUILT_IN_PRESETS {
         let dark_pal = AppearancePaletteBuilder::build(
@@ -229,12 +292,12 @@ fn test_localization_runtime_switching_across_all_languages() {
         }
     }
 
-    // Verify Japanese, Korean, and Thai resolve to full-glyph fonts instead of Latin-only Arial
-    jdi_desktop::theme::set_active_font_family("Arial");
+    // Verify Japanese, Korean, and Thai resolve to full-glyph fonts instead of Latin-only faces
+    jdi_desktop::theme::set_active_font_family("Noto Sans");
     for &cjk_or_th in &[Language::Ja, Language::Ko, Language::Th] {
         jdi_desktop::theme::set_active_language(cjk_or_th);
         let f = jdi_desktop::theme::ui_regular();
-        assert_ne!(f.family, iced::font::Family::Name("Arial"));
+        assert_ne!(f.family, iced::font::Family::Name("Noto Sans"));
     }
     jdi_desktop::theme::set_active_language(Language::En);
 }
@@ -676,14 +739,14 @@ fn test_arial_font_glass_materials_layout_browser_tools_and_update_dialog() {
     use jdi_core::updates::github_updater::UpdateTransferStage;
     use jdi_desktop::theme::GlassMaterial;
 
-    // 1. Default theme is BraunTactile (Light, #F05819) & default font is Arial.
+    // 1. Default theme is BraunTactile (Light, #F05819) & default font is embedded Noto Sans.
     let def = PortableSettings::default();
     assert_eq!(def.theme_preset, "BraunTactile");
     assert_eq!(def.theme, "Light");
     assert_eq!(def.accent_color_hex, "#F05819");
-    assert_eq!(def.font_family_name, "Arial");
+    assert_eq!(def.font_family_name, "Noto Sans");
     let mut app = JustDownItApp::new_headless(def);
-    assert_eq!(app.palette.font_family, "Arial");
+    assert_eq!(app.palette.font_family, "Noto Sans");
     assert_eq!(app.palette.chrome_style, OsChromeStyle::BraunTactile);
 
     let _ = app.update(Message::SettingsSelectFont("Verdana".into()));
@@ -712,12 +775,12 @@ fn test_arial_font_glass_materials_layout_browser_tools_and_update_dialog() {
         assert_eq!(app.palette.card_container().shadow.blur_radius, 0.0);
     }
 
-    // Reset restores BraunTactile, Arial & Solid defaults.
+    // Reset restores BraunTactile, Noto Sans & Solid defaults.
     let _ = app.update(Message::SettingsResetAppearance);
     assert_eq!(app.draft_settings.theme_preset, "BraunTactile");
     assert_eq!(app.draft_settings.theme, "Light");
-    assert_eq!(app.draft_settings.font_family_name, "Arial");
-    assert_eq!(app.palette.font_family, "Arial");
+    assert_eq!(app.draft_settings.font_family_name, "Noto Sans");
+    assert_eq!(app.palette.font_family, "Noto Sans");
     assert_eq!(app.palette.chrome_style, OsChromeStyle::BraunTactile);
     assert_eq!(app.palette.glass_material, GlassMaterial::Solid);
 
@@ -989,4 +1052,207 @@ fn test_visible_rows_limit_windowing_and_filter_reset() {
 
     let _ = app.update(Message::SetSidebarFilter(SidebarFilter::Completed));
     assert_eq!(app.visible_rows_limit, 100);
+}
+
+#[test]
+fn test_v105_upgrades_donate_update_chart_context_menu_fonts_and_mode_profiles() {
+    use jdi_core::eco::eco_power::{compute_policy, PowerProfile};
+    use jdi_core::models::DownloadPerformanceMode;
+    use jdi_desktop::i18n::{lookup_exact, Language};
+    use jdi_desktop::state::{performance_mode_index, SettingsTab, WindowKind};
+    use jdi_desktop::theme::{FONT_PRESETS, NOTO_SANS_BOLD_TTF, NOTO_SANS_REGULAR_TTF};
+    use jdi_desktop::widgets::speed_graph::continuous_grid_speed_graph;
+
+    // 1. Embedded Noto Sans Regular & Bold TTFs are valid TrueType fonts & Vietnamese presets exist
+    assert!(NOTO_SANS_REGULAR_TTF.starts_with(&[0x00, 0x01, 0x00, 0x00]));
+    assert!(NOTO_SANS_BOLD_TTF.starts_with(&[0x00, 0x01, 0x00, 0x00]));
+    assert_eq!(FONT_PRESETS[0], "Noto Sans");
+    assert!(FONT_PRESETS.contains(&"Be Vietnam Pro"));
+    assert!(FONT_PRESETS.contains(&"Inter"));
+    assert!(FONT_PRESETS.contains(&"Open Sans"));
+    assert!(FONT_PRESETS.contains(&"IBM Plex Sans"));
+    assert!(FONT_PRESETS.contains(&"Plus Jakarta Sans"));
+    assert!(FONT_PRESETS.contains(&"Lexend"));
+
+    // 2. Donate tier switching never triggers tab_transition bounce
+    let mut app = JustDownItApp::new_headless(PortableSettings::default());
+    app.tab_transition_t = 1.0;
+    let _ = app.update(Message::DonateSelectTier(2));
+    assert_eq!(app.donate_selected_tier, 2);
+    assert_eq!(app.tab_transition_t, 1.0);
+
+    // 3. App Update routes inline into Settings -> Updates (no separate popup) + grid speed samples
+    let _ = app.update(Message::SettingsOpenUpdateDialog);
+    assert_eq!(app.settings_tab, SettingsTab::Updates);
+    assert!(!app.windows.values().any(|k| *k == WindowKind::AppUpdate));
+    for s in [120_000.0, 540_000.0, 1_800_000.0, 2_400_000.0] {
+        app.app_update_ui.push_speed_sample(s);
+    }
+    assert_eq!(app.app_update_ui.speed_samples.len(), 4);
+    let _chart: iced::Element<'_, Message> = continuous_grid_speed_graph(
+        &app.app_update_ui.speed_samples,
+        76.0,
+        app.palette.accent_vivid,
+        app.palette.card_border,
+        app.palette.graph_bg,
+    );
+
+    // 4. Right-click context menu & smooth scroll dismissal
+    app.downloads.push(make_item(
+        "ctx-1",
+        "dataset.tar.gz",
+        "Archives",
+        DownloadProtocol::Http,
+        DownloadStatus::Paused,
+        "main",
+    ));
+    let main_id = iced::window::Id::unique();
+    let secondary_id = iced::window::Id::unique();
+    app.windows.insert(main_id, WindowKind::Main);
+    app.windows.insert(secondary_id, WindowKind::AddDownload);
+    let _ = app.update(Message::MainWindowResized(
+        main_id,
+        iced::Size::new(1400.0, 900.0),
+    ));
+    let _ = app.update(Message::MainWindowResized(
+        secondary_id,
+        iced::Size::new(660.0, 580.0),
+    ));
+    assert_eq!(app.main_window_size, iced::Size::new(1400.0, 900.0));
+    let _ = app.update(Message::CursorMoved(
+        main_id,
+        iced::Point::new(340.0, 220.0),
+    ));
+    let _ = app.update(Message::OpenRowContextMenu("ctx-1".into()));
+    assert_eq!(app.selected_download_id.as_deref(), Some("ctx-1"));
+    assert_eq!(
+        app.context_menu.as_ref().map(|c| c.download_id.as_str()),
+        Some("ctx-1")
+    );
+    let _ = app.update(Message::OpenWindow(WindowKind::TaskDetails("ctx-1".into())));
+    assert!(app.context_menu.is_none());
+    let _ = app.update(Message::OpenRowContextMenu("ctx-1".into()));
+    let _ = app.update(Message::DownloadListScrolled);
+    assert!(app.context_menu.is_none());
+    assert!(app.last_list_scroll_at.is_some());
+
+    // Verify IndigoBento uses crisp white text on solid accent selected badges
+    let indigo_pal = AppearancePaletteBuilder::build(
+        false,
+        None,
+        1.0,
+        Some("None"),
+        1.0,
+        0.0,
+        0,
+        Some("IndigoBento"),
+        None,
+        None,
+        None,
+        14.0,
+        10.0,
+    );
+    assert!(indigo_pal.sidebar_selected_uses_solid_accent());
+    assert_eq!(
+        indigo_pal.count_badge_container(true).text_color,
+        Some(iced::Color::WHITE)
+    );
+
+    // Verify SettingsSave snaps mode_slide_pos when animations are disabled
+    let mut anim_off_app = JustDownItApp::new_headless(PortableSettings {
+        enable_animations: false,
+        ..PortableSettings::default()
+    });
+    let _ = anim_off_app.update(Message::SettingsSetDraftPerformanceMode(
+        DownloadPerformanceMode::Turbo,
+    ));
+    let _ = anim_off_app.update(Message::SettingsSave);
+    assert_eq!(
+        anim_off_app.mode_slide_pos,
+        performance_mode_index(DownloadPerformanceMode::Turbo) as f32
+    );
+
+    // 5. Continuous sliding 5-mode pill & per-mode customizable Settings profiles
+    assert_eq!(
+        app.mode_slide_pos,
+        performance_mode_index(DownloadPerformanceMode::Auto) as f32
+    );
+    let _ = app.update(Message::SetPerformanceMode(DownloadPerformanceMode::Eco));
+    assert!(app.has_active_animation());
+    let _ = app.update(Message::SettingsSetDraftPerformanceMode(
+        DownloadPerformanceMode::Eco,
+    ));
+    let _ = app.update(Message::SettingsModeProfileStepConns(2));
+    let _ = app.update(Message::SettingsModeProfileStepConcurrent(1));
+    let _ = app.update(Message::SettingsModeProfileStepSpeedCap(1024));
+    let eco_prof = app
+        .draft_settings
+        .performance_mode_profiles
+        .profile(DownloadPerformanceMode::Eco);
+    assert_eq!(eco_prof.max_connections, 8);
+    assert_eq!(eco_prof.max_concurrent_downloads, 2);
+    assert_eq!(eco_prof.speed_limit_kbps, 1024);
+
+    // Verify eco_power::compute_policy honors the custom per-mode profile & Auto threshold
+    let pol = compute_policy(
+        &app.draft_settings,
+        PowerProfile::Ac,
+        false,
+        1,
+        false,
+        16,
+        100 * 1024 * 1024,
+        1,
+    );
+    assert_eq!(pol.effective_mode, DownloadPerformanceMode::Eco);
+    assert_eq!(pol.max_connections, 8);
+    assert_eq!(pol.max_concurrent_files, 2);
+
+    let _ = app.update(Message::SettingsResetModeProfiles);
+    assert_eq!(
+        app.draft_settings
+            .performance_mode_profiles
+            .profile(DownloadPerformanceMode::Eco)
+            .max_connections,
+        6
+    );
+
+    // 6. All 19 new v1.0.5 context menu & mode-config i18n keys exist across all 7 languages
+    let new_keys = [
+        "Ctx_RetryRestart",
+        "Ctx_OpenFile",
+        "Ctx_OpenFolder",
+        "Ctx_CopyUrl",
+        "Ctx_CopyFilename",
+        "Ctx_RefreshAddress",
+        "Ctx_Properties",
+        "Ctx_RemoveFromList",
+        "Ctx_DeleteWithFile",
+        "ModeCfg_PanelTitle",
+        "ModeCfg_Connections",
+        "ModeCfg_Concurrent",
+        "ModeCfg_SpeedCap",
+        "ModeCfg_EcoQos",
+        "ModeCfg_PreventSleep",
+        "ModeCfg_AutoBattery",
+        "ModeCfg_AutoMinimized",
+        "ModeCfg_AutoTurboMb",
+        "ModeCfg_ResetBtn",
+    ];
+    for lang in [
+        Language::En,
+        Language::Vi,
+        Language::Ja,
+        Language::Ko,
+        Language::De,
+        Language::Ru,
+        Language::Th,
+    ] {
+        for key in new_keys {
+            assert!(
+                lookup_exact(lang, key).is_some(),
+                "Missing v1.0.5 key '{key}' in {lang:?}"
+            );
+        }
+    }
 }

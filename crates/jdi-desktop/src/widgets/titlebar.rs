@@ -40,6 +40,11 @@ pub fn themed_titlebar<'a, M: Clone + 'a>(
     let is_ubuntu = style == OsChromeStyle::UbuntuYaru;
     let is_kali = style == OsChromeStyle::KaliXfce;
     let is_braun = style == OsChromeStyle::BraunTactile;
+    let is_indigo_bento = style == OsChromeStyle::IndigoBento;
+    let is_cyan_outline = style == OsChromeStyle::CyanOutline;
+    let is_plum_sunset = style == OsChromeStyle::PlumSunset;
+    let is_obsidian_cobalt = style == OsChromeStyle::ObsidianCobalt;
+    let is_orchid_slate = style == OsChromeStyle::OrchidSlate;
 
     let bar_height = if is_win98 {
         28.0
@@ -49,7 +54,7 @@ pub fn themed_titlebar<'a, M: Clone + 'a>(
         34.0
     } else if is_gnome || is_liquid_glass {
         40.0
-    } else if is_left_mac {
+    } else if is_left_mac || is_orchid_slate || is_indigo_bento || is_cyan_outline {
         38.0
     } else {
         36.0
@@ -292,16 +297,21 @@ pub fn themed_titlebar<'a, M: Clone + 'a>(
         } else {
             None
         };
-        let round_buttons = is_gnome || is_ubuntu || is_kde;
+        let round_buttons = is_gnome || is_ubuntu || is_kde || is_orchid_slate;
+        let soft_pill_buttons = is_indigo_bento || is_cyan_outline;
         let btn_radius = if round_buttons {
             999.0
-        } else if is_win8 || is_win10 || style == OsChromeStyle::Fluent {
+        } else if soft_pill_buttons {
+            7.0
+        } else if is_win8 || is_win10 || style == OsChromeStyle::Fluent || is_obsidian_cobalt {
             0.0
         } else {
             3.0
         };
         let (btn_w, btn_h, btn_gap) = if round_buttons {
             (25.0, 25.0, 6.0)
+        } else if soft_pill_buttons {
+            (28.0, 24.0, 5.0)
         } else if is_kali {
             (28.0, 24.0, 4.0)
         } else if is_win8 {
@@ -352,7 +362,10 @@ pub fn themed_titlebar<'a, M: Clone + 'a>(
     let flush_right_win = !is_left_mac
         && matches!(
             style,
-            OsChromeStyle::Fluent | OsChromeStyle::Win10Fluent | OsChromeStyle::Win8Metro
+            OsChromeStyle::Fluent
+                | OsChromeStyle::Win10Fluent
+                | OsChromeStyle::Win8Metro
+                | OsChromeStyle::ObsidianCobalt
         );
 
     // Build separate draggable title zone so caption buttons are NEVER wrapped inside `mouse_area`
@@ -542,6 +555,57 @@ pub fn themed_titlebar<'a, M: Clone + 'a>(
             Color::from_rgb8(0x2E, 0x31, 0x3A)
         } else {
             Color::from_rgb8(0xB4, 0xB7, 0xBE)
+        };
+        column![
+            bar,
+            container(horizontal_space())
+                .width(Length::Fill)
+                .height(Length::Fixed(1.0))
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(seam)),
+                    ..Default::default()
+                }),
+        ]
+        .into()
+    } else if is_cyan_outline {
+        column![
+            bar,
+            container(horizontal_space())
+                .width(Length::Fill)
+                .height(Length::Fixed(2.0))
+                .style(|_| {
+                    let g = Linear::new(Radians(std::f32::consts::FRAC_PI_2))
+                        .add_stop(0.0, Color::from_rgb8(0x0E, 0x95, 0xD2))
+                        .add_stop(1.0, Color::from_rgb8(0x8B, 0x5C, 0xF6));
+                    container::Style {
+                        background: Some(Background::Gradient(iced::Gradient::Linear(g))),
+                        ..Default::default()
+                    }
+                }),
+        ]
+        .into()
+    } else if is_plum_sunset {
+        let seam = if palette.is_dark {
+            with_alpha(Color::from_rgb8(0xC7, 0x92, 0xEA), 0.35)
+        } else {
+            Color::from_rgb8(0xDB, 0xC4, 0xE6)
+        };
+        column![
+            bar,
+            container(horizontal_space())
+                .width(Length::Fill)
+                .height(Length::Fixed(1.0))
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(seam)),
+                    ..Default::default()
+                }),
+        ]
+        .into()
+    } else if is_obsidian_cobalt {
+        let seam = if palette.is_dark {
+            Color::from_rgb8(0x23, 0x26, 0x31)
+        } else {
+            Color::from_rgb8(0xDC, 0xE1, 0xEB)
         };
         column![
             bar,

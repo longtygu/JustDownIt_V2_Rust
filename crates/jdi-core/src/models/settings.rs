@@ -122,6 +122,102 @@ impl Default for SiteRule {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PerformanceModeProfile {
+    pub max_connections: i32,
+    pub max_concurrent_downloads: i32,
+    pub speed_limit_kbps: i64,
+    pub low_impact_eco_qos: bool,
+    pub prevent_sleep: bool,
+}
+
+impl Default for PerformanceModeProfile {
+    fn default() -> Self {
+        Self {
+            max_connections: 16,
+            max_concurrent_downloads: 3,
+            speed_limit_kbps: 0,
+            low_impact_eco_qos: false,
+            prevent_sleep: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PerformanceModeProfiles {
+    pub eco: PerformanceModeProfile,
+    pub balance: PerformanceModeProfile,
+    pub turbo: PerformanceModeProfile,
+    pub heavy_24x7: PerformanceModeProfile,
+    pub auto: PerformanceModeProfile,
+}
+
+impl Default for PerformanceModeProfiles {
+    fn default() -> Self {
+        Self {
+            eco: PerformanceModeProfile {
+                max_connections: 6,
+                max_concurrent_downloads: 1,
+                speed_limit_kbps: 0,
+                low_impact_eco_qos: true,
+                prevent_sleep: false,
+            },
+            balance: PerformanceModeProfile {
+                max_connections: 16,
+                max_concurrent_downloads: 3,
+                speed_limit_kbps: 0,
+                low_impact_eco_qos: false,
+                prevent_sleep: true,
+            },
+            turbo: PerformanceModeProfile {
+                max_connections: 48,
+                max_concurrent_downloads: 5,
+                speed_limit_kbps: 0,
+                low_impact_eco_qos: false,
+                prevent_sleep: true,
+            },
+            heavy_24x7: PerformanceModeProfile {
+                max_connections: 16,
+                max_concurrent_downloads: 2,
+                speed_limit_kbps: 0,
+                low_impact_eco_qos: true,
+                prevent_sleep: true,
+            },
+            auto: PerformanceModeProfile {
+                max_connections: 16,
+                max_concurrent_downloads: 3,
+                speed_limit_kbps: 0,
+                low_impact_eco_qos: false,
+                prevent_sleep: true,
+            },
+        }
+    }
+}
+
+impl PerformanceModeProfiles {
+    pub fn profile(&self, mode: DownloadPerformanceMode) -> &PerformanceModeProfile {
+        match mode {
+            DownloadPerformanceMode::Eco => &self.eco,
+            DownloadPerformanceMode::Balance => &self.balance,
+            DownloadPerformanceMode::Turbo => &self.turbo,
+            DownloadPerformanceMode::Heavy24x7 => &self.heavy_24x7,
+            DownloadPerformanceMode::Auto => &self.auto,
+        }
+    }
+
+    pub fn profile_mut(&mut self, mode: DownloadPerformanceMode) -> &mut PerformanceModeProfile {
+        match mode {
+            DownloadPerformanceMode::Eco => &mut self.eco,
+            DownloadPerformanceMode::Balance => &mut self.balance,
+            DownloadPerformanceMode::Turbo => &mut self.turbo,
+            DownloadPerformanceMode::Heavy24x7 => &mut self.heavy_24x7,
+            DownloadPerformanceMode::Auto => &mut self.auto,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PortableSettings {
@@ -148,6 +244,10 @@ pub struct PortableSettings {
     pub low_impact_performance_mode: bool,
     pub enable_turbo_auto_scaling: bool,
     pub performance_mode: DownloadPerformanceMode,
+    pub performance_mode_profiles: PerformanceModeProfiles,
+    pub auto_eco_on_battery: bool,
+    pub auto_eco_on_minimized: bool,
+    pub auto_turbo_large_file_mb: i32,
     pub max_concurrent_downloads: i32,
     pub prevent_sleep_while_downloading: bool,
     pub minimum_free_disk_space_mb: i64,
@@ -267,6 +367,10 @@ impl Default for PortableSettings {
             low_impact_performance_mode: false,
             enable_turbo_auto_scaling: true,
             performance_mode: DownloadPerformanceMode::Auto,
+            performance_mode_profiles: PerformanceModeProfiles::default(),
+            auto_eco_on_battery: true,
+            auto_eco_on_minimized: true,
+            auto_turbo_large_file_mb: 64,
             max_concurrent_downloads: 3,
             prevent_sleep_while_downloading: true,
             minimum_free_disk_space_mb: 512,
@@ -277,7 +381,7 @@ impl Default for PortableSettings {
             custom_surface_color_hex: String::new(),
             custom_card_color_hex: String::new(),
             custom_progress_color_hex: String::new(),
-            font_family_name: "Arial".to_string(),
+            font_family_name: "Noto Sans".to_string(),
             button_corner_radius: 4.0,
             use_system_accent: false,
             window_backdrop: "None".to_string(),
@@ -346,28 +450,27 @@ impl Default for PortableSettings {
 impl PortableSettings {
     pub fn apply_performance_mode(&mut self, mode: DownloadPerformanceMode) {
         self.performance_mode = mode;
+        let prof = self.performance_mode_profiles.profile(mode).clone();
+        self.default_max_connections = prof.max_connections.clamp(1, 48);
+        self.max_concurrent_downloads = prof.max_concurrent_downloads.clamp(1, 16);
+        self.low_impact_performance_mode = prof.low_impact_eco_qos;
+        self.prevent_sleep_while_downloading = prof.prevent_sleep;
         match mode {
             DownloadPerformanceMode::Eco => {
                 self.enable_turbo_auto_scaling = false;
-                self.low_impact_performance_mode = true;
             }
             DownloadPerformanceMode::Balance => {
                 self.enable_turbo_auto_scaling = false;
-                self.low_impact_performance_mode = false;
             }
             DownloadPerformanceMode::Turbo => {
                 self.enable_turbo_auto_scaling = true;
-                self.low_impact_performance_mode = false;
             }
             DownloadPerformanceMode::Heavy24x7 => {
                 self.enable_turbo_auto_scaling = false;
-                self.low_impact_performance_mode = true;
                 self.auto_reconnect_on_network_drop = true;
-                self.prevent_sleep_while_downloading = true;
             }
             DownloadPerformanceMode::Auto => {
                 self.enable_turbo_auto_scaling = true;
-                self.low_impact_performance_mode = false;
                 self.auto_reconnect_on_network_drop = true;
             }
         }
