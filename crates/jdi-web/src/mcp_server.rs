@@ -158,7 +158,11 @@ impl McpServerHandler {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
-        let all = self.repo.get_all().await.map_err(|e| e.to_string())?;
+        let all = self
+            .repo
+            .get_all_summaries()
+            .await
+            .map_err(|e| e.to_string())?;
         let snapshots = self.engine.active_snapshots();
         let active_map: HashMap<&str, &DownloadProgressSnapshot> = snapshots
             .iter()
@@ -191,7 +195,11 @@ impl McpServerHandler {
 
     async fn tool_get_stats(&self) -> std::result::Result<Value, String> {
         let snapshots = self.engine.active_snapshots();
-        let all = self.repo.get_all().await.map_err(|e| e.to_string())?;
+        let all = self
+            .repo
+            .get_all_summaries()
+            .await
+            .map_err(|e| e.to_string())?;
         let agg: f64 = snapshots.iter().map(|s| s.speed_bytes_per_second).sum();
         Ok(json!({
             "activeCount": snapshots.len(),

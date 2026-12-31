@@ -8,6 +8,8 @@ use parking_lot::RwLock;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 
 const DNS_TTL: Duration = Duration::from_secs(300);
+const MAX_DNS_CACHE_ENTRIES: usize = 512;
+const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct CachedEntry {
     addrs: Vec<SocketAddr>,
@@ -51,10 +53,14 @@ impl Resolve for MultiIpDnsResolver {
                 }
             }
 
-            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
-                .await
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
-                .collect();
+            let addrs: Vec<SocketAddr> = tokio::time::timeout(
+                DNS_LOOKUP_TIMEOUT,
+                tokio::net::lookup_host((host.as_str(), 0)),
+            )
+            .await
+            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+            .collect();
 
             if !addrs.is_empty() {
                 let entry = Arc::new(CachedEntry {
@@ -63,7 +69,20 @@ impl Resolve for MultiIpDnsResolver {
                     cursor: AtomicUsize::new(0),
                 });
                 let rotated = Self::rotated_addrs(&entry);
-                cache.write().insert(host, entry);
+                let mut map = cache.write();
+                if map.len() >= MAX_DNS_CACHE_ENTRIES && !map.contains_key(&host) {
+                    map.retain(|_, e| e.fetched_at.elapsed() < DNS_TTL);
+                    if map.len() >= MAX_DNS_CACHE_ENTRIES {
+                        if let Some(oldest_key) = map
+                            .iter()
+                            .min_by_key(|(_, e)| e.fetched_at)
+                            .map(|(k, _)| k.clone())
+                        {
+                            map.remove(&oldest_key);
+                        }
+                    }
+                }
+                map.insert(host, entry);
                 let iter: Addrs = Box::new(rotated.into_iter());
                 return Ok(iter);
             }

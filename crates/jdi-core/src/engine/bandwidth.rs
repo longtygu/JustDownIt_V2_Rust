@@ -52,7 +52,16 @@ impl TokenBucketBandwidthLimiter {
     }
 
     pub fn set_global_limit(&self, bps: u64) {
-        *self.global.lock() = Pacer::new(bps);
+        let mut p = self.global.lock();
+        p.rate_bps = bps;
+        if bps == 0 {
+            p.next_available = Instant::now();
+        } else {
+            let max_ahead = Instant::now() + Duration::from_secs(2);
+            if p.next_available > max_ahead {
+                p.next_available = max_ahead;
+            }
+        }
     }
 
     pub fn set_download_limit(&self, download_id: &str, bps: u64) {
@@ -73,15 +82,16 @@ impl TokenBucketBandwidthLimiter {
             return;
         }
         let global_wait = self.global.lock().reserve_wait(bytes);
-        if let Some(d) = global_wait {
-            tokio::time::sleep(d).await;
-        }
         let per_wait = self
             .per_download
             .lock()
             .get_mut(download_id)
             .and_then(|p| p.reserve_wait(bytes));
-        if let Some(d) = per_wait {
+        let wait = match (global_wait, per_wait) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        if let Some(d) = wait {
             tokio::time::sleep(d).await;
         }
     }

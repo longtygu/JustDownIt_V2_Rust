@@ -104,7 +104,7 @@ impl QueueManager {
         let _guard = self.dispatch_lock.lock().await;
 
         let queues = self.queue_repo.get_all().await?;
-        let downloads = self.download_repo.get_all().await?;
+        let downloads = self.download_repo.get_all_summaries().await?;
         let now_local = Local::now();
         let now_time = now_local.time();
         let weekday_sun0 = now_local.weekday().num_days_from_sunday();

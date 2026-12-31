@@ -1385,8 +1385,11 @@ fn build_workspace(app: &JustDownItApp) -> Element<'_, Message> {
             .style(move |_| p.flat_panel(p.sidebar_bg));
 
         let mut list = Column::new().spacing(0);
-        for item in filtered {
+        let total_filtered = filtered.len();
+        let render_count = total_filtered.min(app.visible_rows_limit);
+        for item in filtered.iter().take(render_count) {
             let live = app.live_snapshots.get(&item.id);
+            let display_status = live.map(|s| s.status).unwrap_or(item.status);
             let downloaded = live
                 .map(|s| s.downloaded_bytes)
                 .unwrap_or(item.downloaded_bytes);
@@ -1396,7 +1399,7 @@ fn build_workspace(app: &JustDownItApp) -> Element<'_, Message> {
             let conns = live.map(|s| s.active_connections).unwrap_or(0);
             let pct = if total > 0 {
                 ((downloaded as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32
-            } else if item.status == DownloadStatus::Completed {
+            } else if display_status == DownloadStatus::Completed {
                 100.0
             } else {
                 0.0
@@ -1405,7 +1408,7 @@ fn build_workspace(app: &JustDownItApp) -> Element<'_, Message> {
             let is_selected = app.selected_download_id.as_deref() == Some(item.id.as_str());
             let (badge_txt, badge_col) = file_type_badge(&item.filename, item.protocol);
             let badge_icon = file_type_icon_kind(badge_txt, item.protocol);
-            let st_col = status_color(item.status);
+            let st_col = status_color(display_status);
             let id_clone = item.id.clone();
 
             let mut row_content = row![].spacing(COL_GAP).align_y(Vertical::Center);
@@ -1509,7 +1512,7 @@ fn build_workspace(app: &JustDownItApp) -> Element<'_, Message> {
                 container(
                     row![
                         status_dot(p, st_col, 7.0),
-                        text(status_label(loc, item.status))
+                        text(status_label(loc, display_status))
                             .font(ui_semibold())
                             .size(11.0)
                             .color(p.text_primary),
@@ -1575,6 +1578,32 @@ fn build_workspace(app: &JustDownItApp) -> Element<'_, Message> {
                     .push(build_inline_segments_tray(app, &item.id, pct))
                     .push(h_divider(p));
             }
+        }
+
+        if total_filtered > render_count {
+            let more_bar = container(
+                row![
+                    text(format!("{render_count} / {total_filtered}"))
+                        .font(ui_medium())
+                        .size(FONT_SM)
+                        .color(p.text_secondary),
+                    button(text("+100").font(ui_semibold()).size(FONT_SM))
+                        .padding([5, 14])
+                        .style(move |_, st| p.secondary_button(false, st))
+                        .on_press(Message::LoadMoreDownloads),
+                    button(text("All").font(ui_semibold()).size(FONT_SM))
+                        .padding([5, 14])
+                        .style(move |_, st| p.secondary_button(false, st))
+                        .on_press(Message::ShowAllDownloads),
+                ]
+                .spacing(10)
+                .align_y(Vertical::Center),
+            )
+            .width(Length::Fill)
+            .padding([10, 16])
+            .center_x(Length::Fill)
+            .style(move |_| p.flat_panel(p.toolbar_bg));
+            list = list.push(more_bar);
         }
 
         let view_slide = ((1.0 - ease_out_quint(app.sidebar_view_anim_t)) * 10.0).max(0.0);

@@ -13,6 +13,7 @@ pub struct OwnedBackpressurePermit {
 pub struct DiskBackpressureController {
     semaphore: Arc<Semaphore>,
     max_units: u32,
+    max_ram_mb: usize,
 }
 
 impl DiskBackpressureController {
@@ -23,7 +24,12 @@ impl DiskBackpressureController {
         Self {
             semaphore: Arc::new(Semaphore::new(max_units as usize)),
             max_units,
+            max_ram_mb: clamped_mb,
         }
+    }
+
+    pub fn max_ram_mb(&self) -> usize {
+        self.max_ram_mb
     }
 
     pub async fn acquire(&self, bytes: usize) -> Result<OwnedBackpressurePermit> {

@@ -465,7 +465,7 @@ async fn serve_index_html() -> Response {
 }
 
 async fn list_downloads(State(st): State<Arc<WebAppState>>) -> Response {
-    let items = match st.repo.get_all().await {
+    let items = match st.repo.get_all_summaries().await {
         Ok(i) => i,
         Err(e) => return map_core_error(e),
     };
@@ -653,7 +653,12 @@ async fn delete_download(
 
 async fn get_stats(State(st): State<Arc<WebAppState>>) -> Response {
     let snapshots = st.engine.active_snapshots();
-    let total_count = st.repo.get_all().await.map(|v| v.len()).unwrap_or(0);
+    let total_count = st
+        .repo
+        .get_all_summaries()
+        .await
+        .map(|v| v.len())
+        .unwrap_or(0);
     let agg_speed: f64 = snapshots.iter().map(|s| s.speed_bytes_per_second).sum();
     let settings = st.settings.read().clone();
 

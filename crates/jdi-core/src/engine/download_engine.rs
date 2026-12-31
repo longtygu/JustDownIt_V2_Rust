@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -22,7 +22,7 @@ use crate::media::yt_dlp::{is_direct_progressive_media_candidate, YtDlpMediaEngi
 use crate::models::{
     AuthType, ChunkState, DownloadItem, DownloadPerformanceMode, DownloadProgressSnapshot,
     DownloadProtocol, DownloadRequest, DownloadStatus, EngineSnapshot, HashAlgorithmType,
-    PortableSettings, PowerSource, ProxyConfig,
+    PortableSettings, PowerSource, ProxyConfig, ProxyType,
 };
 use crate::protocols::debrid::DebridService;
 use crate::protocols::ftp::FtpProtocolHandler;
@@ -64,8 +64,10 @@ pub struct DownloadEngine {
     settings: RwLock<PortableSettings>,
     dns: Arc<MultiIpDnsResolver>,
     host_caps: Arc<HostCapTracker>,
-    backpressure: Arc<DiskBackpressureController>,
+    backpressure: RwLock<Arc<DiskBackpressureController>>,
     limiter: Arc<TokenBucketBandwidthLimiter>,
+    default_http_handler: RwLock<Option<(u64, Arc<HttpProtocolHandler>)>>,
+    data_revision: Arc<AtomicU64>,
     eco_power: RwLock<Option<Arc<EcoPowerService>>>,
     torrent_engine: RwLock<Option<Arc<TorrentEngine>>>,
     media_engine: RwLock<Option<Arc<YtDlpMediaEngine>>>,
@@ -97,8 +99,10 @@ impl DownloadEngine {
             settings: RwLock::new(settings),
             dns: Arc::new(MultiIpDnsResolver::new()),
             host_caps: Arc::new(HostCapTracker::new()),
-            backpressure,
+            backpressure: RwLock::new(backpressure),
             limiter,
+            default_http_handler: RwLock::new(None),
+            data_revision: Arc::new(AtomicU64::new(1)),
             eco_power: RwLock::new(None),
             torrent_engine: RwLock::new(None),
             media_engine: RwLock::new(None),
@@ -182,9 +186,58 @@ impl DownloadEngine {
         self.settings.write().global_speed_limit_bps = bps as i64;
     }
 
+    pub fn data_revision(&self) -> u64 {
+        self.data_revision.load(Ordering::Acquire)
+    }
+
+    fn bump_revision(&self) {
+        self.data_revision.fetch_add(1, Ordering::Release);
+    }
+
+    fn current_backpressure(&self) -> Arc<DiskBackpressureController> {
+        Arc::clone(&self.backpressure.read())
+    }
+
+    fn get_http_handler(
+        &self,
+        proxy: Option<&ProxyConfig>,
+        read_timeout_secs: u64,
+    ) -> Result<Arc<HttpProtocolHandler>> {
+        let timeout_key = read_timeout_secs.max(15);
+        let has_proxy = proxy.is_some_and(|p| {
+            p.proxy_type != ProxyType::None && !p.host.trim().is_empty() && p.port > 0
+        });
+        if !has_proxy {
+            if let Some((cached_secs, handler)) = self.default_http_handler.read().as_ref() {
+                if *cached_secs == timeout_key {
+                    return Ok(Arc::clone(handler));
+                }
+            }
+            let created = Arc::new(HttpProtocolHandler::new(
+                Arc::clone(&self.dns),
+                Arc::clone(&self.host_caps),
+                None,
+                Duration::from_secs(timeout_key),
+            )?);
+            *self.default_http_handler.write() = Some((timeout_key, Arc::clone(&created)));
+            return Ok(created);
+        }
+        Ok(Arc::new(HttpProtocolHandler::new(
+            Arc::clone(&self.dns),
+            Arc::clone(&self.host_caps),
+            proxy,
+            Duration::from_secs(timeout_key),
+        )?))
+    }
+
     pub fn update_settings(&self, new_settings: PortableSettings) {
         self.limiter
             .set_global_limit(new_settings.global_speed_limit_bps.max(0) as u64);
+        let desired_ram_mb =
+            (new_settings.max_write_buffer_ram_mb.max(16) as usize).clamp(16, 1024);
+        if self.backpressure.read().max_ram_mb() != desired_ram_mb {
+            *self.backpressure.write() = Arc::new(DiskBackpressureController::new(desired_ram_mb));
+        }
         if let Some(eco) = self.eco_power.read().as_ref() {
             eco.update_settings(new_settings.clone());
         }
@@ -204,6 +257,7 @@ impl DownloadEngine {
                     | DownloadStatus::Probing
                     | DownloadStatus::Verifying
                     | DownloadStatus::PostProcessing
+                    | DownloadStatus::Seeding
             ) {
                 item.status = DownloadStatus::Paused;
                 item.updated_at = Utc::now();
@@ -384,6 +438,7 @@ impl DownloadEngine {
         };
 
         self.repo.upsert(&item).await?;
+        self.bump_revision();
         if req.auto_start {
             self.start(&id).await?;
         }
@@ -398,7 +453,7 @@ impl DownloadEngine {
     ) -> (PathBuf, PathBuf, String) {
         let existing_paths: std::collections::HashSet<String> = self
             .repo
-            .get_all()
+            .get_all_summaries()
             .await
             .unwrap_or_default()
             .into_iter()
@@ -470,6 +525,7 @@ impl DownloadEngine {
         let started_utc = item.started_at.unwrap_or_else(Utc::now);
         item.updated_at = Utc::now();
         self.repo.upsert(&item).await?;
+        self.bump_revision();
         crate::ActivityLog::record(
             "INFO",
             "Engine",
@@ -599,6 +655,7 @@ impl DownloadEngine {
                         }
                     }
                 }
+                engine.bump_revision();
                 engine.broadcast_snapshot();
             });
 
@@ -663,23 +720,65 @@ impl DownloadEngine {
         } else if let Some(mut item) = self.repo.get_by_id(download_id).await? {
             if matches!(
                 item.status,
-                DownloadStatus::Queued | DownloadStatus::Downloading | DownloadStatus::Probing
+                DownloadStatus::Queued
+                    | DownloadStatus::Downloading
+                    | DownloadStatus::Probing
+                    | DownloadStatus::Seeding
             ) {
                 item.status = DownloadStatus::Paused;
                 item.updated_at = Utc::now();
                 self.repo.upsert(&item).await?;
             }
         }
+        self.bump_revision();
         self.broadcast_snapshot();
         Ok(())
     }
 
     pub async fn pause_all(&self) -> Result<()> {
         self.deferred_retries.lock().clear();
-        let ids: Vec<String> = self.active_tasks.lock().keys().cloned().collect();
-        for id in ids {
-            let _ = self.pause(&id).await;
+        let drained: Vec<(String, ActiveTask)> = {
+            let mut map = self.active_tasks.lock();
+            map.drain().collect()
+        };
+        if drained.is_empty() {
+            return Ok(());
         }
+        for (_, t) in &drained {
+            t.cancel_flag.store(true, Ordering::Release);
+        }
+        self.sync_eco_active_count();
+
+        let futs = drained.into_iter().map(|(download_id, t)| {
+            let repo = Arc::clone(&self.repo);
+            let limiter = Arc::clone(&self.limiter);
+            async move {
+                let mut handle = t.handle;
+                if tokio::time::timeout(Duration::from_millis(2500), &mut handle)
+                    .await
+                    .is_err()
+                {
+                    handle.abort();
+                    let _ = handle.await;
+                }
+                limiter.remove_download_limit(&download_id);
+                t.coordinator.requeue_active_as_pending();
+                let chunks = t.coordinator.snapshot();
+                let downloaded = t
+                    .coordinator
+                    .downloaded_bytes()
+                    .max(t.stream_downloaded.load(Ordering::Acquire));
+                if !chunks.is_empty() {
+                    let _ = repo.save_chunks(&download_id, &chunks).await;
+                }
+                let _ = repo
+                    .update_progress(&download_id, downloaded, DownloadStatus::Paused)
+                    .await;
+            }
+        });
+        futures_util::future::join_all(futs).await;
+        self.bump_revision();
+        self.broadcast_snapshot();
         Ok(())
     }
 
@@ -706,6 +805,12 @@ impl DownloadEngine {
         }
 
         if let Some(mut item) = self.repo.get_by_id(download_id).await? {
+            if item.protocol == DownloadProtocol::Torrent {
+                let te_opt = self.torrent_engine.read().clone();
+                if let (Some(te), Some(ih)) = (te_opt, item.torrent_info_hash.as_deref()) {
+                    let _ = te.delete_by_info_hash(ih, delete_files).await;
+                }
+            }
             item.status = DownloadStatus::Canceled;
             item.updated_at = Utc::now();
             self.repo.upsert(&item).await?;
@@ -715,6 +820,7 @@ impl DownloadEngine {
                 let _ = tokio::fs::remove_file(&item.final_path).await;
             }
         }
+        self.bump_revision();
         self.broadcast_snapshot();
         Ok(())
     }
@@ -749,6 +855,7 @@ impl DownloadEngine {
         }
         item.updated_at = Utc::now();
         self.repo.upsert(&item).await?;
+        self.bump_revision();
         self.repo
             .append_log(download_id, "Info", "Refreshed download URL")
             .await?;
@@ -1015,7 +1122,9 @@ impl DownloadEngine {
                         &mut item,
                         &settings,
                         stream_downloaded,
+                        total_bytes_live,
                         status_live,
+                        speed_tracker,
                         cancel_flag,
                     )
                     .await;
@@ -1024,7 +1133,9 @@ impl DownloadEngine {
                 return self
                     .execute_torrent_task(
                         &mut item,
+                        &settings,
                         stream_downloaded,
+                        total_bytes_live,
                         status_live,
                         speed_tracker,
                         cancel_flag,
@@ -1124,12 +1235,7 @@ impl DownloadEngine {
             active_now,
         );
 
-        let handler = Arc::new(HttpProtocolHandler::new(
-            Arc::clone(&self.dns),
-            Arc::clone(&self.host_caps),
-            proxy.as_ref(),
-            Duration::from_secs(pre_policy.read_timeout_secs.max(15)),
-        )?);
+        let handler = self.get_http_handler(proxy.as_ref(), pre_policy.read_timeout_secs)?;
 
         let original_url_parsed = url::Url::parse(&item.url).ok();
         let mut effective_url = item.url.clone();
@@ -1416,7 +1522,7 @@ impl DownloadEngine {
 
         let queued_count = self
             .repo
-            .get_all()
+            .get_all_summaries()
             .await
             .map(|all| {
                 all.iter()
@@ -1444,7 +1550,7 @@ impl DownloadEngine {
             PathBuf::from(&item.temp_path),
             (item.total_bytes > 0).then_some(item.total_bytes as u64),
             self.platform.fs(),
-            Arc::clone(&self.backpressure),
+            self.current_backpressure(),
             flush_size,
         )?);
 
@@ -1690,12 +1796,15 @@ impl DownloadEngine {
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_ftp_or_sftp_task(
         &self,
         item: &mut DownloadItem,
         settings: &PortableSettings,
         stream_downloaded: &Arc<AtomicI64>,
+        total_bytes_live: &Arc<AtomicI64>,
         status_live: &Arc<RwLock<DownloadStatus>>,
+        speed_tracker: &Arc<SpeedTracker>,
         cancel_flag: &Arc<AtomicBool>,
     ) -> Result<()> {
         let ftp_creds = (item.auth_type == AuthType::FtpCredentials)
@@ -1750,12 +1859,14 @@ impl DownloadEngine {
 
         if let Some(total) = probe.total_bytes {
             item.total_bytes = total;
+            total_bytes_live.store(total, Ordering::Release);
         }
         item.supports_ranges = probe.supports_ranges;
         item.status = DownloadStatus::Downloading;
         *status_live.write() = DownloadStatus::Downloading;
         item.updated_at = Utc::now();
         self.repo.upsert(item).await?;
+        self.bump_revision();
 
         if item.speed_limit_bps > 0 {
             self.limiter
@@ -1780,11 +1891,39 @@ impl DownloadEngine {
             PathBuf::from(&item.temp_path),
             None,
             self.platform.fs(),
-            Arc::clone(&self.backpressure),
+            self.current_backpressure(),
             settings.buffer_flush_size_ac_bytes.max(65_536) as usize,
         )?);
 
-        let written = match item.protocol {
+        // Live 250ms SpeedTracker + 2s SQLite progress observer for FTP/SFTP streams.
+        let obs_done = Arc::new(AtomicBool::new(false));
+        let obs_done_bg = Arc::clone(&obs_done);
+        let obs_counter = Arc::clone(stream_downloaded);
+        let obs_speed = Arc::clone(speed_tracker);
+        let obs_repo = Arc::clone(&self.repo);
+        let obs_id = item.id.clone();
+        let obs_cancel = Arc::clone(cancel_flag);
+        let observer = tokio::spawn(async move {
+            let mut prev_bytes = obs_counter.load(Ordering::Acquire).max(0);
+            let mut last_persist = Instant::now();
+            while !obs_done_bg.load(Ordering::Acquire) && !obs_cancel.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                let cur = obs_counter.load(Ordering::Acquire).max(0);
+                let delta = cur.saturating_sub(prev_bytes) as u64;
+                if delta > 0 {
+                    obs_speed.record_bytes(delta.min(usize::MAX as u64) as usize);
+                    prev_bytes = cur;
+                }
+                if last_persist.elapsed() >= Duration::from_secs(2) && cur > 0 {
+                    let _ = obs_repo
+                        .update_progress(&obs_id, cur, DownloadStatus::Downloading)
+                        .await;
+                    last_persist = Instant::now();
+                }
+            }
+        });
+
+        let transfer_res = match item.protocol {
             DownloadProtocol::Ftp => {
                 FtpProtocolHandler::download_with_options(
                     &item.id,
@@ -1796,7 +1935,7 @@ impl DownloadEngine {
                     Arc::clone(cancel_flag),
                     Some(Arc::clone(stream_downloaded)),
                 )
-                .await?
+                .await
             }
             DownloadProtocol::Sftp => {
                 SftpProtocolHandler::download_with_progress(
@@ -1810,10 +1949,15 @@ impl DownloadEngine {
                     Arc::clone(cancel_flag),
                     Some(Arc::clone(stream_downloaded)),
                 )
-                .await?
+                .await
             }
             _ => unreachable!(),
         };
+
+        obs_done.store(true, Ordering::Release);
+        observer.abort();
+        let _ = observer.await;
+        let written = transfer_res?;
 
         writer.flush_all().await?;
         self.verify_expected_hash(item).await?;
@@ -1822,15 +1966,19 @@ impl DownloadEngine {
         item.downloaded_bytes = written;
         if item.total_bytes < 0 {
             item.total_bytes = written;
+            total_bytes_live.store(written, Ordering::Release);
         }
         self.finalize_completed_item(item, settings, status_live)
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_torrent_task(
         &self,
         item: &mut DownloadItem,
+        settings: &PortableSettings,
         stream_downloaded: &Arc<AtomicI64>,
+        total_bytes_live: &Arc<AtomicI64>,
         status_live: &Arc<RwLock<DownloadStatus>>,
         speed_tracker: &Arc<SpeedTracker>,
         cancel_flag: &Arc<AtomicBool>,
@@ -1844,12 +1992,14 @@ impl DownloadEngine {
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok());
 
+        let ratio_limit = item.share_ratio_limit.filter(|&r| r > 0.0 && r.is_finite());
+
         let handle = torrent_engine
             .start_download(
                 &item.url,
                 Some(PathBuf::from(&item.save_directory)),
                 selected,
-                item.share_ratio_limit,
+                ratio_limit,
             )
             .await?;
 
@@ -1858,9 +2008,14 @@ impl DownloadEngine {
         *status_live.write() = DownloadStatus::Downloading;
         item.updated_at = Utc::now();
         self.repo.upsert(item).await?;
+        self.bump_revision();
 
         let mut last_bytes: u64 = 0;
+        let mut last_up_bytes: u64 = 0;
         let mut last_tick = Instant::now();
+        let mut last_db_persist = Instant::now();
+        let mut is_seeding = false;
+
         loop {
             if cancel_flag.load(Ordering::Acquire) {
                 let _ = torrent_engine.pause(&handle).await;
@@ -1869,30 +2024,87 @@ impl DownloadEngine {
             let st = handle.stats();
             let dt = last_tick.elapsed().as_secs_f64();
             if dt >= 0.4 {
-                let delta = st.progress_bytes.saturating_sub(last_bytes);
-                let speed = (delta as f64) / dt;
-                speed_tracker.set_external_telemetry(speed, None);
-                last_bytes = st.progress_bytes;
+                if is_seeding {
+                    let delta_up = st.uploaded_bytes.saturating_sub(last_up_bytes);
+                    let up_speed = (delta_up as f64) / dt;
+                    speed_tracker.set_external_telemetry(up_speed, None);
+                    last_up_bytes = st.uploaded_bytes;
+                } else {
+                    let delta = st.progress_bytes.saturating_sub(last_bytes);
+                    let speed = (delta as f64) / dt;
+                    let eta = if st.total_bytes > st.progress_bytes && speed > 1.0 {
+                        Some(Duration::from_secs_f64(
+                            ((st.total_bytes - st.progress_bytes) as f64) / speed,
+                        ))
+                    } else {
+                        None
+                    };
+                    speed_tracker.set_external_telemetry(speed, eta);
+                    last_bytes = st.progress_bytes;
+                }
                 last_tick = Instant::now();
             }
+
             stream_downloaded.store(st.progress_bytes as i64, Ordering::Release);
             if st.total_bytes > 0 {
                 item.total_bytes = st.total_bytes as i64;
-                if let Some(t) = self.active_tasks.lock().get(&item.id) {
-                    t.total_bytes.store(item.total_bytes, Ordering::Release);
-                }
+                total_bytes_live.store(item.total_bytes, Ordering::Release);
             }
+
+            if !is_seeding
+                && last_db_persist.elapsed() >= Duration::from_secs(2)
+                && st.progress_bytes > 0
+            {
+                let _ = self
+                    .repo
+                    .update_progress(
+                        &item.id,
+                        st.progress_bytes as i64,
+                        DownloadStatus::Downloading,
+                    )
+                    .await;
+                last_db_persist = Instant::now();
+            }
+
             if st.finished {
                 item.downloaded_bytes = st.progress_bytes as i64;
-                item.status = DownloadStatus::Completed;
-                *status_live.write() = DownloadStatus::Completed;
-                item.completed_at = Some(Utc::now());
-                item.updated_at = Utc::now();
-                self.repo.upsert(item).await?;
-                self.repo
-                    .append_log(&item.id, "Info", "Torrent download completed")
-                    .await?;
-                return Ok(());
+                item.total_bytes = st.total_bytes.max(st.progress_bytes) as i64;
+                total_bytes_live.store(item.total_bytes, Ordering::Release);
+
+                if let Some(limit) = ratio_limit {
+                    if !crate::torrent::engine::should_stop_for_share_ratio(
+                        st.progress_bytes,
+                        st.uploaded_bytes,
+                        Some(limit),
+                    ) {
+                        if !is_seeding {
+                            is_seeding = true;
+                            last_up_bytes = st.uploaded_bytes;
+                            item.status = DownloadStatus::Seeding;
+                            *status_live.write() = DownloadStatus::Seeding;
+                            item.updated_at = Utc::now();
+                            let _ = self.repo.upsert(item).await;
+                            let _ = self
+                                .repo
+                                .append_log(
+                                    &item.id,
+                                    "Info",
+                                    &format!(
+                                        "Torrent finished; seeding until share ratio {limit:.2}"
+                                    ),
+                                )
+                                .await;
+                            self.bump_revision();
+                        }
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        continue;
+                    }
+                }
+
+                let _ = torrent_engine.pause(&handle).await;
+                return self
+                    .finalize_completed_item(item, settings, status_live)
+                    .await;
             }
             if matches!(st.state, librqbit::TorrentStatsState::Error) {
                 return Err(CoreError::Internal(
@@ -1926,12 +2138,7 @@ impl DownloadEngine {
                 .proxy_json
                 .as_deref()
                 .and_then(|s| serde_json::from_str(s).ok());
-            if let Ok(probe_handler) = HttpProtocolHandler::new(
-                Arc::clone(&self.dns),
-                Arc::clone(&self.host_caps),
-                proxy.as_ref(),
-                Duration::from_secs(15),
-            ) {
+            if let Ok(probe_handler) = self.get_http_handler(proxy.as_ref(), 15) {
                 let hdrs: HashMap<String, String> = item
                     .headers_json
                     .as_deref()
@@ -2283,6 +2490,7 @@ impl DownloadEngine {
         item.completed_at = Some(Utc::now());
         item.updated_at = Utc::now();
         self.repo.upsert(item).await?;
+        self.bump_revision();
         self.repo
             .append_log(&item.id, "Info", "Download completed")
             .await?;

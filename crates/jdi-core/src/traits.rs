@@ -42,6 +42,11 @@ pub trait PlatformServices: Send + Sync {
 pub trait DownloadRepository: Send + Sync {
     async fn get_by_id(&self, id: &str) -> Result<Option<DownloadItem>>;
     async fn get_all(&self) -> Result<Vec<DownloadItem>>;
+    /// Returns all download rows with encrypted credential/header fields omitted (`None`)
+    /// so UI refreshes, scheduler dispatches, and listing APIs avoid DPAPI/Keyring decryption.
+    async fn get_all_summaries(&self) -> Result<Vec<DownloadItem>> {
+        self.get_all().await
+    }
     async fn upsert(&self, item: &DownloadItem) -> Result<()>;
     async fn update_progress(
         &self,

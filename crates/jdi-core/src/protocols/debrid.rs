@@ -168,7 +168,7 @@ impl DebridService {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(25))
-            .user_agent("JustDownIt/1.0.3")
+            .user_agent("JustDownIt/1.0.4")
             .build()
             .expect("reqwest client");
         Self {

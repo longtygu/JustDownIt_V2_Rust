@@ -972,3 +972,21 @@ fn test_cjk_thai_advanced_shaping_and_v1_settings_parity_controls() {
     assert_eq!(app.draft_settings.custom_post_process_rules.len(), 1);
     assert!(app.draft_settings.custom_post_process_rules[0].overwrite_original);
 }
+
+#[test]
+fn test_visible_rows_limit_windowing_and_filter_reset() {
+    let mut app = JustDownItApp::new_headless(PortableSettings::default());
+    assert_eq!(app.visible_rows_limit, 100);
+
+    let _ = app.update(Message::LoadMoreDownloads);
+    assert_eq!(app.visible_rows_limit, 200);
+
+    let _ = app.update(Message::SearchChanged("ubuntu".to_string()));
+    assert_eq!(app.visible_rows_limit, 100);
+
+    let _ = app.update(Message::ShowAllDownloads);
+    assert_eq!(app.visible_rows_limit, usize::MAX);
+
+    let _ = app.update(Message::SetSidebarFilter(SidebarFilter::Completed));
+    assert_eq!(app.visible_rows_limit, 100);
+}

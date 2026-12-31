@@ -67,7 +67,7 @@ impl RemoteZipService {
             .no_gzip()
             .no_deflate()
             .no_brotli()
-            .user_agent("JustDownIt/1.0.3")
+            .user_agent("JustDownIt/1.0.4")
             .build()
             .expect("reqwest client");
         Self {

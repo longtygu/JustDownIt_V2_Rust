@@ -342,7 +342,12 @@ impl IpcProcessor {
         let req_id = env.request_id.clone();
         match env.msg_type.as_str() {
             "ctl_list" => {
-                let mut items = self.engine.repo().get_all().await.unwrap_or_default();
+                let mut items = self
+                    .engine
+                    .repo()
+                    .get_all_summaries()
+                    .await
+                    .unwrap_or_default();
                 let snaps: HashMap<String, _> = self
                     .engine
                     .active_snapshots()

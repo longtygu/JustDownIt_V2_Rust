@@ -525,6 +525,8 @@ pub enum Message {
     SetQueueFilter(String),
     SearchChanged(String),
     SetBulkMode(bool),
+    LoadMoreDownloads,
+    ShowAllDownloads,
     SelectDownload(String),
     ToggleRowChecked(String),
     SelectAllFiltered,
@@ -892,6 +894,8 @@ pub struct JustDownItApp {
     pub clipboard_poll_in_flight: bool,
     pub downloads_reload_in_flight: bool,
     pub logs_reload_in_flight: bool,
+    pub last_seen_engine_rev: u64,
+    pub visible_rows_limit: usize,
     pub quitting: bool,
     pub yt_dlp_installed: bool,
     pub ffmpeg_installed: bool,
@@ -1028,6 +1032,8 @@ impl JustDownItApp {
             clipboard_poll_in_flight: false,
             downloads_reload_in_flight: false,
             logs_reload_in_flight: false,
+            last_seen_engine_rev: 0,
+            visible_rows_limit: 100,
             quitting: false,
             yt_dlp_installed: boot.paths.yt_dlp_path().is_file(),
             ffmpeg_installed: boot.paths.ffmpeg_path().is_file(),
@@ -1229,6 +1235,8 @@ impl JustDownItApp {
             clipboard_poll_in_flight: false,
             downloads_reload_in_flight: false,
             logs_reload_in_flight: false,
+            last_seen_engine_rev: 0,
+            visible_rows_limit: 100,
             quitting: false,
             yt_dlp_installed: false,
             ffmpeg_installed: false,
@@ -1834,12 +1842,8 @@ impl JustDownItApp {
                 if let Some(b) = &self.backend {
                     let items = b.engine.active_snapshots();
                     let aggregate: f64 = items.iter().map(|s| s.speed_bytes_per_second).sum();
-                    let prev_active = self.active_count;
                     self.aggregate_speed_bps = aggregate;
                     self.active_count = items.len();
-                    if self.active_count != prev_active {
-                        b.eco_power.set_active_download_count(self.active_count);
-                    }
                     let has_nonzero_history = self.speed_history.iter().any(|&v| v > 0.0);
                     if aggregate > 0.0 || has_nonzero_history {
                         self.speed_history.pop_front();
@@ -1867,10 +1871,15 @@ impl JustDownItApp {
                         }
                     }
 
-                    // Reload DB rows every ~1s when active or every ~10s when idle (in-flight guarded)
-                    if (self.active_count > 0 && self.tick_counter.is_multiple_of(4))
-                        || self.tick_counter.is_multiple_of(16)
-                    {
+                    // Event-driven DB reload when DownloadEngine revision bumps, plus a slow
+                    // safety-net cadence (60 ticks) for external IPC/Web/QueueManager updates.
+                    // Only advance `last_seen_engine_rev` once the reload actually launches so
+                    // bumps arriving mid-reload trigger an immediate follow-up refresh.
+                    let rev = b.engine.data_revision();
+                    let rev_changed = rev != self.last_seen_engine_rev;
+                    let safety_refresh = self.tick_counter.is_multiple_of(60);
+                    if (rev_changed || safety_refresh) && !self.downloads_reload_in_flight {
+                        self.last_seen_engine_rev = rev;
                         let bc_opt = self.backend.clone();
                         let sel_logs_id = if self.inspector_tab == InspectorTab::Logs
                             && !self.logs_reload_in_flight
@@ -2454,6 +2463,7 @@ impl JustDownItApp {
             Message::SetSidebarFilter(f) => {
                 if self.sidebar_filter != f {
                     self.sidebar_filter = f;
+                    self.visible_rows_limit = 100;
                     if self.settings.enable_animations {
                         self.sidebar_view_anim_t = 0.0;
                         self.last_anim_tick = Some(std::time::Instant::now());
@@ -2473,6 +2483,7 @@ impl JustDownItApp {
             Message::SetQueueFilter(qid) => {
                 if self.queue_filter_id != qid {
                     self.queue_filter_id = qid;
+                    self.visible_rows_limit = 100;
                     if self.settings.enable_animations {
                         self.sidebar_view_anim_t = 0.0;
                         self.last_anim_tick = Some(std::time::Instant::now());
@@ -2481,7 +2492,18 @@ impl JustDownItApp {
                 Task::none()
             }
             Message::SearchChanged(q) => {
-                self.search_query = q;
+                if self.search_query != q {
+                    self.search_query = q;
+                    self.visible_rows_limit = 100;
+                }
+                Task::none()
+            }
+            Message::LoadMoreDownloads => {
+                self.visible_rows_limit = self.visible_rows_limit.saturating_add(100);
+                Task::none()
+            }
+            Message::ShowAllDownloads => {
+                self.visible_rows_limit = usize::MAX;
                 Task::none()
             }
             Message::SetBulkMode(bulk) => {

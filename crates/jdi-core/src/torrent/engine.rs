@@ -356,6 +356,32 @@ impl TorrentEngine {
             .map_err(|e| CoreError::Internal(format!("failed to pause torrent: {e}")))
     }
 
+    pub async fn delete_by_info_hash(&self, info_hash: &str, delete_files: bool) -> Result<()> {
+        let target_lower = info_hash.trim().to_ascii_lowercase();
+        let found_id = self.session.with_torrents(|iter| {
+            for (id, handle) in iter {
+                if handle
+                    .info_hash()
+                    .as_string()
+                    .eq_ignore_ascii_case(&target_lower)
+                {
+                    return Some(id);
+                }
+            }
+            None
+        });
+        if let Some(entry) = self.observers.lock().remove(&target_lower) {
+            entry.handle.abort();
+        }
+        if let Some(id) = found_id {
+            self.session
+                .delete(librqbit::api::TorrentIdOrHash::Id(id), delete_files)
+                .await
+                .map_err(|e| CoreError::Internal(format!("failed to delete torrent: {e}")))?;
+        }
+        Ok(())
+    }
+
     pub async fn resume(&self, handle: &Arc<ManagedTorrent>) -> Result<()> {
         self.session
             .unpause(handle)

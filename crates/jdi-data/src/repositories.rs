@@ -182,6 +182,24 @@ impl DownloadRepository for SqliteDownloadRepository {
         .map_err(|e| jdi_core::CoreError::Internal(format!("unprotect task join error: {e}")))
     }
 
+    async fn get_all_summaries(&self) -> Result<Vec<DownloadItem>> {
+        let mut rows: Vec<DownloadItem> = self
+            .db
+            .execute_with_retry(|conn| {
+                let mut stmt = conn.prepare("SELECT * FROM downloads ORDER BY created_at DESC;")?;
+                let rows = stmt.query_map([], map_download_row)?;
+                rows.collect()
+            })
+            .await?;
+        for item in &mut rows {
+            item.headers_json = None;
+            item.cookies_json = None;
+            item.auth_payload = None;
+            item.proxy_json = None;
+        }
+        Ok(rows)
+    }
+
     async fn upsert(&self, item: &DownloadItem) -> Result<()> {
         let mut item = item.clone();
         item.headers_json = self.protect_opt(item.headers_json)?;

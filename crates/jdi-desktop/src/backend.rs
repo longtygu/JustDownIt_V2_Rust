@@ -323,7 +323,10 @@ impl DesktopBackend {
     }
 
     pub async fn load_downloads(&self) -> Vec<DownloadItem> {
-        self.download_repo.get_all().await.unwrap_or_default()
+        self.download_repo
+            .get_all_summaries()
+            .await
+            .unwrap_or_default()
     }
 
     pub async fn load_queues(&self) -> Vec<DownloadQueue> {
@@ -359,8 +362,8 @@ impl DesktopBackend {
 
     pub async fn shutdown(&self) {
         let _ = tokio::time::timeout(Duration::from_millis(250), self.scheduler.stop()).await;
-        // Gracefully pause active transfers so sparse writers flush and final checkpoints persist.
-        let _ = tokio::time::timeout(Duration::from_millis(800), self.engine.pause_all()).await;
+        // Gracefully pause active transfers concurrently so sparse writers flush and final checkpoints persist.
+        let _ = tokio::time::timeout(Duration::from_millis(2500), self.engine.pause_all()).await;
         let _ = tokio::time::timeout(Duration::from_millis(400), self.ipc_bridge.stop()).await;
         let _ = tokio::time::timeout(Duration::from_millis(250), self.remote_web.stop()).await;
         if let Ok(mut guard) =

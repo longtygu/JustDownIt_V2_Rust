@@ -426,7 +426,7 @@ impl Aria2JsonRpcHandler {
     ) -> std::result::Result<Value, (i32, String)> {
         let all = self
             .repo
-            .get_all()
+            .get_all_summaries()
             .await
             .map_err(|_| (-32000, "Failed to list downloads.".into()))?;
         let snapshots = self.engine.active_snapshots();
@@ -471,7 +471,7 @@ impl Aria2JsonRpcHandler {
         let snapshots = self.engine.active_snapshots();
         let all = self
             .repo
-            .get_all()
+            .get_all_summaries()
             .await
             .map_err(|_| (-32000, "Failed to query stats.".into()))?;
         let active_ids: HashSet<&str> = snapshots.iter().map(|s| s.download_id.as_str()).collect();

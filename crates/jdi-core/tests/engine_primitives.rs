@@ -446,3 +446,25 @@ async fn test_speed_tracker_rolling_window_decays_to_zero_when_stalled() {
         "rolling window speed must decay to 0 when stalled, got {stalled_speed}"
     );
 }
+
+#[tokio::test]
+async fn test_bandwidth_limiter_dual_limit_takes_max_not_sum() {
+    use jdi_core::engine::bandwidth::TokenBucketBandwidthLimiter;
+    use std::time::Instant;
+
+    let limiter = TokenBucketBandwidthLimiter::new(100_000);
+    limiter.set_download_limit("dl_dual", 100_000);
+
+    // Exhaust initial 125ms burst budget (12.5 KB), then pace 50 KB more.
+    let started = Instant::now();
+    limiter.throttle("dl_dual", 12_500).await;
+    limiter.throttle("dl_dual", 50_000).await;
+    let elapsed = started.elapsed();
+
+    // At 100 KB/s (max of global & per-download), 50 KB takes ~0.50s (NOT ~1.0s sum).
+    assert!(
+        elapsed.as_secs_f64() >= 0.35 && elapsed.as_secs_f64() < 0.85,
+        "expected ~0.5s pacing (max, not sum), got {:?}",
+        elapsed
+    );
+}

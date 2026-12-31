@@ -309,3 +309,106 @@ async fn test_repository_protects_credentials_at_rest_and_guards_terminal_status
     assert_eq!(after_paused.status, DownloadStatus::Paused);
     assert_eq!(after_paused.downloaded_bytes, 500);
 }
+
+#[tokio::test]
+async fn test_get_all_summaries_omits_secrets_while_get_by_id_decrypts() {
+    use jdi_core::traits::SecretProtector;
+
+    struct PrefixProtector;
+    impl SecretProtector for PrefixProtector {
+        fn is_protected(&self, value: &str) -> bool {
+            value.starts_with("enc:")
+        }
+        fn protect(&self, plaintext: &str) -> jdi_core::Result<String> {
+            Ok(format!("enc:{plaintext}"))
+        }
+        fn unprotect(&self, stored: &str) -> jdi_core::Result<Option<String>> {
+            Ok(Some(
+                stored.strip_prefix("enc:").unwrap_or(stored).to_string(),
+            ))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = SqliteDatabase::open(&dir.path().join("summary_test.db")).unwrap();
+    db.migrate().await.unwrap();
+    let repo = SqliteDownloadRepository::with_secrets(db.clone(), Arc::new(PrefixProtector));
+
+    let now = Utc::now();
+    let item = DownloadItem {
+        id: "dl_secret_1".to_string(),
+        url: "https://example.com/private.bin".to_string(),
+        original_url: "https://example.com/private.bin".to_string(),
+        filename: "private.bin".to_string(),
+        save_directory: dir.path().to_string_lossy().into_owned(),
+        final_path: dir
+            .path()
+            .join("private.bin")
+            .to_string_lossy()
+            .into_owned(),
+        temp_path: dir
+            .path()
+            .join("private.bin.jdi.part")
+            .to_string_lossy()
+            .into_owned(),
+        protocol: DownloadProtocol::Http,
+        status: DownloadStatus::Queued,
+        category: "General".to_string(),
+        queue_id: "main".to_string(),
+        total_bytes: 1000,
+        downloaded_bytes: 0,
+        supports_ranges: true,
+        etag: None,
+        last_modified: None,
+        mime_type: None,
+        headers_json: Some(r#"{"Authorization":"Bearer secret"}"#.to_string()),
+        cookies_json: Some("sid=supersecret".to_string()),
+        auth_type: AuthType::Bearer,
+        auth_payload: Some("token123".to_string()),
+        proxy_json: Some(r#"{"host":"127.0.0.1","port":8080}"#.to_string()),
+        max_connections: 4,
+        speed_limit_bps: 0,
+        expected_hash_algo: None,
+        expected_hash_value: None,
+        actual_hash_value: None,
+        hash_verified: None,
+        media_format_id: None,
+        torrent_info_hash: None,
+        torrent_selected_files_json: None,
+        share_ratio_limit: None,
+        upload_limit_bps: 0,
+        mirror_urls_json: None,
+        sequential_mode: false,
+        error_message: None,
+        retry_count: 0,
+        created_at: now,
+        started_at: None,
+        completed_at: None,
+        updated_at: now,
+    };
+    repo.upsert(&item).await.unwrap();
+
+    // Summary listing omits secret fields without calling unprotect().
+    let summaries = repo.get_all_summaries().await.unwrap();
+    assert_eq!(summaries.len(), 1);
+    assert!(summaries[0].headers_json.is_none());
+    assert!(summaries[0].cookies_json.is_none());
+    assert!(summaries[0].auth_payload.is_none());
+    assert!(summaries[0].proxy_json.is_none());
+    assert_eq!(summaries[0].filename, "private.bin");
+
+    // Full get_by_id still decrypts secrets cleanly.
+    let loaded = repo.get_by_id("dl_secret_1").await.unwrap().unwrap();
+    assert_eq!(loaded.cookies_json.as_deref(), Some("sid=supersecret"));
+    assert_eq!(loaded.auth_payload.as_deref(), Some("token123"));
+
+    // Concurrent reads reuse the bounded SQLite connection pool cleanly.
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let r = repo.clone();
+        handles.push(tokio::spawn(async move { r.get_all_summaries().await }));
+    }
+    for h in handles {
+        assert_eq!(h.await.unwrap().unwrap().len(), 1);
+    }
+}

@@ -6,12 +6,14 @@ use jdi_core::{CoreError, Result};
 use rand::Rng;
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 
-/// Crash-safe SQLite WAL handle with a persistent reusable connection slot so frequent UI
-/// polls and chunk checkpoints don't re-open files and re-run 5 PRAGMAs on every single query.
+const MAX_POOL_CONNECTIONS: usize = 4;
+
+/// Crash-safe SQLite WAL handle with a bounded reusable connection pool so frequent UI
+/// polls, scheduler ticks, and chunk checkpoints don't re-open files and re-run 5 PRAGMAs.
 #[derive(Clone)]
 pub struct SqliteDatabase {
     path: PathBuf,
-    pooled: Arc<Mutex<Option<Connection>>>,
+    pooled: Arc<Mutex<Vec<Connection>>>,
 }
 
 impl std::fmt::Debug for SqliteDatabase {
@@ -31,16 +33,16 @@ impl SqliteDatabase {
         }
         let db = Self {
             path: path.to_path_buf(),
-            pooled: Arc::new(Mutex::new(None)),
+            pooled: Arc::new(Mutex::new(Vec::with_capacity(MAX_POOL_CONNECTIONS))),
         };
-        // Initialize WAL mode once on open and seed the reusable connection.
+        // Initialize WAL mode once on open and seed the reusable connection pool.
         let conn = db
             .open_connection_raw()
             .map_err(|e| CoreError::Storage(e.to_string()))?;
         conn.execute_batch("PRAGMA journal_mode = WAL;")
             .map_err(|e| CoreError::Storage(e.to_string()))?;
-        if let Ok(mut slot) = db.pooled.lock() {
-            *slot = Some(conn);
+        if let Ok(mut pool) = db.pooled.lock() {
+            pool.push(conn);
         }
         Ok(db)
     }
@@ -69,8 +71,8 @@ impl SqliteDatabase {
     }
 
     fn checkout_connection(&self) -> std::result::Result<Connection, rusqlite::Error> {
-        if let Ok(mut slot) = self.pooled.lock() {
-            if let Some(conn) = slot.take() {
+        if let Ok(mut pool) = self.pooled.lock() {
+            if let Some(conn) = pool.pop() {
                 return Ok(conn);
             }
         }
@@ -78,9 +80,9 @@ impl SqliteDatabase {
     }
 
     fn checkin_connection(&self, conn: Connection) {
-        if let Ok(mut slot) = self.pooled.lock() {
-            if slot.is_none() {
-                *slot = Some(conn);
+        if let Ok(mut pool) = self.pooled.lock() {
+            if pool.len() < MAX_POOL_CONNECTIONS {
+                pool.push(conn);
             }
         }
     }
