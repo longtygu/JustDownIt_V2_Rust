@@ -15,14 +15,14 @@ use crate::state::{
     JustDownItApp, LegalDocTab, Message, SettingsTab, ThemeCategoryFilter, WindowKind,
 };
 use crate::theme::{
-    ease_out_quint, mode_signature_color, mono_font, parse_hex, try_parse_hex, ui_bold, ui_medium,
-    ui_regular, ui_semibold, ui_shaping, ui_text as text, with_alpha, AppearancePalette,
+    ease_out_quint, mix, mode_signature_color, mono_font, parse_hex, try_parse_hex, ui_bold,
+    ui_medium, ui_regular, ui_semibold, ui_shaping, ui_text as text, with_alpha, AppearancePalette,
     AppearancePaletteBuilder, GlassMaterial, OsChromeStyle, BUILT_IN_PRESETS, FONT_MD,
     FONT_PRESETS, FONT_SM, FONT_SUBTITLE, FONT_XS,
 };
 use crate::widgets::brand::app_icon_handle;
 use crate::widgets::icons::{icon, IconKind};
-use crate::widgets::speed_graph::{continuous_grid_speed_graph, grid_speed_graph};
+use crate::widgets::speed_graph::{grid_speed_graph, waveform_progress_speed_graph};
 use crate::widgets::titlebar::themed_titlebar;
 use crate::widgets::toggle::{
     help_badge, themed_radio_row, themed_toggle, themed_toggle_help, themed_toggle_label,
@@ -3354,11 +3354,13 @@ fn tab_updates(app: &JustDownItApp) -> Element<'_, Message> {
         UpdateTransferStage::Downloading | UpdateTransferStage::VerifyingSha256
     );
     let can_install = ui.stage == UpdateTransferStage::Completed && ui.downloaded_path.is_some();
+    // Strict duplicate-version guard: Download is ONLY enabled when a newer version exists!
     let can_download = !is_downloading
+        && has_update
         && app
             .update_info
             .as_ref()
-            .is_some_and(|i| i.download_url.is_some());
+            .is_some_and(|i| i.is_update_available && i.download_url.is_some());
 
     let primary_upd_btn: Element<'_, Message> = if can_install {
         button(
@@ -3373,7 +3375,7 @@ fn tab_updates(app: &JustDownItApp) -> Element<'_, Message> {
             .spacing(6)
             .align_y(Vertical::Center),
         )
-        .padding([7, 14])
+        .padding([7, 15])
         .style(move |_, st| p.colored_button(p.success, st))
         .on_press(Message::AppUpdateInstallNow)
         .into()
@@ -3390,7 +3392,7 @@ fn tab_updates(app: &JustDownItApp) -> Element<'_, Message> {
             .spacing(6)
             .align_y(Vertical::Center),
         )
-        .padding([7, 14])
+        .padding([7, 15])
         .style(move |_, st| p.colored_button(p.danger, st))
         .on_press(Message::AppUpdateCancelDownload)
         .into()
@@ -3398,7 +3400,7 @@ fn tab_updates(app: &JustDownItApp) -> Element<'_, Message> {
         let mut b = button(
             row![
                 icon(IconKind::Download, 13.0, Color::WHITE),
-                text(loc.tr("Update_DownloadNow"))
+                text(loc.tr("Update_BtnDownloadShort"))
                     .font(ui_bold())
                     .size(FONT_SM)
                     .color(Color::WHITE)
@@ -3407,7 +3409,7 @@ fn tab_updates(app: &JustDownItApp) -> Element<'_, Message> {
             .spacing(6)
             .align_y(Vertical::Center),
         )
-        .padding([7, 14])
+        .padding([7, 15])
         .style(move |_, st| p.primary_button(st));
         if can_download {
             b = b.on_press(Message::AppUpdateStartDownload);
@@ -3434,166 +3436,110 @@ fn tab_updates(app: &JustDownItApp) -> Element<'_, Message> {
         }
     }
 
-    // Unified compact App Update panel embedded directly inside Settings -> Updates
-    // (fixes squished version badge & replaces horizontal progress bar with seamless grid speed chart).
-    let app_update_card = container(
-        column![
-            row![
-                card_heading(p, IconKind::Refresh, loc.tr("Settings_Upd_Title")),
-                horizontal_space(),
-                container(
-                    text(if has_update {
-                        format!("{cur_ver} -> {latest_ver}")
-                    } else {
-                        cur_ver.clone()
-                    })
+    let show_new_banner = has_update || is_downloading || can_install;
+    let drawer_open = app.update_details_expanded || is_downloading || can_install;
+
+    let mut update_card_col = Column::new().spacing(10).push(
+        row![
+            card_heading(p, IconKind::Refresh, loc.tr("Settings_Upd_Title")),
+            horizontal_space(),
+            container(
+                text(if has_update {
+                    format!("{cur_ver} -> {latest_ver}")
+                } else {
+                    cur_ver.clone()
+                })
+                .font(ui_semibold())
+                .size(11.0)
+                .color(if has_update {
+                    p.success
+                } else {
+                    p.accent_vivid
+                })
+                .wrapping(iced::widget::text::Wrapping::None)
+            )
+            .padding([3, 10])
+            .width(Length::Shrink)
+            .style(move |_| {
+                let c = if has_update { p.success } else { p.accent };
+                p.badge_container(with_alpha(c, 0.16), c)
+            }),
+            container(
+                text(stage_label)
                     .font(ui_semibold())
                     .size(11.0)
-                    .color(if has_update {
-                        p.success
-                    } else {
-                        p.accent_vivid
-                    })
+                    .color(stage_color)
                     .wrapping(iced::widget::text::Wrapping::None)
-                )
-                .padding([3, 10])
-                .width(Length::Shrink)
-                .style(move |_| {
-                    let c = if has_update { p.success } else { p.accent };
-                    p.badge_container(with_alpha(c, 0.16), c)
-                }),
-                container(
-                    text(stage_label)
-                        .font(ui_semibold())
-                        .size(11.0)
-                        .color(stage_color)
-                        .wrapping(iced::widget::text::Wrapping::None)
-                )
-                .padding([3, 10])
-                .width(Length::Shrink)
-                .style(move |_| p.badge_container(with_alpha(stage_color, 0.16), stage_color)),
-            ]
-            .spacing(8)
-            .align_y(Vertical::Center),
-            h_divider(p),
+            )
+            .padding([3, 10])
+            .width(Length::Shrink)
+            .style(move |_| p.badge_container(with_alpha(stage_color, 0.16), stage_color)),
+        ]
+        .spacing(8)
+        .align_y(Vertical::Center),
+    );
+    update_card_col = update_card_col.push(h_divider(p));
+
+    if !show_new_banner {
+        let is_failed = ui.stage == UpdateTransferStage::Failed;
+        let is_checking = ui.stage == UpdateTransferStage::Checking;
+        let (banner_icon, banner_color, banner_title, banner_sub) = if is_failed {
+            (
+                IconKind::AlertCircle,
+                p.danger,
+                loc.tr("Update_StageFailed").to_string(),
+                if ui.status_message.trim().is_empty() {
+                    format!("JustDownIt V2 {cur_ver}")
+                } else {
+                    ui.status_message.clone()
+                },
+            )
+        } else if is_checking {
+            (
+                IconKind::Refresh,
+                p.accent_vivid,
+                loc.tr("Update_StageChecking").to_string(),
+                format!("JustDownIt V2 {cur_ver} · GitHub Releases"),
+            )
+        } else {
+            (
+                IconKind::CheckCircle,
+                p.success,
+                loc.tr("Update_AlreadyLatestBanner").to_string(),
+                format!("JustDownIt V2 {cur_ver}"),
+            )
+        };
+
+        // Collapsed status banner when up to date / checking / failed (prevents clutter & duplicate download)
+        let latest_banner = container(
             row![
-                image::Image::new(app_icon_handle())
-                    .width(Length::Fixed(30.0))
-                    .height(Length::Fixed(30.0))
-                    .content_fit(ContentFit::Contain),
+                container(icon(banner_icon, 16.0, banner_color))
+                    .width(Length::Fixed(32.0))
+                    .height(Length::Fixed(32.0))
+                    .center_x(Length::Fixed(32.0))
+                    .center_y(Length::Fixed(32.0))
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(with_alpha(banner_color, 0.16))),
+                        text_color: None,
+                        border: Border {
+                            color: with_alpha(banner_color, 0.42),
+                            width: 1.0,
+                            radius: 999.0.into(),
+                        },
+                        shadow: Shadow::default(),
+                    }),
                 column![
-                    text(release_title)
+                    text(banner_title)
                         .font(ui_bold())
                         .size(p.sz(FONT_MD))
                         .color(p.text_primary),
-                    text(format!(
-                        "{} {published_txt}   ·   {} {asset_txt}   ·   SHA-256: {sha_preview}",
-                        loc.tr("Update_PublishedLabel"),
-                        loc.tr("Update_AssetLabel")
-                    ))
-                    .font(ui_regular())
-                    .size(11.0)
-                    .color(p.text_secondary),
+                    text(banner_sub)
+                        .font(ui_regular())
+                        .size(11.5)
+                        .color(p.text_secondary),
                 ]
                 .spacing(2)
                 .width(Length::Fill),
-            ]
-            .spacing(10)
-            .align_y(Vertical::Center),
-            container(
-                scrollable(
-                    container(
-                        text(notes_txt)
-                            .font(ui_regular())
-                            .size(11.5)
-                            .color(p.text_secondary)
-                    )
-                    .padding([4, 6])
-                )
-                .height(Length::Fixed(108.0))
-                .style(move |_, st| p.scrollable_style(st))
-            )
-            .padding(6)
-            .width(Length::Fill)
-            .style(move |_| p.graph_container()),
-            // Continuous seamless grid speed chart with live % and throughput overlay
-            stack![
-                continuous_grid_speed_graph(
-                    &ui.speed_samples,
-                    76.0,
-                    p.accent_vivid,
-                    p.card_border,
-                    p.graph_bg,
-                ),
-                container(
-                    row![
-                        container(
-                            text(format!("{pct:.1}%"))
-                                .font(ui_bold())
-                                .size(11.5)
-                                .color(Color::WHITE)
-                                .wrapping(iced::widget::text::Wrapping::None)
-                        )
-                        .padding([2, 8])
-                        .style(|_| container::Style {
-                            background: Some(Background::Color(Color::from_rgba8(
-                                15, 23, 42, 0.74
-                            ))),
-                            text_color: Some(Color::WHITE),
-                            border: Border {
-                                color: Color::TRANSPARENT,
-                                width: 0.0,
-                                radius: 5.0.into(),
-                            },
-                            shadow: Shadow::default(),
-                        }),
-                        horizontal_space(),
-                        container(
-                            text(speed_txt.clone())
-                                .font(ui_bold())
-                                .size(11.0)
-                                .color(Color::from_rgb8(0x7D, 0xD3, 0xFC))
-                                .wrapping(iced::widget::text::Wrapping::None)
-                        )
-                        .padding([2, 8])
-                        .style(|_| container::Style {
-                            background: Some(Background::Color(Color::from_rgba8(
-                                15, 23, 42, 0.68
-                            ))),
-                            text_color: Some(Color::WHITE),
-                            border: Border {
-                                color: Color::TRANSPARENT,
-                                width: 0.0,
-                                radius: 5.0.into(),
-                            },
-                            shadow: Shadow::default(),
-                        }),
-                    ]
-                    .align_y(Vertical::Center),
-                )
-                .padding([6, 8])
-                .width(Length::Fill),
-            ],
-            row![
-                metric_cell(loc.tr("Update_Speed"), speed_txt, p.accent_vivid),
-                metric_cell(
-                    loc.tr("Update_Transferred"),
-                    transferred_txt,
-                    p.text_primary
-                ),
-                metric_cell(loc.tr("Update_Eta"), eta_txt, p.text_primary),
-                metric_cell(loc.tr("Update_Integrity"), integrity_txt, integrity_color),
-            ]
-            .spacing(8),
-            container(
-                scrollable(upd_log_col)
-                    .height(Length::Fixed(58.0))
-                    .style(move |_, st| p.scrollable_style(st))
-            )
-            .padding([5, 8])
-            .width(Length::Fill)
-            .style(move |_| p.graph_container()),
-            row![
                 button(
                     row![
                         icon(IconKind::Refresh, 12.5, p.text_primary),
@@ -3617,17 +3563,296 @@ fn tab_updates(app: &JustDownItApp) -> Element<'_, Message> {
                 .padding([7, 13])
                 .style(move |_, st| p.secondary_button(false, st))
                 .on_press(Message::OpenExternalUrl(rel_url)),
-                horizontal_space(),
-                primary_upd_btn,
             ]
-            .spacing(8)
+            .spacing(10)
             .align_y(Vertical::Center),
-        ]
-        .spacing(10),
-    )
-    .padding(p.card_padding)
-    .width(Length::Fill)
-    .style(move |_| p.card_container());
+        )
+        .padding([12, 14])
+        .width(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(with_alpha(
+                banner_color,
+                if p.is_dark { 0.11 } else { 0.08 },
+            ))),
+            text_color: Some(p.text_primary),
+            border: Border {
+                color: with_alpha(banner_color, 0.45),
+                width: 1.0,
+                radius: 10.0.into(),
+            },
+            shadow: Shadow::default(),
+        });
+        update_card_col = update_card_col.push(latest_banner);
+    } else {
+        // Vibrant Neon Pulsing Banner ("Ting ting! Đã có phiên bản mới!")
+        let phase = app.update_neon_phase;
+        let pulse = (phase.sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+        let neon_c1 = if p.is_dark {
+            Color::from_rgb8(0x22, 0xD3, 0xEE) // Neon Cyan
+        } else {
+            Color::from_rgb8(0x02, 0x84, 0xC7) // Vivid Deep Cyan (high contrast on light)
+        };
+        let neon_c2 = if p.is_dark {
+            Color::from_rgb8(0xF4, 0x72, 0xB6) // Neon Pink
+        } else {
+            Color::from_rgb8(0xDB, 0x27, 0x77) // Vivid Magenta (high contrast on light)
+        };
+        let neon_c3 = if p.is_dark {
+            Color::from_rgb8(0x4A, 0xDE, 0x80) // Neon Lime
+        } else {
+            Color::from_rgb8(0x05, 0x96, 0x69) // Vivid Emerald
+        };
+        let neon_text = if pulse < 0.5 {
+            mix(neon_c1, neon_c2, pulse * 2.0)
+        } else {
+            mix(neon_c2, neon_c3, (pulse - 0.5) * 2.0)
+        };
+        let neon_border = with_alpha(neon_text, 0.55 + 0.40 * pulse);
+        let neon_bg = with_alpha(neon_text, if p.is_dark { 0.14 } else { 0.08 });
+
+        let neon_banner = container(
+            column![
+                row![
+                    container(icon(IconKind::Sparkle, 16.0, neon_text))
+                        .width(Length::Fixed(34.0))
+                        .height(Length::Fixed(34.0))
+                        .center_x(Length::Fixed(34.0))
+                        .center_y(Length::Fixed(34.0))
+                        .style(move |_| container::Style {
+                            background: Some(Background::Color(with_alpha(neon_text, 0.18))),
+                            text_color: None,
+                            border: Border {
+                                color: neon_border,
+                                width: 1.2,
+                                radius: 999.0.into(),
+                            },
+                            shadow: Shadow::default(),
+                        }),
+                    column![
+                        text(loc.tr("Update_NewAvailableBanner"))
+                            .font(ui_bold())
+                            .size(p.sz(FONT_SUBTITLE))
+                            .color(neon_text),
+                        text(format!("{release_title}  ({cur_ver} -> {latest_ver})"))
+                            .font(ui_medium())
+                            .size(11.5)
+                            .color(p.text_secondary),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                ]
+                .spacing(10)
+                .align_y(Vertical::Center),
+                row![
+                    primary_upd_btn,
+                    button(
+                        row![
+                            icon(
+                                if drawer_open {
+                                    IconKind::ChevronUp
+                                } else {
+                                    IconKind::ChevronDown
+                                },
+                                12.0,
+                                p.text_primary
+                            ),
+                            text(loc.tr("Update_BtnDetailsShort"))
+                                .font(ui_semibold())
+                                .size(FONT_SM)
+                                .wrapping(iced::widget::text::Wrapping::None),
+                        ]
+                        .spacing(6)
+                        .align_y(Vertical::Center)
+                    )
+                    .padding([7, 14])
+                    .style(move |_, st| p.secondary_button(drawer_open, st))
+                    .on_press(Message::ToggleUpdateDetailsExpanded),
+                    horizontal_space(),
+                    button(
+                        row![
+                            icon(IconKind::Refresh, 12.0, p.text_primary),
+                            text(loc.tr("Settings_Upd_CheckApp"))
+                                .font(ui_medium())
+                                .size(11.5)
+                                .wrapping(iced::widget::text::Wrapping::None),
+                        ]
+                        .spacing(5)
+                        .align_y(Vertical::Center)
+                    )
+                    .padding([6, 11])
+                    .style(move |_, st| p.secondary_button(false, st))
+                    .on_press(Message::SettingsCheckAppUpdate),
+                    button(
+                        text(loc.tr("Settings_Upd_OpenRepo"))
+                            .font(ui_medium())
+                            .size(11.5)
+                            .wrapping(iced::widget::text::Wrapping::None)
+                    )
+                    .padding([6, 11])
+                    .style(move |_, st| p.secondary_button(false, st))
+                    .on_press(Message::OpenExternalUrl(rel_url)),
+                ]
+                .spacing(8)
+                .align_y(Vertical::Center),
+            ]
+            .spacing(10),
+        )
+        .padding([12, 14])
+        .width(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(neon_bg)),
+            text_color: Some(p.text_primary),
+            border: Border {
+                color: neon_border,
+                width: 1.5,
+                radius: 10.0.into(),
+            },
+            shadow: Shadow::default(),
+        });
+
+        update_card_col = update_card_col.push(neon_banner);
+
+        if drawer_open {
+            // Expandable Update Details + Live Waveform Progress Chart showing % & speed
+            let details_drawer = container(
+                column![
+                    row![
+                        image::Image::new(app_icon_handle())
+                            .width(Length::Fixed(28.0))
+                            .height(Length::Fixed(28.0))
+                            .content_fit(ContentFit::Contain),
+                        column![
+                            text(release_title)
+                                .font(ui_bold())
+                                .size(p.sz(FONT_MD))
+                                .color(p.text_primary),
+                            text(format!(
+                                "{} {published_txt}   ·   {} {asset_txt}   ·   SHA-256: {sha_preview}",
+                                loc.tr("Update_PublishedLabel"),
+                                loc.tr("Update_AssetLabel")
+                            ))
+                            .font(ui_regular())
+                            .size(11.0)
+                            .color(p.text_secondary),
+                        ]
+                        .spacing(2)
+                        .width(Length::Fill),
+                    ]
+                    .spacing(10)
+                    .align_y(Vertical::Center),
+                    container(
+                        scrollable(
+                            container(
+                                text(notes_txt)
+                                    .font(ui_regular())
+                                    .size(11.5)
+                                    .color(p.text_secondary)
+                            )
+                            .padding([4, 6])
+                        )
+                        .height(Length::Fixed(104.0))
+                        .style(move |_, st| p.scrollable_style(st))
+                    )
+                    .padding(6)
+                    .width(Length::Fill)
+                    .style(move |_| p.graph_container()),
+                    // Live Waveform + Progress Chart showing BOTH wave throughput & live %
+                    stack![
+                        waveform_progress_speed_graph(
+                            &ui.speed_samples,
+                            pct,
+                            app.update_neon_phase,
+                            82.0,
+                            neon_text,
+                            p.card_border,
+                            p.graph_bg,
+                        ),
+                        container(
+                            row![
+                                container(
+                                    text(format!("{pct:.1}%"))
+                                        .font(ui_bold())
+                                        .size(12.0)
+                                        .color(Color::WHITE)
+                                        .wrapping(iced::widget::text::Wrapping::None)
+                                )
+                                .padding([3, 9])
+                                .style(|_| container::Style {
+                                    background: Some(Background::Color(Color::from_rgba8(
+                                        15, 23, 42, 0.78
+                                    ))),
+                                    text_color: Some(Color::WHITE),
+                                    border: Border {
+                                        color: Color::TRANSPARENT,
+                                        width: 0.0,
+                                        radius: 6.0.into(),
+                                    },
+                                    shadow: Shadow::default(),
+                                }),
+                                horizontal_space(),
+                                container(
+                                    text(speed_txt.clone())
+                                        .font(ui_bold())
+                                        .size(11.5)
+                                        .color(Color::from_rgb8(0x7D, 0xD3, 0xFC))
+                                        .wrapping(iced::widget::text::Wrapping::None)
+                                )
+                                .padding([3, 9])
+                                .style(|_| container::Style {
+                                    background: Some(Background::Color(Color::from_rgba8(
+                                        15, 23, 42, 0.74
+                                    ))),
+                                    text_color: Some(Color::WHITE),
+                                    border: Border {
+                                        color: Color::TRANSPARENT,
+                                        width: 0.0,
+                                        radius: 6.0.into(),
+                                    },
+                                    shadow: Shadow::default(),
+                                }),
+                            ]
+                            .align_y(Vertical::Center),
+                        )
+                        .padding([6, 8])
+                        .width(Length::Fill),
+                    ],
+                    progress_bar(0.0..=100.0, pct)
+                        .height(Length::Fixed(6.0))
+                        .width(Length::Fill)
+                        .style(move |_| p.progress_bar_style()),
+                    row![
+                        metric_cell(loc.tr("Update_Speed"), speed_txt, p.accent_vivid),
+                        metric_cell(
+                            loc.tr("Update_Transferred"),
+                            transferred_txt,
+                            p.text_primary
+                        ),
+                        metric_cell(loc.tr("Update_Eta"), eta_txt, p.text_primary),
+                        metric_cell(loc.tr("Update_Integrity"), integrity_txt, integrity_color),
+                    ]
+                    .spacing(8),
+                    container(
+                        scrollable(upd_log_col)
+                            .height(Length::Fixed(56.0))
+                            .style(move |_, st| p.scrollable_style(st))
+                    )
+                    .padding([5, 8])
+                    .width(Length::Fill)
+                    .style(move |_| p.graph_container()),
+                ]
+                .spacing(9),
+            )
+            .padding(12)
+            .width(Length::Fill)
+            .style(move |_| p.inner_card_container());
+            update_card_col = update_card_col.push(details_drawer);
+        }
+    }
+
+    let app_update_card = container(update_card_col)
+        .padding(p.card_padding)
+        .width(Length::Fill)
+        .style(move |_| p.card_container());
 
     // Expanded Companion Tools Table (6 tools: Name / Size / Version / Compatibility / Download-Repair-Delete)
     let table_header = container(

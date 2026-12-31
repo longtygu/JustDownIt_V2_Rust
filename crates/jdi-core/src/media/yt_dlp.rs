@@ -266,9 +266,12 @@ pub fn is_audio_platform_or_file_url(url: &str) -> bool {
         return false;
     };
     let path = uri.path().to_ascii_lowercase();
-    if [".mp3", ".m4a", ".flac", ".ogg", ".opus", ".wav", ".aac"]
-        .iter()
-        .any(|ext| path.ends_with(ext))
+    if [
+        ".mp3", ".m4a", ".flac", ".ogg", ".oga", ".opus", ".wav", ".aac", ".wma", ".aiff", ".alac",
+        ".weba",
+    ]
+    .iter()
+    .any(|ext| path.ends_with(ext))
     {
         return true;
     }
@@ -563,7 +566,8 @@ pub fn resolve_yt_dlp_format_selector(
                     | "480p"
                     | "360p"
             )
-            || lower.starts_with("embedded-");
+            || lower.starts_with("embedded-")
+            || lower.starts_with("direct-");
         if is_generic {
             return fallback_audio.to_string();
         }
@@ -581,6 +585,7 @@ pub fn resolve_yt_dlp_format_selector(
     if trimmed.is_empty()
         || matches!(lower.as_str(), "best" | "picker" | "auto")
         || lower.starts_with("embedded-")
+        || lower.starts_with("direct-")
     {
         return if has_ffmpeg {
             "bestvideo*+bestaudio/best".to_string()
@@ -1205,6 +1210,15 @@ impl YtDlpMediaEngine {
         user_agent: Option<&str>,
     ) -> Result<MediaInfo> {
         let validated_url = validate_media_http_url(url)?;
+
+        // Fast-path direct audio file URLs (.mp3, .flac, .wav, .m4a, .aac, .ogg, .opus, .wma, .weba)
+        // so users can inspect & download audio files even without yt-dlp or on custom audio hosts.
+        if let Some(direct_audio_info) =
+            try_probe_direct_audio_url(&validated_url, raw_cookies, referer, user_agent).await
+        {
+            return Ok(direct_audio_info);
+        }
+
         let yt_dlp_bin = self.ensure_yt_dlp_ready().await?;
         let ffmpeg_bin = self.resolve_ffmpeg_executable();
 
@@ -1270,6 +1284,75 @@ impl YtDlpMediaEngine {
                     .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
                     .unwrap_or(DEFAULT_BROWSER_USER_AGENT);
 
+                // If the page exposes multiple direct audio/video tracks (e.g. podcast/music album)
+                // and the top candidate isn't HLS/DASH, return ALL discovered tracks right away so
+                // probing track #1 with yt-dlp doesn't hide tracks #2..N!
+                let top_is_playlist = resolved
+                    .candidates
+                    .first()
+                    .is_some_and(|c| matches!(c.stream_kind.as_str(), "hls" | "dash"));
+                let direct_tracks: Vec<_> = resolved
+                    .candidates
+                    .iter()
+                    .filter(|x| matches!(x.stream_kind.as_str(), "audio" | "video"))
+                    .take(25)
+                    .collect();
+                if !top_is_playlist && direct_tracks.len() >= 2 {
+                    let mut formats = Vec::new();
+                    for (i, c) in direct_tracks.iter().enumerate() {
+                        let ext = extract_media_ext_from_url(&c.stream_url).unwrap_or_else(|| {
+                            if c.stream_kind == "audio" {
+                                "mp3".to_string()
+                            } else {
+                                "mp4".to_string()
+                            }
+                        });
+                        let leaf = extract_leaf_name_from_url(&c.stream_url)
+                            .unwrap_or_else(|| format!("track_{}", i + 1));
+                        let is_aud = c.stream_kind == "audio";
+                        formats.push(MediaFormatOption {
+                            format_id: if is_aud {
+                                format!("direct-audio-{}", i + 1)
+                            } else {
+                                format!("direct-video-{}", i + 1)
+                            },
+                            ext: ext.clone(),
+                            height: None,
+                            width: None,
+                            fps: None,
+                            vcodec: if is_aud {
+                                None
+                            } else {
+                                Some("video".to_string())
+                            },
+                            acodec: Some(ext.clone()),
+                            dynamic_range: None,
+                            filesize_bytes: None,
+                            display_label: format!(
+                                "[{}] {} · {}",
+                                if is_aud { "AUDIO" } else { "VIDEO" },
+                                ext.to_ascii_uppercase(),
+                                leaf
+                            ),
+                            direct_url: Some(c.stream_url.clone()),
+                        });
+                    }
+                    return Ok(MediaInfo {
+                        source_url: validated_url,
+                        title: resolved
+                            .title
+                            .clone()
+                            .unwrap_or_else(|| "Embedded Media / Audio Tracks".to_string()),
+                        uploader: None,
+                        duration: None,
+                        thumbnail_url: resolved.thumbnail_url.clone(),
+                        formats,
+                        subtitles: Vec::new(),
+                        resolved_stream_url: direct_tracks.first().map(|c| c.stream_url.clone()),
+                        resolved_referer: direct_tracks.first().map(|c| c.referer.clone()),
+                    });
+                }
+
                 for cand in resolved.candidates.iter().take(3) {
                     let cand_refs: Vec<Option<String>> = {
                         let mut v = Vec::new();
@@ -1320,38 +1403,66 @@ impl YtDlpMediaEngine {
                         }
                     }
 
-                    // If candidate is a direct progressive MP4/MP3 stream that yt-dlp probe couldn't
-                    // JSON-dump, still return a real `"best"` format bound to `resolved_stream_url`
-                    // so DownloadEngine's Hybrid offload can fetch it via multi-segment HTTP!
+                    // If candidate is a direct progressive MP4/MP3/WAV/FLAC stream that yt-dlp probe
+                    // couldn't JSON-dump, return ALL discovered direct audio & video tracks on the page
+                    // so users can pick and download any scanned audio/video file via multi-segment HTTP!
                     if matches!(cand.stream_kind.as_str(), "video" | "audio") {
+                        let mut formats = Vec::new();
+                        for (i, c) in resolved
+                            .candidates
+                            .iter()
+                            .filter(|x| matches!(x.stream_kind.as_str(), "audio" | "video"))
+                            .take(25)
+                            .enumerate()
+                        {
+                            let ext =
+                                extract_media_ext_from_url(&c.stream_url).unwrap_or_else(|| {
+                                    if c.stream_kind == "audio" {
+                                        "mp3".to_string()
+                                    } else {
+                                        "mp4".to_string()
+                                    }
+                                });
+                            let leaf = extract_leaf_name_from_url(&c.stream_url)
+                                .unwrap_or_else(|| format!("track_{}", i + 1));
+                            let is_aud = c.stream_kind == "audio";
+                            formats.push(MediaFormatOption {
+                                format_id: if is_aud {
+                                    format!("direct-audio-{}", i + 1)
+                                } else {
+                                    format!("direct-video-{}", i + 1)
+                                },
+                                ext: ext.clone(),
+                                height: None,
+                                width: None,
+                                fps: None,
+                                vcodec: if is_aud {
+                                    None
+                                } else {
+                                    Some("video".to_string())
+                                },
+                                acodec: Some(ext.clone()),
+                                dynamic_range: None,
+                                filesize_bytes: None,
+                                display_label: format!(
+                                    "[{}] {} · {}",
+                                    if is_aud { "AUDIO" } else { "VIDEO" },
+                                    ext.to_ascii_uppercase(),
+                                    leaf
+                                ),
+                                direct_url: Some(c.stream_url.clone()),
+                            });
+                        }
                         return Ok(MediaInfo {
                             source_url: validated_url,
                             title: resolved
                                 .title
                                 .clone()
-                                .unwrap_or_else(|| "Embedded Media Stream".to_string()),
+                                .unwrap_or_else(|| "Embedded Media / Audio Stream".to_string()),
                             uploader: None,
                             duration: None,
                             thumbnail_url: resolved.thumbnail_url.clone(),
-                            formats: vec![MediaFormatOption {
-                                format_id: "best".to_string(),
-                                ext: if cand.stream_kind == "audio" {
-                                    "mp3".to_string()
-                                } else {
-                                    "mp4".to_string()
-                                },
-                                height: None,
-                                width: None,
-                                fps: None,
-                                vcodec: None,
-                                acodec: None,
-                                dynamic_range: None,
-                                filesize_bytes: None,
-                                display_label: format!(
-                                    "{} · Direct Stream",
-                                    cand.stream_kind.to_ascii_uppercase()
-                                ),
-                            }],
+                            formats,
                             subtitles: Vec::new(),
                             resolved_stream_url: Some(cand.stream_url.clone()),
                             resolved_referer: Some(cand.referer.clone()),
@@ -2001,4 +2112,170 @@ fn is_generic_stream_title(title: &str) -> bool {
             | "untitled media"
             | "hls"
     )
+}
+
+fn extract_media_ext_from_url(url: &str) -> Option<String> {
+    let parsed = Url::parse(url).ok()?;
+    let leaf = parsed.path_segments()?.next_back()?;
+    let (_, ext) = leaf.rsplit_once('.')?;
+    let lower = ext.trim().to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "mp3"
+            | "m4a"
+            | "flac"
+            | "wav"
+            | "aac"
+            | "ogg"
+            | "oga"
+            | "opus"
+            | "wma"
+            | "aiff"
+            | "alac"
+            | "weba"
+            | "mp4"
+            | "m4v"
+            | "webm"
+            | "mkv"
+            | "mov"
+    ) {
+        Some(lower)
+    } else {
+        None
+    }
+}
+
+fn extract_leaf_name_from_url(url: &str) -> Option<String> {
+    let parsed = Url::parse(url).ok()?;
+    let leaf = parsed.path_segments()?.next_back()?.trim();
+    if leaf.is_empty() {
+        return None;
+    }
+    Some(percent_decode_utf8(leaf))
+}
+
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+async fn try_probe_direct_audio_url(
+    url: &str,
+    raw_cookies: Option<&str>,
+    referer: Option<&str>,
+    user_agent: Option<&str>,
+) -> Option<MediaInfo> {
+    let ext = extract_media_ext_from_url(url)?;
+    let is_audio = matches!(
+        ext.as_str(),
+        "mp3"
+            | "m4a"
+            | "flac"
+            | "wav"
+            | "aac"
+            | "ogg"
+            | "oga"
+            | "opus"
+            | "wma"
+            | "aiff"
+            | "alac"
+            | "weba"
+    );
+    if !is_audio {
+        return None;
+    }
+
+    let mut filesize: Option<i64> = None;
+    if let Ok(client) = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(6))
+        .timeout(Duration::from_secs(10))
+        .build()
+    {
+        let mut req = client.head(url).header(
+            reqwest::header::USER_AGENT,
+            user_agent
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(DEFAULT_BROWSER_USER_AGENT),
+        );
+        if let Some(rf) = referer.map(str::trim).filter(|s| !s.is_empty()) {
+            req = req.header(reqwest::header::REFERER, rf);
+        }
+        if let Some(ck) = raw_cookies.map(str::trim).filter(|s| !s.is_empty()) {
+            req = req.header(reqwest::header::COOKIE, ck);
+        }
+        if let Ok(resp) = req.send().await {
+            if let Some(ct) = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+            {
+                let ct_lower = ct.to_ascii_lowercase();
+                if ct_lower.contains("text/html") || ct_lower.contains("application/xhtml") {
+                    return None;
+                }
+            }
+            if let Some(cl) = resp
+                .headers()
+                .get(reqwest::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<i64>().ok())
+                .filter(|&n| n > 0)
+            {
+                filesize = Some(cl);
+            }
+        }
+    }
+
+    let leaf = extract_leaf_name_from_url(url).unwrap_or_else(|| format!("audio.{ext}"));
+    let title = leaf
+        .strip_suffix(&format!(".{ext}"))
+        .unwrap_or(&leaf)
+        .to_string();
+
+    Some(MediaInfo {
+        source_url: url.to_string(),
+        title: if title.is_empty() {
+            leaf.clone()
+        } else {
+            title
+        },
+        uploader: Url::parse(url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string)),
+        duration: None,
+        thumbnail_url: None,
+        formats: vec![MediaFormatOption {
+            format_id: "direct-audio-1".to_string(),
+            ext: ext.clone(),
+            height: None,
+            width: None,
+            fps: None,
+            vcodec: None,
+            acodec: Some(ext.clone()),
+            dynamic_range: None,
+            filesize_bytes: filesize,
+            display_label: format!("[AUDIO] {} · {}", ext.to_ascii_uppercase(), leaf),
+            direct_url: Some(url.to_string()),
+        }],
+        subtitles: Vec::new(),
+        resolved_stream_url: Some(url.to_string()),
+        resolved_referer: referer.map(str::to_string),
+    })
 }

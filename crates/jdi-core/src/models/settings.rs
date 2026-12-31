@@ -408,7 +408,7 @@ impl Default for PortableSettings {
             extension_intercept_min_size_mb: 5,
             extension_ignored_domains: "localhost, 127.0.0.1".to_string(),
             extension_monitored_extensions:
-                ".zip, .rar, .7z, .tar, .gz, .iso, .exe, .msi, .mp4, .mkv, .webm, .mp3, .flac, .m4a, .pdf"
+                ".zip, .rar, .7z, .tar, .gz, .iso, .exe, .msi, .mp4, .mkv, .webm, .mp3, .flac, .m4a, .wav, .aac, .ogg, .opus, .wma, .aiff, .weba, .pdf"
                     .to_string(),
             enable_toast_notifications: true,
             minimize_to_tray_on_close: true,

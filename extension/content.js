@@ -76,7 +76,7 @@
     const lower = (candidate || "").toLowerCase();
     if (/\.m3u8(\?|$)/i.test(lower)) return { type: "hls", mime: "application/vnd.apple.mpegurl" };
     if (/\.mpd(\?|$)/i.test(lower)) return { type: "dash", mime: "application/dash+xml" };
-    if (/\.(mp3|m4a|flac|aac|ogg|oga|opus|wav|weba)(\?|$)/i.test(lower) || tagName === "AUDIO") {
+    if (/\.(mp3|m4a|flac|aac|ogg|oga|opus|wav|wma|aiff|alac|weba)(\?|$)/i.test(lower) || tagName === "AUDIO") {
       return { type: "audio", mime: "audio/mpeg" };
     }
     return { type: "video", mime: "video/mp4" };
@@ -186,10 +186,10 @@
       }
     }
 
-    // Detect embedded HLS/DASH/Audio/Video attributes on streaming pages & audio players
+    // Detect embedded HLS/DASH/Audio/Video attributes, podcast enclosures & direct audio links
     try {
       const serverEls = document.querySelectorAll(
-        '.streaming-server[data-link], [data-type="m3u8"][data-link], [data-type="mpd"][data-link], [data-link*=".m3u8"], [data-m3u8], [data-src*=".m3u8"], [data-audio], [data-mp3], [data-src*=".mp3"], [data-src*=".m4a"], [data-file*=".mp3"], [data-file*=".mp4"], [data-file*=".m3u8"]'
+        '.streaming-server[data-link], [data-type="m3u8"][data-link], [data-type="mpd"][data-link], [data-link*=".m3u8"], [data-m3u8], [data-src*=".m3u8"], [data-audio], [data-mp3], [data-wav], [data-flac], [data-src*=".mp3"], [data-src*=".m4a"], [data-src*=".wav"], [data-src*=".flac"], [data-src*=".ogg"], [data-src*=".opus"], [data-file*=".mp3"], [data-file*=".wav"], [data-file*=".flac"], [data-file*=".mp4"], [data-file*=".m3u8"], a[href*=".mp3"], a[href*=".m4a"], a[href*=".flac"], a[href*=".wav"], a[href*=".aac"], a[href*=".ogg"], a[href*=".oga"], a[href*=".opus"], a[href*=".wma"], a[href*=".aiff"], a[href*=".weba"], enclosure[url]'
       );
       for (const el of serverEls) {
         const raw =
@@ -197,8 +197,12 @@
           el.getAttribute("data-m3u8") ||
           el.getAttribute("data-audio") ||
           el.getAttribute("data-mp3") ||
+          el.getAttribute("data-wav") ||
+          el.getAttribute("data-flac") ||
           el.getAttribute("data-file") ||
           el.getAttribute("data-src") ||
+          el.getAttribute("href") ||
+          el.getAttribute("url") ||
           "";
         if (!raw) continue;
         let abs = "";
@@ -211,7 +215,7 @@
         const isMediaAttr =
           dt === "m3u8" ||
           dt === "mpd" ||
-          /\.(m3u8|mpd|mp4|webm|mp3|m4a|flac|ogg|opus|wav|aac)(\?|$)/i.test(abs);
+          /\.(m3u8|mpd|mp4|webm|mp3|m4a|flac|ogg|oga|opus|wav|aac|wma|aiff|weba)(\?|$)/i.test(abs);
         if (isMediaAttr) {
           const label = el.textContent?.trim()?.slice(0, 24) || "";
           pushDirectSource(abs, label);

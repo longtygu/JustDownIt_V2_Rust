@@ -1132,7 +1132,14 @@ fn test_v105_upgrades_donate_update_chart_context_menu_fonts_and_mode_profiles()
     let _ = app.update(Message::OpenWindow(WindowKind::TaskDetails("ctx-1".into())));
     assert!(app.context_menu.is_none());
     let _ = app.update(Message::OpenRowContextMenu("ctx-1".into()));
-    let _ = app.update(Message::DownloadListScrolled);
+    // Spurious 0px viewport scroll right after right-click MUST NOT dismiss the context menu!
+    let _ = app.update(Message::DownloadListScrolled(0.0));
+    assert!(app.context_menu.is_some());
+    // Real scroll AFTER opening grace window dismisses the context menu cleanly.
+    if let Some(ctx) = &mut app.context_menu {
+        ctx.opened_at = std::time::Instant::now() - std::time::Duration::from_millis(500);
+    }
+    let _ = app.update(Message::DownloadListScrolled(48.0));
     assert!(app.context_menu.is_none());
     assert!(app.last_list_scroll_at.is_some());
 
@@ -1252,6 +1259,157 @@ fn test_v105_upgrades_donate_update_chart_context_menu_fonts_and_mode_profiles()
             assert!(
                 lookup_exact(lang, key).is_some(),
                 "Missing v1.0.5 key '{key}' in {lang:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_v106_hotfix_context_menu_update_guard_task_details_and_audio_scanner() {
+    use jdi_core::media::embedded_resolver::EmbeddedMediaStreamResolver;
+    use jdi_core::media::parser::MediaFormatOption;
+    use jdi_core::updates::github_updater::{AppUpdateInfo, UpdateTransferStage};
+    use jdi_desktop::i18n::{lookup_exact, Language};
+    use jdi_desktop::state::WindowKind;
+    use jdi_desktop::widgets::speed_graph::waveform_progress_speed_graph;
+
+    let mut app = JustDownItApp::new_headless(PortableSettings::default());
+
+    // 1. Updater MUST refuse downloading when already on latest version (even when download_url is present)
+    app.update_info = Some(AppUpdateInfo {
+        current_version: "1.0.6".into(),
+        latest_version: "1.0.6".into(),
+        is_update_available: false,
+        release_title: "JustDownIt V2 v1.0.6".into(),
+        release_notes: "Notes".into(),
+        published_at: "2027-01-01T00:00:00Z".into(),
+        release_page_url: "https://github.com/longtygu/JustDownIt_V2_Rust/releases/tag/v1.0.6"
+            .into(),
+        download_url: Some("https://example.com/setup.exe".into()),
+        asset_name: Some("setup.exe".into()),
+        asset_size_bytes: 15_000_000,
+        expected_sha256: None,
+        status_message: "Up to date".into(),
+    });
+    let _ = app.update(Message::AppUpdateStartDownload);
+    assert_eq!(app.app_update_ui.stage, UpdateTransferStage::Idle);
+    assert!(!app.update_details_expanded);
+
+    // Toggle update details drawer & render waveform progress chart
+    let _ = app.update(Message::ToggleUpdateDetailsExpanded);
+    assert!(app.update_details_expanded);
+    let _wave: iced::Element<'_, Message> = waveform_progress_speed_graph(
+        &[250_000.0, 900_000.0, 1_500_000.0],
+        62.5,
+        1.2,
+        82.0,
+        app.palette.accent_vivid,
+        app.palette.card_border,
+        app.palette.graph_bg,
+    );
+
+    // 2. Audio scanner discovers <a href="...mp3">, <enclosure url="...flac">, <audio src="...wav">, inline .opus
+    let html = r#"
+        <html><head><title>Podcast & Music Page</title></head><body>
+            <a href="https://cdn.example.com/audio/episode01.mp3">Download MP3</a>
+            <enclosure url="https://cdn.example.com/audio/master.flac" type="audio/flac" />
+            <audio src="/tracks/voice_sample.wav"></audio>
+            <script>var track = "https://cdn.example.com/audio/live_mix.opus?token=1";</script>
+        </body></html>
+    "#;
+    let base = url::Url::parse("https://music.example.com/album").unwrap();
+    let res = EmbeddedMediaStreamResolver::extract_from_html(html, &base);
+    let urls: Vec<&str> = res
+        .candidates
+        .iter()
+        .map(|c| c.stream_url.as_str())
+        .collect();
+    assert!(urls.iter().any(|u| u.ends_with("episode01.mp3")));
+    assert!(urls.iter().any(|u| u.ends_with("master.flac")));
+    assert!(urls.iter().any(|u| u.ends_with("voice_sample.wav")));
+    assert!(urls.iter().any(|u| u.contains("live_mix.opus")));
+    assert!(res.candidates.iter().all(|c| c.stream_kind == "audio"));
+
+    let audio_fmt = MediaFormatOption {
+        format_id: "direct-audio-1".into(),
+        ext: "flac".into(),
+        height: None,
+        width: None,
+        fps: None,
+        vcodec: None,
+        acodec: Some("flac".into()),
+        dynamic_range: None,
+        filesize_bytes: Some(24_000_000),
+        display_label: "[AUDIO] FLAC · master.flac".into(),
+        direct_url: Some("https://cdn.example.com/audio/master.flac".into()),
+    };
+    assert!(audio_fmt.is_audio_only());
+
+    // 3. Task Details state handles preview, SHA-256, and virus scan results cleanly
+    let _ = app.update(Message::OpenWindow(WindowKind::TaskDetails("dl-42".into())));
+    assert_eq!(app.task_details_state.download_id, "dl-42");
+    let _ = app.update(Message::TaskDetailsSha256Finished(
+        "dl-42".into(),
+        Ok("a".repeat(64)),
+    ));
+    assert!(matches!(
+        app.task_details_state.sha256_result,
+        Some(Ok(ref h)) if h.len() == 64
+    ));
+    let _ = app.update(Message::TaskDetailsVirusFinished(
+        "dl-42".into(),
+        Ok((true, "Clean — 0 threats".into())),
+    ));
+    assert!(matches!(
+        app.task_details_state.virus_result,
+        Some(Ok((true, _)))
+    ));
+
+    // 4. All 29 new v1.0.6 i18n keys exist across all 7 languages
+    let v106_keys = [
+        "Update_AlreadyLatestBanner",
+        "Update_NewAvailableBanner",
+        "Update_BtnDownloadShort",
+        "Update_BtnDetailsShort",
+        "Details_LivePreviewTitle",
+        "Details_PreviewAudioReady",
+        "Details_PreviewVideoReady",
+        "Details_BtnLiveStream",
+        "Details_FileOnDisk",
+        "Details_FilePending",
+        "Details_FieldName",
+        "Details_FieldDiskName",
+        "Details_FieldSize",
+        "Details_FieldType",
+        "Details_FieldDate",
+        "Details_FieldSource",
+        "Details_FieldPath",
+        "Details_FieldSha256",
+        "Details_FieldVirus",
+        "Details_ShaComputing",
+        "Details_NotCheckedYet",
+        "Details_VirusScanning",
+        "Details_NotScannedYet",
+        "Details_BtnOpenFile",
+        "Details_BtnOpenLocation",
+        "Details_BtnVirusScan",
+        "Details_BtnCheckSha",
+        "Details_BtnRemoveList",
+        "Details_BtnDeleteDisk",
+    ];
+    for lang in [
+        Language::En,
+        Language::Vi,
+        Language::Ja,
+        Language::Ko,
+        Language::De,
+        Language::Ru,
+        Language::Th,
+    ] {
+        for key in v106_keys {
+            assert!(
+                lookup_exact(lang, key).is_some(),
+                "Missing v1.0.6 key '{key}' in {lang:?}"
             );
         }
     }

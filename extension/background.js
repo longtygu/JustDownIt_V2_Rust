@@ -9,7 +9,8 @@ const MAX_STREAMS_PER_TAB = 60;
 const DEFAULT_MIN_SIZE_BYTES = 5 * 1024 * 1024; // 5 MB
 const DEFAULT_EXTENSIONS = [
   ".zip", ".rar", ".7z", ".tar", ".gz", ".iso", ".exe", ".msi",
-  ".mp4", ".mkv", ".webm", ".mp3", ".flac", ".m4a", ".pdf"
+  ".mp4", ".mkv", ".webm", ".mp3", ".flac", ".m4a", ".wav", ".aac",
+  ".ogg", ".opus", ".wma", ".aiff", ".weba", ".pdf"
 ];
 
 const DEFAULT_IGNORED_DOMAINS = ["localhost", "127.0.0.1"];
@@ -739,7 +740,7 @@ function isAudioOrientedUrlOrHost(url, mime, streamType) {
   const lowerUrl = (url || "").toLowerCase();
   const lowerMime = (mime || "").toLowerCase();
   if (lowerMime.startsWith("audio/") && !lowerMime.includes("mpegurl")) return true;
-  if (/\.(mp3|m4a|flac|aac|ogg|oga|opus|wav|weba)(\?|$)/i.test(lowerUrl)) return true;
+  if (/\.(mp3|m4a|flac|aac|ogg|oga|opus|wav|wma|aiff|alac|weba)(\?|$)/i.test(lowerUrl)) return true;
   if (/(sndcdn\.com|soundcloud\.com|zingmp3\.vn|zmdcdn\.me|nhaccuatui\.com|nixcdn\.com|bandcamp\.com|bcbits\.com|mixcloud\.com|audiomack\.com|music\.163\.com|chiasenhac\.vn)/i.test(lowerUrl)) {
     return !/\/video-clip\//i.test(lowerUrl);
   }
@@ -766,11 +767,11 @@ function detectStreamType(url, contentType, contentLength = -1) {
     return "dash";
   }
 
-  // Skip tiny UI click/notification sounds or tiny init/probe chunks when Content-Length is known
-  const isTinyAudioEffect = typeof contentLength === "number" && contentLength > 0 && contentLength < 35_000;
+  // Skip tiny UI click/notification sounds (< 12 KB) or tiny init/probe video chunks
+  const isTinyAudioEffect = typeof contentLength === "number" && contentLength > 0 && contentLength < 12_000;
   const isTinyVideoChunk = typeof contentLength === "number" && contentLength > 0 && contentLength < 120_000;
 
-  const isAudioExt = /\.(mp3|m4a|flac|aac|ogg|oga|opus|wav|weba)(\?|$)/i.test(lowerUrl);
+  const isAudioExt = /\.(mp3|m4a|flac|aac|ogg|oga|opus|wav|wma|aiff|alac|weba)(\?|$)/i.test(lowerUrl);
   const isAudioMime = lowerMime.startsWith("audio/");
   const isKnownAudioCdn =
     /(?:mp3-s\d+-zmp3\.zmdcdn\.me|stream\.nixcdn\.com|cf-media\.sndcdn\.com|audio\.sndcdn\.com|t4\.bcbits\.com\/stream\/)/i.test(lowerUrl);

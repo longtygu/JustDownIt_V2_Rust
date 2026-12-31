@@ -363,13 +363,15 @@ fn view_media_download(app: &JustDownItApp, window_id: window::Id) -> Element<'_
                 .size(11.5)
                 .color(p.text_secondary),
             );
-        for fmt in info.formats.iter().take(15) {
+        for fmt in info.formats.iter().take(25) {
             let fid = fmt.format_id.clone();
             let active = f.format_id == fid;
+            let is_aud = fmt.is_audio_only();
+            let tag_prefix = if is_aud { "[AUDIO] " } else { "" };
             info_col = info_col.push(
                 button(
                     text(format!(
-                        "[{}] {} ({})",
+                        "{tag_prefix}[{}] {} ({})",
                         fmt.format_id,
                         fmt.display_label,
                         fmt.filesize_bytes
@@ -389,7 +391,7 @@ fn view_media_download(app: &JustDownItApp, window_id: window::Id) -> Element<'_
     } else {
         info_col = info_col.push(
             text(
-                "Paste a YouTube, TikTok, Vimeo, Bilibili, HLS/DASH URL and click Inspect Formats.",
+                "Paste a Video/Audio URL (YouTube, SoundCloud, Bandcamp, ZingMP3, Podcast, direct .mp3/.flac/.wav/.m4a, HLS/DASH, or any webpage) and click Inspect.",
             )
             .size(12)
             .color(p.text_muted),
@@ -1606,21 +1608,558 @@ fn view_task_details<'a>(
     download_id: &str,
 ) -> Element<'a, Message> {
     let p = app.palette;
+    let loc = &app.loc;
     let Some(item) = app.downloads.iter().find(|d| d.id == download_id) else {
         return text("Download task not found.").into();
     };
     let live = app.live_snapshots.get(&item.id);
-    let pct = if item.total_bytes > 0 {
-        ((item.downloaded_bytes as f64 / item.total_bytes as f64) * 100.0).clamp(0.0, 100.0) as f32
+    let display_status = live.map(|s| s.status).unwrap_or(item.status);
+    let downloaded = live
+        .map(|s| s.downloaded_bytes)
+        .unwrap_or(item.downloaded_bytes);
+    let total = live.map(|s| s.total_bytes).unwrap_or(item.total_bytes);
+    let speed = live.map(|s| s.speed_bytes_per_second).unwrap_or(0.0);
+    let pct = if total > 0 {
+        ((downloaded as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32
+    } else if display_status == jdi_core::models::DownloadStatus::Completed {
+        100.0
     } else {
         0.0
     };
 
-    let st_col = status_color(item.status);
+    let (badge_txt, badge_col) = file_type_badge(&item.filename, item.protocol);
+    let st_col = status_color(display_status);
+    let inspect =
+        (app.task_details_state.download_id == download_id).then_some(&app.task_details_state);
+
+    let disk_path = if !item.final_path.trim().is_empty() {
+        item.final_path.as_str()
+    } else {
+        item.temp_path.as_str()
+    };
+    let disk_filename = std::path::Path::new(disk_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(&item.filename);
+    let ext_lower = std::path::Path::new(&item.filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let is_audio = matches!(
+        ext_lower.as_str(),
+        "mp3" | "m4a" | "flac" | "wav" | "aac" | "ogg" | "oga" | "opus" | "wma" | "aiff" | "weba"
+    );
+    let is_video = matches!(
+        ext_lower.as_str(),
+        "mp4" | "m4v" | "mkv" | "webm" | "mov" | "avi" | "flv" | "wmv" | "ts"
+    );
+    let host_txt = extract_url_host(&item.url);
+    let created_txt = item
+        .created_at
+        .with_timezone(&chrono::Local)
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+    let completed_txt = item
+        .completed_at
+        .map(|dt| {
+            dt.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        })
+        .unwrap_or_else(|| "—".to_string());
+
+    let size_summary = {
+        let base = format_size_pair(downloaded, total);
+        if let Some(actual) = inspect.and_then(|s| s.actual_disk_bytes) {
+            format!(
+                "{base}  ({} on disk · {pct:.1}%)",
+                format_bytes(actual as i64)
+            )
+        } else {
+            format!("{base}  ({pct:.1}%)")
+        }
+    };
+
+    // 1. Inline Live Preview Box right inside the Task Details dialog
+    let preview_body: Element<'a, Message> =
+        if let Some(handle) = inspect.and_then(|s| s.image_preview.clone()) {
+            container(
+                image::Image::new(handle)
+                    .width(Length::Fill)
+                    .height(Length::Fixed(180.0))
+                    .content_fit(ContentFit::Contain),
+            )
+            .width(Length::Fill)
+            .height(Length::Fixed(188.0))
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .into()
+        } else if let Some(snippet) = inspect.and_then(|s| s.text_preview.as_deref()) {
+            scrollable(
+                container(
+                    text(snippet)
+                        .font(mono_font(Weight::Normal))
+                        .size(11.0)
+                        .color(p.text_primary),
+                )
+                .padding([6, 8]),
+            )
+            .height(Length::Fixed(148.0))
+            .width(Length::Fill)
+            .style(move |_, st| p.scrollable_style(st))
+            .into()
+        } else if is_audio || is_video {
+            let media_accent = if is_audio {
+                Color::from_rgb8(0xEC, 0x48, 0x99)
+            } else {
+                p.accent_vivid
+            };
+            let speed_samples: Vec<f64> = app.speed_history.iter().copied().collect();
+            column![
+                row![
+                    container(icon(
+                        if is_audio {
+                            IconKind::Activity
+                        } else {
+                            IconKind::Film
+                        },
+                        22.0,
+                        media_accent
+                    ))
+                    .width(Length::Fixed(44.0))
+                    .height(Length::Fixed(44.0))
+                    .center_x(Length::Fixed(44.0))
+                    .center_y(Length::Fixed(44.0))
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(with_alpha(media_accent, 0.16))),
+                        text_color: None,
+                        border: Border {
+                            color: with_alpha(media_accent, 0.45),
+                            width: 1.0,
+                            radius: 10.0.into(),
+                        },
+                        shadow: Shadow::default(),
+                    }),
+                    column![
+                        text(if is_audio {
+                            loc.tr("Details_PreviewAudioReady")
+                        } else {
+                            loc.tr("Details_PreviewVideoReady")
+                        })
+                        .font(ui_semibold())
+                        .size(FONT_SM)
+                        .color(p.text_primary),
+                        text(format!(
+                            "{}  ·  {}  ·  {pct:.1}%",
+                            badge_txt,
+                            format_size_pair(downloaded, total)
+                        ))
+                        .size(11.0)
+                        .color(p.text_secondary),
+                    ]
+                    .spacing(3)
+                    .width(Length::Fill),
+                    button(
+                        row![
+                            icon(IconKind::Play, 12.0, Color::WHITE),
+                            text(loc.tr("Details_BtnLiveStream"))
+                                .font(ui_semibold())
+                                .size(11.5)
+                                .color(Color::WHITE)
+                                .wrapping(iced::widget::text::Wrapping::None),
+                        ]
+                        .spacing(6)
+                        .align_y(Vertical::Center)
+                    )
+                    .padding([7, 13])
+                    .style(move |_, st| p.colored_button(media_accent, st))
+                    .on_press(Message::PreviewDownload(item.id.clone())),
+                ]
+                .spacing(10)
+                .align_y(Vertical::Center),
+                grid_speed_graph(
+                    &speed_samples,
+                    48.0,
+                    media_accent,
+                    p.card_border,
+                    p.card_inner
+                ),
+            ]
+            .spacing(8)
+            .into()
+        } else {
+            let on_disk_ok = inspect.is_some_and(|s| s.file_exists);
+            row![
+                container(
+                    column![
+                        icon(IconKind::Download, 18.0, badge_col),
+                        text(badge_txt).font(ui_bold()).size(9.5).color(badge_col),
+                    ]
+                    .spacing(2)
+                    .align_x(iced::Alignment::Center),
+                )
+                .width(Length::Fixed(54.0))
+                .height(Length::Fixed(54.0))
+                .center_x(Length::Fixed(54.0))
+                .center_y(Length::Fixed(54.0))
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(with_alpha(badge_col, 0.16))),
+                    text_color: None,
+                    border: Border {
+                        color: with_alpha(badge_col, 0.45),
+                        width: 1.0,
+                        radius: 10.0.into(),
+                    },
+                    shadow: Shadow::default(),
+                }),
+                column![
+                    text(format!(
+                        "{} · {} ({})",
+                        item.category,
+                        badge_txt,
+                        if on_disk_ok {
+                            loc.tr("Details_FileOnDisk")
+                        } else {
+                            loc.tr("Details_FilePending")
+                        }
+                    ))
+                    .font(ui_semibold())
+                    .size(FONT_SM)
+                    .color(p.text_primary),
+                    progress_bar(0.0..=100.0, pct)
+                        .height(Length::Fixed(9.0))
+                        .width(Length::Fill)
+                        .style(move |_| p.progress_bar_style()),
+                    text(format!(
+                        "{}: {}   ·   {}: {:.1}%",
+                        loc.tr("Col_Speed"),
+                        format_speed(speed),
+                        loc.tr("Col_Progress"),
+                        pct
+                    ))
+                    .size(11.0)
+                    .color(p.text_secondary),
+                ]
+                .spacing(5)
+                .width(Length::Fill),
+            ]
+            .spacing(12)
+            .align_y(Vertical::Center)
+            .into()
+        };
+
+    let preview_card = container(
+        column![
+            row![
+                icon(IconKind::Sparkle, 13.0, p.accent_vivid),
+                text(loc.tr("Details_LivePreviewTitle"))
+                    .font(ui_bold())
+                    .size(11.5)
+                    .color(p.text_primary),
+                horizontal_space(),
+                container(
+                    text(badge_txt)
+                        .font(ui_bold())
+                        .size(10.0)
+                        .color(badge_col)
+                        .wrapping(iced::widget::text::Wrapping::None)
+                )
+                .padding([2, 8])
+                .style(move |_| p.badge_container(with_alpha(badge_col, 0.16), badge_col)),
+            ]
+            .spacing(6)
+            .align_y(Vertical::Center),
+            preview_body,
+        ]
+        .spacing(8),
+    )
+    .padding(11)
+    .width(Length::Fill)
+    .style(move |_| p.card_container());
+
+    // 2. Structured Metadata List Cells
+    let info_cell = |label: &'static str,
+                     value: String,
+                     val_color: Color,
+                     mono: bool,
+                     copy_payload: Option<(&'static str, String)>|
+     -> Element<'a, Message> {
+        let mut hdr = row![
+            text(label)
+                .font(ui_semibold())
+                .size(10.5)
+                .color(p.text_muted),
+            horizontal_space(),
+        ]
+        .align_y(Vertical::Center);
+        if let Some((copy_lbl, payload)) = copy_payload {
+            hdr = hdr.push(
+                button(icon(IconKind::Copy, 11.0, p.text_secondary))
+                    .padding([2, 6])
+                    .style(move |_, st| p.secondary_button(false, st))
+                    .on_press(Message::CopyTextToClipboard(copy_lbl.to_string(), payload)),
+            );
+        }
+        let val_el = if mono {
+            text(value)
+                .font(mono_font(Weight::Normal))
+                .size(11.5)
+                .color(val_color)
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+        } else {
+            text(value)
+                .font(ui_medium())
+                .size(12.0)
+                .color(val_color)
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+        };
+        container(column![hdr, val_el].spacing(3))
+            .padding([8, 10])
+            .width(Length::Fill)
+            .clip(true)
+            .style(move |_| p.inner_card_container())
+            .into()
+    };
+
+    let (sha_text, sha_col, sha_copy) = match inspect {
+        Some(s) if s.sha256_computing => {
+            (loc.tr("Details_ShaComputing").to_string(), p.warning, None)
+        }
+        Some(s) => match &s.sha256_result {
+            Some(Ok(hash)) => (hash.clone(), p.success, Some(("SHA-256", hash.clone()))),
+            Some(Err(e)) => (e.clone(), p.danger, None),
+            None => {
+                let stored = item
+                    .actual_hash_value
+                    .clone()
+                    .or_else(|| item.expected_hash_value.clone());
+                (
+                    stored
+                        .clone()
+                        .unwrap_or_else(|| loc.tr("Details_NotCheckedYet").to_string()),
+                    p.text_secondary,
+                    stored.map(|h| ("SHA-256", h)),
+                )
+            }
+        },
+        None => (
+            loc.tr("Details_NotCheckedYet").to_string(),
+            p.text_secondary,
+            None,
+        ),
+    };
+
+    let (virus_text, virus_col) = match inspect {
+        Some(s) if s.virus_scanning => (loc.tr("Details_VirusScanning").to_string(), p.warning),
+        Some(s) => match &s.virus_result {
+            Some(Ok((true, msg))) => (msg.clone(), p.success),
+            Some(Ok((false, msg))) => (msg.clone(), p.danger),
+            Some(Err(e)) => (e.clone(), p.warning),
+            None => (
+                loc.tr("Details_NotScannedYet").to_string(),
+                p.text_secondary,
+            ),
+        },
+        None => (
+            loc.tr("Details_NotScannedYet").to_string(),
+            p.text_secondary,
+        ),
+    };
+
+    let metadata_list = column![
+        row![
+            info_cell(
+                loc.tr("Details_FieldName"),
+                item.filename.clone(),
+                p.text_primary,
+                false,
+                Some(("Filename", item.filename.clone())),
+            ),
+            info_cell(
+                loc.tr("Details_FieldDiskName"),
+                disk_filename.to_string(),
+                p.text_primary,
+                true,
+                None,
+            ),
+        ]
+        .spacing(8),
+        row![
+            info_cell(
+                loc.tr("Details_FieldSize"),
+                size_summary,
+                p.accent_vivid,
+                false,
+                None,
+            ),
+            info_cell(
+                loc.tr("Details_FieldType"),
+                format!("{} · {} ({:?})", badge_txt, item.category, item.protocol),
+                p.text_primary,
+                false,
+                None,
+            ),
+        ]
+        .spacing(8),
+        row![
+            info_cell(
+                loc.tr("Details_FieldDate"),
+                format!("{}  →  {}", created_txt, completed_txt),
+                p.text_secondary,
+                true,
+                None,
+            ),
+            info_cell(
+                loc.tr("Details_FieldSource"),
+                format!("{}  ({})", host_txt, item.url),
+                Color::from_rgb8(0x60, 0xA5, 0xFA),
+                true,
+                Some(("URL", item.url.clone())),
+            ),
+        ]
+        .spacing(8),
+        info_cell(
+            loc.tr("Details_FieldPath"),
+            disk_path.to_string(),
+            p.text_secondary,
+            true,
+            Some(("Path", disk_path.to_string())),
+        ),
+        row![
+            info_cell(
+                loc.tr("Details_FieldSha256"),
+                sha_text,
+                sha_col,
+                true,
+                sha_copy
+            ),
+            info_cell(
+                loc.tr("Details_FieldVirus"),
+                virus_text,
+                virus_col,
+                false,
+                None,
+            ),
+        ]
+        .spacing(8),
+    ]
+    .spacing(8);
+
+    // 3. Full Action Toolbar at Bottom
+    let action_bar = row![
+        button(
+            row![
+                icon(IconKind::CheckCircle, 12.0, Color::WHITE),
+                text(loc.tr("Details_BtnOpenFile"))
+                    .font(ui_semibold())
+                    .size(11.5)
+                    .color(Color::WHITE)
+                    .wrapping(iced::widget::text::Wrapping::None),
+            ]
+            .spacing(5)
+            .align_y(Vertical::Center)
+        )
+        .padding([7, 11])
+        .style(move |_, st| p.primary_button(st))
+        .on_press(Message::OpenDownloadedFile(item.id.clone())),
+        button(
+            row![
+                icon(IconKind::Folder, 12.0, Color::from_rgb8(0xFB, 0xBF, 0x24)),
+                text(loc.tr("Details_BtnOpenLocation"))
+                    .font(ui_medium())
+                    .size(11.5)
+                    .wrapping(iced::widget::text::Wrapping::None),
+            ]
+            .spacing(5)
+            .align_y(Vertical::Center)
+        )
+        .padding([7, 11])
+        .style(move |_, st| p.secondary_button(false, st))
+        .on_press(Message::RevealDownloadFolder(item.id.clone())),
+        button(
+            row![
+                icon(IconKind::Activity, 12.0, p.success),
+                text(loc.tr("Details_BtnVirusScan"))
+                    .font(ui_medium())
+                    .size(11.5)
+                    .wrapping(iced::widget::text::Wrapping::None),
+            ]
+            .spacing(5)
+            .align_y(Vertical::Center)
+        )
+        .padding([7, 11])
+        .style(move |_, st| p.secondary_button(false, st))
+        .on_press(Message::ScanDownloadVirus(item.id.clone())),
+        button(
+            row![
+                icon(IconKind::Sparkle, 12.0, p.accent_vivid),
+                text(loc.tr("Details_BtnCheckSha"))
+                    .font(ui_medium())
+                    .size(11.5)
+                    .wrapping(iced::widget::text::Wrapping::None),
+            ]
+            .spacing(5)
+            .align_y(Vertical::Center)
+        )
+        .padding([7, 11])
+        .style(move |_, st| p.secondary_button(false, st))
+        .on_press(Message::VerifyDownloadHash(item.id.clone())),
+        horizontal_space(),
+        button(
+            row![
+                icon(IconKind::Trash, 12.0, p.warning),
+                text(loc.tr("Details_BtnRemoveList"))
+                    .font(ui_medium())
+                    .size(11.5)
+                    .wrapping(iced::widget::text::Wrapping::None),
+            ]
+            .spacing(5)
+            .align_y(Vertical::Center)
+        )
+        .padding([7, 10])
+        .style(move |_, st| p.secondary_button(false, st))
+        .on_press(Message::TaskDetailsDeleteAndClose(
+            window_id,
+            item.id.clone(),
+            false
+        )),
+        button(
+            row![
+                icon(IconKind::Trash, 12.0, Color::WHITE),
+                text(loc.tr("Details_BtnDeleteDisk"))
+                    .font(ui_semibold())
+                    .size(11.5)
+                    .color(Color::WHITE)
+                    .wrapping(iced::widget::text::Wrapping::None),
+            ]
+            .spacing(5)
+            .align_y(Vertical::Center)
+        )
+        .padding([7, 10])
+        .style(move |_, st| p.colored_button(p.danger, st))
+        .on_press(Message::TaskDetailsDeleteAndClose(
+            window_id,
+            item.id.clone(),
+            true
+        )),
+        button(
+            text(loc.tr("Common_Close"))
+                .font(ui_medium())
+                .size(11.5)
+                .wrapping(iced::widget::text::Wrapping::None)
+        )
+        .padding([7, 12])
+        .style(move |_, st| p.secondary_button(false, st))
+        .on_press(Message::WindowCloseRequested(window_id)),
+    ]
+    .spacing(6)
+    .align_y(Vertical::Center);
+
     column![
         row![
             text(&item.filename)
-                .font(ui_semibold())
+                .font(ui_bold())
                 .size(FONT_SUBTITLE)
                 .color(p.text_primary)
                 .width(Length::Fill),
@@ -1630,10 +2169,11 @@ fn view_task_details<'a>(
                         .width(Length::Fixed(7.0))
                         .height(Length::Fixed(7.0))
                         .style(move |_| p.status_dot_container(st_col)),
-                    text(status_label(&app.loc, item.status))
+                    text(status_label(loc, display_status))
                         .font(ui_semibold())
                         .size(FONT_XS)
-                        .color(p.text_primary),
+                        .color(p.text_primary)
+                        .wrapping(iced::widget::text::Wrapping::None),
                 ]
                 .spacing(6)
                 .align_y(Vertical::Center)
@@ -1643,67 +2183,14 @@ fn view_task_details<'a>(
         ]
         .spacing(10)
         .align_y(Vertical::Center),
-        text(format!(
-            "{}: {}   |   {}: {}   |   {}: {:.1}%",
-            app.loc.tr("Inspector_LabelSize"),
-            format_size_pair(item.downloaded_bytes, item.total_bytes),
-            app.loc.tr("Col_Speed"),
-            format_speed(live.map(|s| s.speed_bytes_per_second).unwrap_or(0.0)),
-            app.loc.tr("Col_Progress"),
-            pct,
-        ))
-        .font(ui_medium())
-        .size(FONT_SM)
-        .color(p.text_secondary),
-        progress_bar(0.0..=100.0, pct)
-            .height(Length::Fixed(11.0))
-            .style(move |_| p.progress_bar_style()),
-        container(
-            column![
-                text(format!("URL: {}", item.url))
-                    .font(mono_font(Weight::Normal))
-                    .size(11.5)
-                    .color(Color::from_rgb8(0x60, 0xA5, 0xFA)),
-                text(format!("Final Path: {}", item.final_path))
-                    .font(mono_font(Weight::Normal))
-                    .size(11.5)
-                    .color(p.text_secondary),
-                text(format!("Temp Part: {}", item.temp_path))
-                    .font(mono_font(Weight::Normal))
-                    .size(11.0)
-                    .color(p.text_muted),
-            ]
-            .spacing(6)
-        )
-        .padding(12)
-        .width(Length::Fill)
-        .style(move |_| p.graph_container()),
-        row![
-            button(text("Live Preview").font(ui_semibold()).size(FONT_SM))
-                .padding([7, 13])
-                .style(move |_, st| p.primary_button(st))
-                .on_press(Message::PreviewDownload(item.id.clone())),
-            button(text("Open File").font(ui_medium()).size(FONT_SM))
-                .padding([7, 13])
-                .style(move |_, st| p.secondary_button(false, st))
-                .on_press(Message::OpenDownloadedFile(item.id.clone())),
-            button(text("Reveal Folder").font(ui_medium()).size(FONT_SM))
-                .padding([7, 13])
-                .style(move |_, st| p.secondary_button(false, st))
-                .on_press(Message::RevealDownloadFolder(item.id.clone())),
-            button(text("Verify SHA-256").font(ui_medium()).size(FONT_SM))
-                .padding([7, 13])
-                .style(move |_, st| p.secondary_button(false, st))
-                .on_press(Message::VerifyDownloadHash(item.id.clone())),
-            horizontal_space(),
-            button(text("Close").font(ui_medium()).size(FONT_SM))
-                .padding([7, 15])
-                .style(move |_, st| p.secondary_button(false, st))
-                .on_press(Message::WindowCloseRequested(window_id)),
-        ]
-        .spacing(8),
+        scrollable(column![preview_card, metadata_list].spacing(10))
+            .height(Length::Fill)
+            .width(Length::Fill)
+            .style(move |_, st| p.scrollable_style(st)),
+        Rule::horizontal(1).style(move |_| p.divider_rule()),
+        action_bar,
     ]
-    .spacing(12)
+    .spacing(10)
     .into()
 }
 

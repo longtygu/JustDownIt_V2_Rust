@@ -100,7 +100,7 @@ fn html_title_re() -> &'static Regex {
 fn media_tag_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"(?is)<(?P<tag>a|button|li|div|span|source|video|audio|iframe)\b(?P<attrs>[^>]{0,2000})>"#)
+        Regex::new(r#"(?is)<(?P<tag>a|button|li|div|span|source|video|audio|iframe|enclosure|link)\b(?P<attrs>[^>]{0,2000})>"#)
             .expect("media tag re")
     })
 }
@@ -108,7 +108,7 @@ fn media_tag_re() -> &'static Regex {
 fn html_attr_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"(?i)\b(?P<name>property|name|content|data-link|data-src|data-url|data-file|data-video|data-audio|data-mp3|data-source|data-m3u8|data-stream|data-embed|data-type|class|src|poster)\s*=\s*(?:"(?P<dq>[^"]*)"|'(?P<sq>[^']*)')"#)
+        Regex::new(r#"(?i)\b(?P<name>property|name|content|href|url|data-link|data-src|data-url|data-file|data-video|data-audio|data-mp3|data-wav|data-flac|data-source|data-m3u8|data-stream|data-embed|data-type|class|src|poster)\s*=\s*(?:"(?P<dq>[^"]*)"|'(?P<sq>[^']*)')"#)
             .expect("attr re")
     })
 }
@@ -121,10 +121,18 @@ fn inline_playlist_re() -> &'static Regex {
     })
 }
 
+fn inline_audio_url_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?i)(?P<url>(?:https?:)?(?:\\/\\/|//)[^\s"'<>\\\]\)]+?\.(?:mp3|m4a|flac|wav|aac|ogg|oga|opus|wma|aiff|weba)(?:\?[^\s"'<>\\\]\)]*)?)"#)
+            .expect("inline audio url re")
+    })
+}
+
 fn inline_js_player_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"(?i)(?:file|source|src|url|video_url|audio_url|audio|mp3|m4a|flac|stream_url|contentUrl|link_m3u8|link_mp4|link_mp3)\s*[:=]\s*["'](?P<url>(?:https?:)?(?:\\/\\/|//)[^"'<>]+?\.(?:m3u8|mpd|mp4|m4v|webm|mp3|m4a|flac|ogg|oga|opus|wav|aac)(?:[^"'<>]*)?)["']"#)
+        Regex::new(r#"(?i)(?:file|source|src|url|video_url|audio_url|audio|mp3|m4a|flac|wav|stream_url|contentUrl|link_m3u8|link_mp4|link_mp3)\s*[:=]\s*["'](?P<url>(?:https?:)?(?:\\/\\/|//)[^"'<>]+?\.(?:m3u8|mpd|mp4|m4v|webm|mp3|m4a|flac|ogg|oga|opus|wav|aac|wma|aiff|weba)(?:[^"'<>]*)?)["']"#)
             .expect("inline js player re")
     })
 }
@@ -425,16 +433,21 @@ impl EmbeddedMediaStreamResolver {
                     );
                 } else if looks_like_direct_audio(&attr_val)
                     || (tag_name == "audio" && attr_name == "src")
+                    || (tag_name == "enclosure"
+                        && attr_name == "url"
+                        && looks_like_direct_audio(&attr_val))
                     || attr_name == "data-audio"
                     || attr_name == "data-mp3"
+                    || attr_name == "data-wav"
+                    || attr_name == "data-flac"
                 {
                     add_candidate(
                         &attr_val,
                         "audio",
-                        if tag_name == "audio" || tag_name == "source" {
-                            88
+                        if tag_name == "audio" || tag_name == "source" || tag_name == "enclosure" {
+                            90
                         } else {
-                            82
+                            84
                         },
                     );
                 } else if data_type.as_deref() == Some("embed")
@@ -481,6 +494,14 @@ impl EmbeddedMediaStreamResolver {
                 add_candidate(&raw, "hls", 92);
             } else if looks_like_playlist(&raw, ".mpd") {
                 add_candidate(&raw, "dash", 90);
+            }
+        }
+
+        // 5. Bare inline audio file URLs (.mp3/.flac/.wav/.m4a/.ogg/.opus/.aac/.wma/.weba)
+        for cap in inline_audio_url_re().captures_iter(html) {
+            let raw = unescape_json_slashes(&cap["url"]);
+            if looks_like_direct_audio(&raw) {
+                add_candidate(&raw, "audio", 83);
             }
         }
 
@@ -659,7 +680,8 @@ fn looks_like_direct_video(raw: &str) -> bool {
 fn looks_like_direct_audio(raw: &str) -> bool {
     let p = url_path_lower(raw);
     [
-        ".mp3", ".m4a", ".flac", ".ogg", ".oga", ".opus", ".wav", ".aac",
+        ".mp3", ".m4a", ".flac", ".ogg", ".oga", ".opus", ".wav", ".aac", ".wma", ".aiff", ".alac",
+        ".weba",
     ]
     .iter()
     .any(|ext| p.ends_with(ext))

@@ -271,9 +271,8 @@ fn build_row_context_menu_overlay<'a>(
             p.text_primary,
             Message::RestartDownload(id.clone()),
         ));
+        items = items.push(h_divider(p));
     }
-
-    items = items.push(h_divider(p));
 
     if is_completed {
         items = items.push(menu_item(
@@ -354,15 +353,20 @@ fn build_row_context_menu_overlay<'a>(
             shadow: Shadow::default(),
         });
 
+    // Absorb left AND right clicks inside the menu card so mouse events never leak through
+    // to the dismiss backdrop or download rows underneath.
+    let menu_card_guard = mouse_area(menu_card)
+        .on_press(Message::Noop)
+        .on_right_press(Message::Noop);
+
     let backdrop = mouse_area(
         container(horizontal_space())
             .width(Length::Fill)
             .height(Length::Fill),
     )
-    .on_press(Message::CloseContextMenu)
-    .on_right_press(Message::CloseContextMenu);
+    .on_press(Message::CloseContextMenu);
 
-    let positioned = container(menu_card)
+    let positioned = container(menu_card_guard)
         .padding(Padding {
             top: y,
             right: 0.0,
@@ -1854,7 +1858,7 @@ fn build_workspace(app: &JustDownItApp) -> Element<'_, Message> {
                     .margin(2)
                     .scroller_width(6),
             ))
-            .on_scroll(|_| Message::DownloadListScrolled)
+            .on_scroll(|vp| Message::DownloadListScrolled(vp.absolute_offset().y))
             .height(Length::Fill)
             .width(Length::Fill)
             .style(move |_, st| p.scrollable_style(st));

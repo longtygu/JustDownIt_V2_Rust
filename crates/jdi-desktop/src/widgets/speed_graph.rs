@@ -380,3 +380,160 @@ pub fn continuous_grid_speed_graph<'a, M: 'a>(
         })
         .into()
 }
+
+/// Combined live progress + smooth sinusoidal wave chart for the inline App Update drawer:
+/// renders a seamless wave-interpolated speed graph over a precision grid AND a synchronized
+/// bottom progress fill strip + bold live percentage progress bar.
+pub fn waveform_progress_speed_graph<'a, M: 'a>(
+    samples: &[f64],
+    progress_pct: f32,
+    wave_phase: f32,
+    height: f32,
+    wave_color: Color,
+    grid_color: Color,
+    bg_color: Color,
+) -> Element<'a, M> {
+    const BUCKETS: usize = 60;
+    const H_ROWS: usize = 4;
+    const V_COLS: usize = 6;
+
+    let pct = progress_pct.clamp(0.0, 100.0);
+    let max_val = samples.iter().copied().fold(64.0 * 1024.0_f64, f64::max);
+    let inner_h = (height - 12.0).max(32.0);
+    let h_line_color = with_alpha(grid_color, 0.34);
+    let v_line_color = with_alpha(grid_color, 0.22);
+
+    let mut h_grid = column![].width(Length::Fill).height(Length::Fixed(inner_h));
+    for r in 0..H_ROWS {
+        h_grid = h_grid.push(
+            column![
+                container(vertical_space().height(Length::Fixed(1.0)))
+                    .width(Length::Fill)
+                    .height(Length::Fixed(1.0))
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(if r == 0 {
+                            with_alpha(grid_color, 0.16)
+                        } else {
+                            h_line_color
+                        })),
+                        text_color: None,
+                        border: Border::default(),
+                        shadow: Shadow::default(),
+                    }),
+                vertical_space().height(Length::Fill),
+            ]
+            .width(Length::Fill)
+            .height(Length::Fill),
+        );
+    }
+
+    let mut v_grid = row![].width(Length::Fill).height(Length::Fixed(inner_h));
+    for c in 0..V_COLS {
+        v_grid = v_grid.push(
+            row![
+                container(vertical_space().height(Length::Fixed(inner_h)))
+                    .width(Length::Fixed(1.0))
+                    .height(Length::Fixed(inner_h))
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(if c == 0 {
+                            Color::TRANSPARENT
+                        } else {
+                            v_line_color
+                        })),
+                        text_color: None,
+                        border: Border::default(),
+                        shadow: Shadow::default(),
+                    }),
+                vertical_space().width(Length::Fill),
+            ]
+            .width(Length::Fill)
+            .height(Length::Fixed(inner_h)),
+        );
+    }
+
+    // Build smooth wave curve across BUCKETS seamless columns, tinted by progress fill region
+    let filled_buckets = ((pct / 100.0) * (BUCKETS as f32)).round() as usize;
+    let src_start = samples.len().saturating_sub(BUCKETS);
+    let src = &samples[src_start..];
+    let offset = BUCKETS.saturating_sub(src.len());
+
+    let mut wave_cols = row![]
+        .spacing(0)
+        .align_y(Vertical::Bottom)
+        .width(Length::Fill)
+        .height(Length::Fixed(inner_h));
+
+    for i in 0..BUCKETS {
+        let raw_bps = if i < offset { 0.0 } else { src[i - offset] };
+        let in_progress_zone = i < filled_buckets;
+        let speed_ratio = (raw_bps / max_val).clamp(0.0, 1.0) as f32;
+        let ripple = ((i as f32 * 0.34) - wave_phase * 5.0).sin() * 0.08;
+        let effective_ratio = if raw_bps > 1.0 {
+            (speed_ratio * 0.85 + 0.14 + ripple).clamp(0.10, 0.96)
+        } else if in_progress_zone {
+            (0.24 + ripple * 0.8).clamp(0.14, 0.42)
+        } else {
+            0.03
+        };
+        let col_h = (effective_ratio * inner_h).max(2.0);
+        let fill = if in_progress_zone || raw_bps > 1.0 {
+            with_alpha(
+                wave_color,
+                if in_progress_zone {
+                    0.34 + 0.34 * effective_ratio
+                } else {
+                    0.18 + 0.24 * effective_ratio
+                },
+            )
+        } else {
+            with_alpha(grid_color, 0.14)
+        };
+        let crest = if in_progress_zone || raw_bps > 1.0 {
+            wave_color
+        } else {
+            with_alpha(grid_color, 0.30)
+        };
+        wave_cols = wave_cols.push(
+            column![
+                vertical_space(),
+                container(
+                    container(vertical_space().height(Length::Fixed(2.2)))
+                        .width(Length::Fill)
+                        .height(Length::Fixed(2.2))
+                        .style(move |_| container::Style {
+                            background: Some(Background::Color(crest)),
+                            text_color: None,
+                            border: Border::default(),
+                            shadow: Shadow::default(),
+                        })
+                )
+                .width(Length::Fill)
+                .height(Length::Fixed(col_h))
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(fill)),
+                    text_color: None,
+                    border: Border::default(),
+                    shadow: Shadow::default(),
+                }),
+            ]
+            .width(Length::Fill)
+            .height(Length::Fixed(inner_h)),
+        );
+    }
+
+    container(stack![h_grid, v_grid, wave_cols])
+        .width(Length::Fill)
+        .height(Length::Fixed(height))
+        .padding([4, 6])
+        .style(move |_| container::Style {
+            background: Some(Background::Color(bg_color)),
+            text_color: None,
+            border: Border {
+                color: with_alpha(wave_color, 0.45),
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            shadow: Shadow::default(),
+        })
+        .into()
+}

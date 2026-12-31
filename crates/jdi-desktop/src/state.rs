@@ -164,6 +164,21 @@ impl ToolTransferUiState {
 pub struct DownloadContextMenu {
     pub download_id: String,
     pub position: iced::Point,
+    pub opened_at: std::time::Instant,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TaskDetailsInspectState {
+    pub download_id: String,
+    pub sha256_computing: bool,
+    pub sha256_result: Option<std::result::Result<String, String>>,
+    pub virus_scanning: bool,
+    pub virus_result: Option<std::result::Result<(bool, String), String>>,
+    pub image_preview: Option<iced::widget::image::Handle>,
+    pub text_preview: Option<String>,
+    pub file_exists: bool,
+    pub actual_disk_bytes: Option<u64>,
+    pub preview_loaded: bool,
 }
 
 pub fn performance_mode_index(mode: DownloadPerformanceMode) -> usize {
@@ -574,6 +589,18 @@ pub enum Message {
     PreviewDownload(String),
     PreviewStarted(std::result::Result<String, String>),
     VerifyDownloadHash(String),
+    ScanDownloadVirus(String),
+    TaskDetailsPreviewLoaded(
+        String,
+        Option<iced::widget::image::Handle>,
+        Option<String>,
+        bool,
+        Option<u64>,
+    ),
+    TaskDetailsSha256Finished(String, std::result::Result<String, String>),
+    TaskDetailsVirusFinished(String, std::result::Result<(bool, String), String>),
+    CopyTextToClipboard(String, String),
+    TaskDetailsDeleteAndClose(window::Id, String, bool),
     SetInspectorTab(InspectorTab),
     ToggleInspectorExpanded,
     ToggleSegmentTray,
@@ -581,9 +608,10 @@ pub enum Message {
     SetPerformanceMode(DownloadPerformanceMode),
     CursorMoved(window::Id, iced::Point),
     MainWindowResized(window::Id, Size),
-    DownloadListScrolled,
+    DownloadListScrolled(f32),
     OpenRowContextMenu(String),
     CloseContextMenu,
+    ToggleUpdateDetailsExpanded,
 
     // Add Download Dialog
     AddUrlChanged(String),
@@ -919,6 +947,8 @@ pub struct JustDownItApp {
     pub status_banner: Option<String>,
     pub update_info: Option<AppUpdateInfo>,
     pub app_update_ui: AppUpdateUiState,
+    pub update_details_expanded: bool,
+    pub update_neon_phase: f32,
     pub update_progress_shared: Option<Arc<Mutex<UpdateDownloadProgress>>>,
     pub update_cancel_flag: Option<Arc<AtomicBool>>,
     pub browser_install_summary: String,
@@ -975,9 +1005,11 @@ pub struct JustDownItApp {
     pub mode_anim_start: Option<std::time::Instant>,
     pub last_anim_tick: Option<std::time::Instant>,
     pub last_list_scroll_at: Option<std::time::Instant>,
+    pub last_list_scroll_y: f32,
     pub cursor_position: iced::Point,
     pub main_window_size: Size,
     pub context_menu: Option<DownloadContextMenu>,
+    pub task_details_state: TaskDetailsInspectState,
     pub inspector_anim_height: f32,
     pub categories_anim_t: f32,
     pub segment_tray_anim_t: f32,
@@ -1063,6 +1095,8 @@ impl JustDownItApp {
             status_banner: None,
             update_info: None,
             app_update_ui: AppUpdateUiState::default(),
+            update_details_expanded: false,
+            update_neon_phase: 0.0,
             update_progress_shared: None,
             update_cancel_flag: None,
             browser_install_summary: String::new(),
@@ -1131,9 +1165,11 @@ impl JustDownItApp {
             mode_anim_start: None,
             last_anim_tick: None,
             last_list_scroll_at: None,
+            last_list_scroll_y: 0.0,
             cursor_position: iced::Point::ORIGIN,
             main_window_size: Size::new(1280.0, 780.0),
             context_menu: None,
+            task_details_state: TaskDetailsInspectState::default(),
             inspector_anim_height: 152.0,
             categories_anim_t: 0.0,
             segment_tray_anim_t: 1.0,
@@ -1297,6 +1333,8 @@ impl JustDownItApp {
             status_banner: None,
             update_info: None,
             app_update_ui: AppUpdateUiState::default(),
+            update_details_expanded: false,
+            update_neon_phase: 0.0,
             update_progress_shared: None,
             update_cancel_flag: None,
             browser_install_summary: String::new(),
@@ -1345,9 +1383,11 @@ impl JustDownItApp {
             mode_anim_start: None,
             last_anim_tick: None,
             last_list_scroll_at: None,
+            last_list_scroll_y: 0.0,
             cursor_position: iced::Point::ORIGIN,
             main_window_size: Size::new(1280.0, 780.0),
             context_menu: None,
+            task_details_state: TaskDetailsInspectState::default(),
             inspector_anim_height: 152.0,
             categories_anim_t: 0.0,
             segment_tray_anim_t: 1.0,
@@ -1552,11 +1592,22 @@ impl JustDownItApp {
             || self
                 .mode_anim_start
                 .is_some_and(|t| t.elapsed() < Duration::from_millis(320));
+        let update_neon_active = self.settings_tab == SettingsTab::Updates
+            && self.windows.values().any(|k| *k == WindowKind::Settings)
+            && (self
+                .update_info
+                .as_ref()
+                .is_some_and(|u| u.is_update_available)
+                || matches!(
+                    self.app_update_ui.stage,
+                    UpdateTransferStage::Downloading | UpdateTransferStage::VerifyingSha256
+                ));
         insp_moving
             || cat_moving
             || seg_moving
             || tool_drawer_moving
             || mode_moving
+            || update_neon_active
             || self.sidebar_view_anim_t < 0.99
             || self.tab_transition_t < 0.99
             || self.window_open_anim_t < 0.99
@@ -1679,7 +1730,7 @@ impl JustDownItApp {
             WindowKind::RefreshAddress(_) => {
                 (Size::new(580.0, 350.0), window::Level::Normal, false)
             }
-            WindowKind::TaskDetails(_) => (Size::new(780.0, 560.0), window::Level::Normal, true),
+            WindowKind::TaskDetails(_) => (Size::new(860.0, 680.0), window::Level::Normal, true),
             WindowKind::QueueManager => (Size::new(740.0, 560.0), window::Level::Normal, true),
             WindowKind::CategoryRules => (Size::new(780.0, 600.0), window::Level::Normal, true),
             WindowKind::AppUpdate => (Size::new(740.0, 640.0), window::Level::Normal, true),
@@ -2355,7 +2406,45 @@ impl JustDownItApp {
                         self.refresh_form.new_url = dl.url.clone();
                     }
                 } else if let WindowKind::TaskDetails(ref id) = kind {
+                    // Close any previously open TaskDetails window so `task_details_state` stays 1:1
+                    let close_old_ids: Vec<window::Id> = self
+                        .windows
+                        .iter()
+                        .filter_map(|(&wid, k)| {
+                            matches!(k, WindowKind::TaskDetails(old_id) if old_id != id)
+                                .then_some(wid)
+                        })
+                        .collect();
+                    let close_old_task = Task::batch(close_old_ids.into_iter().map(window::close));
                     self.selected_download_id = Some(id.clone());
+                    self.task_details_state = TaskDetailsInspectState {
+                        download_id: id.clone(),
+                        ..Default::default()
+                    };
+                    let open_task = self.open_or_focus_window(kind.clone());
+                    if let Some(dl) = self.downloads.iter().find(|d| d.id == *id).cloned() {
+                        let id_owned = id.clone();
+                        let preview_task = Task::perform(
+                            async move {
+                                tokio::task::spawn_blocking(move || {
+                                    load_task_details_preview(&dl.final_path, &dl.temp_path)
+                                })
+                                .await
+                                .unwrap_or((None, None, false, None))
+                            },
+                            move |(img, txt, exists, bytes)| {
+                                Message::TaskDetailsPreviewLoaded(
+                                    id_owned.clone(),
+                                    img,
+                                    txt,
+                                    exists,
+                                    bytes,
+                                )
+                            },
+                        );
+                        return Task::batch([close_old_task, open_task, preview_task]);
+                    }
+                    return Task::batch([close_old_task, open_task]);
                 }
                 self.open_or_focus_window(kind)
             }
@@ -2904,22 +2993,110 @@ impl JustDownItApp {
                 }
             },
             Message::VerifyDownloadHash(id) => {
+                if self.task_details_state.download_id == id
+                    && self.task_details_state.sha256_computing
+                {
+                    return Task::none();
+                }
                 let Some(d) = self.downloads.iter().find(|d| d.id == id).cloned() else {
                     return Task::none();
                 };
+                if self.task_details_state.download_id == id {
+                    self.task_details_state.sha256_computing = true;
+                    self.task_details_state.sha256_result = None;
+                }
+                let id_for_cb = id.clone();
                 Task::perform(
                     async move {
-                        let p = PathBuf::from(&d.final_path);
-                        let sha = jdi_core::engine::hash_verifier::HashVerifier::compute(
+                        let p = if std::path::Path::new(&d.final_path).is_file() {
+                            PathBuf::from(&d.final_path)
+                        } else {
+                            PathBuf::from(&d.temp_path)
+                        };
+                        jdi_core::engine::hash_verifier::HashVerifier::compute(
                             &p,
                             HashAlgorithmType::Sha256,
                         )
                         .await
-                        .map_err(|e| e.to_string())?;
-                        Ok(format!("SHA-256 ({}) = {sha}", d.filename))
+                        .map_err(|e| e.to_string())
                     },
-                    Message::ActionDone,
+                    move |res| Message::TaskDetailsSha256Finished(id_for_cb.clone(), res),
                 )
+            }
+            Message::TaskDetailsSha256Finished(id, res) => {
+                if self.task_details_state.download_id == id {
+                    self.task_details_state.sha256_computing = false;
+                    self.task_details_state.sha256_result = Some(res.clone());
+                }
+                match res {
+                    Ok(sha) => {
+                        self.status_banner = Some(format!("SHA-256: {sha}"));
+                    }
+                    Err(e) => {
+                        self.status_banner = Some(format!("SHA-256 error: {e}"));
+                    }
+                }
+                Task::none()
+            }
+            Message::ScanDownloadVirus(id) => {
+                if self.task_details_state.download_id == id
+                    && self.task_details_state.virus_scanning
+                {
+                    return Task::none();
+                }
+                let Some(d) = self.downloads.iter().find(|d| d.id == id).cloned() else {
+                    return Task::none();
+                };
+                if self.task_details_state.download_id == id {
+                    self.task_details_state.virus_scanning = true;
+                    self.task_details_state.virus_result = None;
+                }
+                let id_for_cb = id.clone();
+                Task::perform(
+                    async move {
+                        let p = if std::path::Path::new(&d.final_path).is_file() {
+                            PathBuf::from(&d.final_path)
+                        } else {
+                            PathBuf::from(&d.temp_path)
+                        };
+                        jdi_core::automation::post_processor::scan_file_on_demand(&p).await
+                    },
+                    move |res| Message::TaskDetailsVirusFinished(id_for_cb.clone(), res),
+                )
+            }
+            Message::TaskDetailsVirusFinished(id, res) => {
+                if self.task_details_state.download_id == id {
+                    self.task_details_state.virus_scanning = false;
+                    self.task_details_state.virus_result = Some(res.clone());
+                }
+                match res {
+                    Ok((_, summary)) => {
+                        self.status_banner = Some(format!("Virus Scan: {summary}"));
+                    }
+                    Err(e) => {
+                        self.status_banner = Some(format!("Virus Scan: {e}"));
+                    }
+                }
+                Task::none()
+            }
+            Message::TaskDetailsPreviewLoaded(id, img, txt, exists, bytes) => {
+                if self.task_details_state.download_id == id {
+                    self.task_details_state.image_preview = img;
+                    self.task_details_state.text_preview = txt;
+                    self.task_details_state.file_exists = exists;
+                    self.task_details_state.actual_disk_bytes = bytes;
+                    self.task_details_state.preview_loaded = true;
+                }
+                Task::none()
+            }
+            Message::CopyTextToClipboard(label, value) => {
+                self.status_banner = Some(format!("Copied {label}"));
+                iced::clipboard::write(value)
+            }
+            Message::TaskDetailsDeleteAndClose(win_id, id, delete_file) => {
+                let del_task = self.update(Message::DeleteDownload(id, delete_file));
+                let close_task = window::close(win_id);
+                Task::batch([del_task, close_task])
             }
             Message::SetInspectorTab(tab) => {
                 self.inspector_tab = tab;
@@ -3013,19 +3190,25 @@ impl JustDownItApp {
                 Task::none()
             }
             Message::MainWindowResized(win_id, size) => {
-                if self.windows.get(&win_id) == Some(&WindowKind::Main)
-                    && size.width >= 600.0
-                    && size.height >= 400.0
-                {
-                    self.main_window_size = size;
+                if self.windows.get(&win_id) == Some(&WindowKind::Main) {
+                    if size.width >= 600.0 && size.height >= 400.0 {
+                        self.main_window_size = size;
+                    }
+                    self.context_menu = None;
                 }
-                self.context_menu = None;
                 Task::none()
             }
-            Message::DownloadListScrolled => {
-                self.last_list_scroll_at = Some(std::time::Instant::now());
-                if self.context_menu.is_some() {
-                    self.context_menu = None;
+            Message::DownloadListScrolled(offset_y) => {
+                let moved = (offset_y - self.last_list_scroll_y).abs() > 4.0;
+                self.last_list_scroll_y = offset_y;
+                if moved {
+                    self.last_list_scroll_at = Some(std::time::Instant::now());
+                    if let Some(ctx) = &self.context_menu {
+                        // Guard against spurious viewport layout scroll events right when menu opens
+                        if ctx.opened_at.elapsed() > Duration::from_millis(300) {
+                            self.context_menu = None;
+                        }
+                    }
                 }
                 Task::none()
             }
@@ -3033,11 +3216,20 @@ impl JustDownItApp {
                 self.context_menu = Some(DownloadContextMenu {
                     download_id: id.clone(),
                     position: self.cursor_position,
+                    opened_at: std::time::Instant::now(),
                 });
-                self.update(Message::SelectDownload(id))
+                // Highlight the right-clicked record cleanly without triggering scroll dismissal
+                if self.selected_download_id.as_deref() != Some(id.as_str()) {
+                    return self.update(Message::SelectDownload(id));
+                }
+                Task::none()
             }
             Message::CloseContextMenu => {
                 self.context_menu = None;
+                Task::none()
+            }
+            Message::ToggleUpdateDetailsExpanded => {
+                self.update_details_expanded = !self.update_details_expanded;
                 Task::none()
             }
             Message::CopyDownloadFilename(id) => {
@@ -3435,7 +3627,20 @@ impl JustDownItApp {
             Message::MediaProbed(res) => {
                 self.media_form.probing = false;
                 match res {
-                    Ok(info) => self.media_form.info = Some(info),
+                    Ok(info) => {
+                        if let Some(first) = info.formats.first() {
+                            let cur_still_valid = info
+                                .formats
+                                .iter()
+                                .any(|f| f.format_id == self.media_form.format_id.trim());
+                            if !cur_still_valid {
+                                self.media_form.format_id = first.format_id.clone();
+                            }
+                            self.media_form.audio_only =
+                                info.formats.iter().all(|f| f.is_audio_only());
+                        }
+                        self.media_form.info = Some(info);
+                    }
                     Err(e) => self.media_form.error = Some(e),
                 }
                 Task::none()
@@ -3449,8 +3654,26 @@ impl JustDownItApp {
                     return Task::none();
                 }
                 let mut headers = HashMap::new();
+                let mut selected_direct_url: Option<String> = None;
+                let mut selected_direct_ext: Option<String> = None;
+                let mut selected_is_audio_only = self.media_form.audio_only;
                 if let Some(info) = &self.media_form.info {
-                    if let Some(resolved_url) = &info.resolved_stream_url {
+                    if let Some(matched_fmt) = info
+                        .formats
+                        .iter()
+                        .find(|f| f.format_id == self.media_form.format_id.trim())
+                    {
+                        if let Some(du) = &matched_fmt.direct_url {
+                            selected_direct_url = Some(du.clone());
+                            selected_direct_ext = Some(matched_fmt.ext.clone());
+                        }
+                        if matched_fmt.is_audio_only() {
+                            selected_is_audio_only = true;
+                        }
+                    }
+                    if let Some(du) = &selected_direct_url {
+                        url = du.clone();
+                    } else if let Some(resolved_url) = &info.resolved_stream_url {
                         url = resolved_url.clone();
                     }
                     if let Some(resolved_ref) = &info.resolved_referer {
@@ -3472,7 +3695,7 @@ impl JustDownItApp {
 
                 // Pack v0.3.1 audio extraction + SponsorBlock directives cleanly for YtDlpMediaEngine.
                 let mut format_directive = self.media_form.format_id.trim().to_string();
-                if self.media_form.audio_only {
+                if selected_is_audio_only {
                     let af = if self.media_form.audio_extract_format.trim().is_empty() {
                         "mp3"
                     } else {
@@ -3498,15 +3721,32 @@ impl JustDownItApp {
                     })
                     .map(jdi_core::text::sanitize_filename);
 
+                // Only bypass yt-dlp/FFmpeg via direct HTTP when the user isn't requesting
+                // SponsorBlock OR transcoding a direct audio track to a different format (e.g. WAV -> MP3).
+                let target_audio_ext = self.media_form.audio_extract_format.trim();
+                let needs_audio_transcode = self.media_form.audio_only
+                    && !target_audio_ext.is_empty()
+                    && selected_direct_ext
+                        .as_deref()
+                        .is_some_and(|src| !src.eq_ignore_ascii_case(target_audio_ext));
+                let use_direct_http = selected_direct_url.is_some()
+                    && self.media_form.sponsorblock_mode == SponsorBlockMode::Off
+                    && !needs_audio_transcode
+                    && (!self.media_form.audio_only || selected_is_audio_only);
+
                 let req = DownloadRequest {
                     url,
-                    filename: suggested_name,
+                    filename: if use_direct_http {
+                        None
+                    } else {
+                        suggested_name
+                    },
                     save_directory: if self.media_form.save_dir.trim().is_empty() {
                         self.settings.default_download_directory.clone()
                     } else {
                         self.media_form.save_dir.trim().to_string()
                     },
-                    category: Some(if self.media_form.audio_only {
+                    category: Some(if selected_is_audio_only {
                         "Audio".to_string()
                     } else {
                         "Video".to_string()
@@ -3521,14 +3761,16 @@ impl JustDownItApp {
                 let run_task = Task::perform(
                     async move {
                         let mut item = b.engine.enqueue(req).await.map_err(|e| e.to_string())?;
-                        item.protocol = DownloadProtocol::Media;
-                        item.media_format_id = Some(format_directive);
-                        b.download_repo
-                            .upsert(&item)
-                            .await
-                            .map_err(|e| e.to_string())?;
+                        if !use_direct_http {
+                            item.protocol = DownloadProtocol::Media;
+                            item.media_format_id = Some(format_directive);
+                            b.download_repo
+                                .upsert(&item)
+                                .await
+                                .map_err(|e| e.to_string())?;
+                        }
                         b.engine.resume(&item.id).await.map_err(|e| e.to_string())?;
-                        Ok(format!("Media download started: {}", item.filename))
+                        Ok(format!("Download started: {}", item.filename))
                     },
                     Message::ActionDone,
                 );
@@ -5566,12 +5808,20 @@ impl JustDownItApp {
                 let (Some(b), Some(info)) = (self.backend.clone(), self.update_info.clone()) else {
                     return Task::none();
                 };
+                // Strict duplicate-version guard: never re-download when already on latest version!
+                if !info.is_update_available {
+                    self.app_update_ui.status_message =
+                        self.loc.tr("Update_AlreadyLatestBanner").to_string();
+                    self.status_banner = Some(self.app_update_ui.status_message.clone());
+                    return Task::none();
+                }
                 if matches!(
                     self.app_update_ui.stage,
                     UpdateTransferStage::Downloading | UpdateTransferStage::VerifyingSha256
                 ) {
                     return Task::none();
                 }
+                self.update_details_expanded = true;
                 let shared = Arc::new(Mutex::new(UpdateDownloadProgress {
                     stage: UpdateTransferStage::Downloading,
                     downloaded_bytes: 0,
@@ -6128,6 +6378,8 @@ impl JustDownItApp {
                     if (self.mode_slide_pos - target_mode_pos).abs() <= 0.004 {
                         self.mode_slide_pos = target_mode_pos;
                     }
+                    self.update_neon_phase =
+                        (self.update_neon_phase + dt * 3.2) % std::f32::consts::TAU;
                     if self
                         .mode_anim_start
                         .is_some_and(|t| t.elapsed() >= Duration::from_millis(320))
@@ -6323,6 +6575,13 @@ fn is_known_media_platform_or_playlist(raw_url: &str) -> bool {
             | "www.vimeo.com"
             | "soundcloud.com"
             | "www.soundcloud.com"
+            | "bandcamp.com"
+            | "mixcloud.com"
+            | "www.mixcloud.com"
+            | "audiomack.com"
+            | "zingmp3.vn"
+            | "nhaccuatui.com"
+            | "www.nhaccuatui.com"
             | "twitch.tv"
             | "www.twitch.tv"
             | "bilibili.com"
@@ -6330,4 +6589,90 @@ fn is_known_media_platform_or_playlist(raw_url: &str) -> bool {
             | "dailymotion.com"
             | "www.dailymotion.com"
     )
+}
+
+fn load_task_details_preview(
+    final_path: &str,
+    temp_path: &str,
+) -> (
+    Option<iced::widget::image::Handle>,
+    Option<String>,
+    bool,
+    Option<u64>,
+) {
+    let candidate = if std::path::Path::new(final_path).is_file() {
+        std::path::Path::new(final_path)
+    } else if std::path::Path::new(temp_path).is_file() {
+        std::path::Path::new(temp_path)
+    } else {
+        return (None, None, false, None);
+    };
+
+    let disk_bytes = std::fs::metadata(candidate).ok().map(|m| m.len());
+    let ext = candidate
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+
+    // 1. Live Image Preview (up to 25 MB, resized to crisp 420x210 RGBA thumbnail)
+    if matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"
+    ) && disk_bytes.is_some_and(|b| b > 0 && b <= 25 * 1024 * 1024)
+    {
+        if let Ok(raw) = std::fs::read(candidate) {
+            if let Ok(img) = ::image::load_from_memory(&raw) {
+                let thumb = img.thumbnail(420, 210).to_rgba8();
+                let (w, h) = thumb.dimensions();
+                let handle = iced::widget::image::Handle::from_rgba(w, h, thumb.into_raw());
+                return (Some(handle), None, true, disk_bytes);
+            }
+        }
+    }
+
+    // 2. Live Text / Code / Subtitle Preview (first 12 KB UTF-8 safely truncated)
+    if matches!(
+        ext.as_str(),
+        "txt"
+            | "md"
+            | "json"
+            | "xml"
+            | "csv"
+            | "log"
+            | "srt"
+            | "vtt"
+            | "ass"
+            | "rs"
+            | "js"
+            | "ts"
+            | "py"
+            | "html"
+            | "css"
+            | "yml"
+            | "yaml"
+            | "toml"
+            | "ini"
+            | "sh"
+            | "ps1"
+            | "bat"
+    ) && disk_bytes.is_some_and(|b| b > 0)
+    {
+        if let Ok(mut file) = std::fs::File::open(candidate) {
+            use std::io::Read;
+            let mut buf = vec![0u8; 12 * 1024];
+            if let Ok(n) = file.read(&mut buf) {
+                buf.truncate(n);
+                let text_lossy = String::from_utf8_lossy(&buf).into_owned();
+                let preview = if disk_bytes.unwrap_or(0) > (n as u64) {
+                    format!("{text_lossy}\n\n... (preview truncated at 12 KB)")
+                } else {
+                    text_lossy
+                };
+                return (None, Some(preview), true, disk_bytes);
+            }
+        }
+    }
+
+    (None, None, true, disk_bytes)
 }

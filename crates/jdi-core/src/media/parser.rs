@@ -20,6 +20,39 @@ pub struct MediaFormatOption {
     pub dynamic_range: Option<String>,
     pub filesize_bytes: Option<i64>,
     pub display_label: String,
+    /// Optional direct resolved media/audio URL when multiple tracks are scanned on a single page.
+    #[serde(default)]
+    pub direct_url: Option<String>,
+}
+
+impl MediaFormatOption {
+    pub fn is_audio_only(&self) -> bool {
+        let no_video = self.height.is_none_or(|h| h <= 0)
+            && self
+                .vcodec
+                .as_deref()
+                .is_none_or(|v| v.trim().is_empty() || v.eq_ignore_ascii_case("none"));
+        let audio_ext = matches!(
+            self.ext.to_ascii_lowercase().as_str(),
+            "mp3"
+                | "m4a"
+                | "flac"
+                | "wav"
+                | "aac"
+                | "ogg"
+                | "oga"
+                | "opus"
+                | "wma"
+                | "aiff"
+                | "weba"
+        );
+        audio_ext
+            || (no_video
+                && self
+                    .acodec
+                    .as_deref()
+                    .is_some_and(|a| !a.eq_ignore_ascii_case("none")))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -156,6 +189,7 @@ impl YtDlpParser {
                     dynamic_range: hdr,
                     filesize_bytes: filesize,
                     display_label: parts.join(" · "),
+                    direct_url: None,
                 });
             }
         }

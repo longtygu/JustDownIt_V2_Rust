@@ -1141,6 +1141,91 @@ fn build_scanner_args(scanner: &Path, file_path: &Path) -> Vec<String> {
     }
 }
 
+/// Runs an on-demand malware scan on a single downloaded file using Windows Defender
+/// (`MpCmdRun.exe`) on Windows or ClamAV (`clamdscan` / `clamscan`) on Linux/macOS.
+/// Returns `Ok((is_clean, summary))` or `Err(reason)` if no scanner is available or execution fails.
+pub async fn scan_file_on_demand(file_path: &Path) -> std::result::Result<(bool, String), String> {
+    if !file_path.is_file() {
+        return Err("File does not exist on disk.".to_string());
+    }
+    let scanner = {
+        #[cfg(windows)]
+        {
+            [
+                PathBuf::from(r"C:\Program Files\Windows Defender\MpCmdRun.exe"),
+                PathBuf::from(r"C:\Program Files (x86)\Windows Defender\MpCmdRun.exe"),
+            ]
+            .into_iter()
+            .find(|p| p.is_file())
+        }
+        #[cfg(not(windows))]
+        {
+            find_on_path(&["clamdscan", "clamscan"])
+        }
+    };
+    let Some(scanner_path) = scanner else {
+        return Err(
+            "No local malware scanner found (Windows Defender MpCmdRun.exe or ClamAV).".to_string(),
+        );
+    };
+
+    let scanner_name = scanner_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("scanner")
+        .to_string();
+    let args = build_scanner_args(&scanner_path, file_path);
+
+    let mut cmd = tokio::process::Command::new(&scanner_path);
+    cmd.args(&args);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let output = tokio::time::timeout(std::time::Duration::from_secs(120), cmd.output())
+        .await
+        .map_err(|_| format!("{scanner_name} timed out after 120s."))?
+        .map_err(|e| format!("Failed to launch {scanner_name}: {e}"))?;
+
+    let code = output.status.code().unwrap_or(-1);
+    // Windows Defender MpCmdRun.exe uses exit code 2 for threat detected (1 = runtime/CLI error).
+    // ClamAV (clamdscan / clamscan) uses exit code 1 for threat detected (2 = runtime/daemon error).
+    let threat_code = if scanner_name.to_ascii_lowercase().contains("mpcmdrun") {
+        2
+    } else {
+        1
+    };
+    if code == 0 {
+        Ok((true, format!("Clean — 0 threats ({scanner_name})")))
+    } else if code == threat_code {
+        let detail = String::from_utf8_lossy(&output.stdout);
+        let snippet = detail
+            .lines()
+            .find(|l| {
+                let lo = l.to_ascii_lowercase();
+                lo.contains("threat") || lo.contains("found") || lo.contains("infected")
+            })
+            .map(str::trim)
+            .unwrap_or("Potential threat detected");
+        Ok((
+            false,
+            format!("THREAT ({scanner_name}, code {code}): {snippet}"),
+        ))
+    } else {
+        let err_out = String::from_utf8_lossy(&output.stderr);
+        let std_out = String::from_utf8_lossy(&output.stdout);
+        let detail = err_out
+            .lines()
+            .chain(std_out.lines())
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("scanner runtime error");
+        Err(format!("{scanner_name} error (code {code}): {detail}"))
+    }
+}
+
 fn find_on_path(names: &[&str]) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
