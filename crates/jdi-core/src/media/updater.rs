@@ -249,12 +249,10 @@ impl ManagedToolId {
     pub const fn supports_direct_download(self, target: TargetOs) -> bool {
         matches!(
             (self, target),
-            (Self::YtDlp | Self::Deno | Self::CurlImpersonate, _)
-                | (
-                    Self::Ffmpeg | Self::Ffprobe,
-                    TargetOs::WindowsX64 | TargetOs::MacOsArm64 | TargetOs::MacOsX64,
-                )
-                | (Self::Aria2c, TargetOs::WindowsX64)
+            (
+                Self::YtDlp | Self::Ffmpeg | Self::Ffprobe | Self::Deno | Self::CurlImpersonate,
+                _,
+            ) | (Self::Aria2c, TargetOs::WindowsX64)
         )
     }
 }
@@ -297,10 +295,24 @@ pub struct MediaToolUpdaterService {
     yt_dlp_base_override: Option<String>,
 }
 
+const MAX_SUMS_TEXT_BYTES: usize = 2 * 1024 * 1024; // 2 MiB
+const MAX_TOOL_DOWNLOAD_BYTES: u64 = 350 * 1024 * 1024; // 350 MiB
+const MAX_TOOL_BINARY_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB
+
 impl MediaToolUpdaterService {
     pub fn new(bin_dir: PathBuf) -> Self {
+        let https_only = reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 10 {
+                attempt.error("too many redirects")
+            } else if attempt.url().scheme() != "https" {
+                attempt.error("HTTPS downgrade redirect blocked")
+            } else {
+                attempt.follow()
+            }
+        });
         let client = reqwest::Client::builder()
-            .user_agent("JustDownIt/1.0.0")
+            .user_agent("JustDownIt/1.0.3")
+            .redirect(https_only)
             .connect_timeout(Duration::from_secs(15))
             .read_timeout(Duration::from_secs(30))
             .build()
@@ -313,8 +325,18 @@ impl MediaToolUpdaterService {
     }
 
     pub fn with_yt_dlp_base_override(bin_dir: PathBuf, base_url: String) -> Self {
+        let trimmed = base_url.trim_end_matches('/').to_string();
         let mut svc = Self::new(bin_dir);
-        svc.yt_dlp_base_override = Some(base_url.trim_end_matches('/').to_string());
+        if trimmed.starts_with("http://") {
+            svc.client = reqwest::Client::builder()
+                .user_agent("JustDownIt/1.0.3")
+                .redirect(reqwest::redirect::Policy::limited(5))
+                .connect_timeout(Duration::from_secs(15))
+                .read_timeout(Duration::from_secs(30))
+                .build()
+                .expect("reqwest test client");
+        }
+        svc.yt_dlp_base_override = Some(trimmed);
         svc
     }
 
@@ -395,10 +417,29 @@ impl MediaToolUpdaterService {
                 sums_resp.status()
             )));
         }
-        let sums_text = sums_resp.text().await.map_err(|e| CoreError::Http {
-            status: None,
-            message: e.to_string(),
-        })?;
+        if sums_resp
+            .content_length()
+            .is_some_and(|n| n > MAX_SUMS_TEXT_BYTES as u64)
+        {
+            return Err(CoreError::Security(
+                "SHA2-256SUMS response exceeds 2 MiB safety cap".into(),
+            ));
+        }
+        let mut sums_buf = Vec::new();
+        let mut sums_stream = sums_resp.bytes_stream();
+        while let Some(chunk) = sums_stream.next().await {
+            let data = chunk.map_err(|e| CoreError::Http {
+                status: None,
+                message: e.to_string(),
+            })?;
+            if sums_buf.len().saturating_add(data.len()) > MAX_SUMS_TEXT_BYTES {
+                return Err(CoreError::Security(
+                    "SHA2-256SUMS response exceeds 2 MiB safety cap".into(),
+                ));
+            }
+            sums_buf.extend_from_slice(&data);
+        }
+        let sums_text = String::from_utf8_lossy(&sums_buf).into_owned();
         let table = parse_sha256_sums(&sums_text);
         let expected_sha = table.get(feed.yt_dlp_asset_name).ok_or_else(|| {
             CoreError::Security(format!(
@@ -473,64 +514,31 @@ impl MediaToolUpdaterService {
         Ok(dest)
     }
 
+    pub fn find_binary_anywhere(
+        &self,
+        id: ManagedToolId,
+        install_dir: Option<&Path>,
+    ) -> Option<PathBuf> {
+        let bin_name = id.binary_filename(TargetOs::current());
+        let managed = self.bin_dir.join(bin_name);
+        if managed.is_file() {
+            return Some(managed);
+        }
+        if let Some(idir) = install_dir {
+            let sub = idir.join("bin").join(bin_name);
+            if sub.is_file() {
+                return Some(sub);
+            }
+            let root = idir.join(bin_name);
+            if root.is_file() {
+                return Some(root);
+            }
+        }
+        find_binary_in_path(bin_name)
+    }
+
     pub async fn update_ffmpeg(&self) -> Result<PathBuf> {
-        let feed = resolve_tool_download_urls(TargetOs::current());
-        let url = feed
-            .ffmpeg_url
-            .ok_or_else(|| CoreError::Platform("no FFmpeg feed configured for this OS".into()))?;
-        let parsed = Url::parse(url)
-            .map_err(|e| CoreError::InvalidArgument(format!("invalid FFmpeg URL: {e}")))?;
-        if parsed.scheme() != "https" {
-            return Err(CoreError::Security(
-                "FFmpeg download URL must use HTTPS".into(),
-            ));
-        }
-
-        tokio::fs::create_dir_all(&self.bin_dir).await?;
-        let archive_tmp = self
-            .bin_dir
-            .join(format!("ffmpeg_pkg_{}.tmp", uuid::Uuid::new_v4().simple()));
-        if let Err(e) = self.stream_to_file(url, &archive_tmp).await {
-            let _ = tokio::fs::remove_file(&archive_tmp).await;
-            return Err(e);
-        }
-
-        let dest = self.bin_dir.join(feed.ffmpeg_filename);
-        let temp_bin = self.bin_dir.join(format!(
-            "{}.{}.tmp",
-            feed.ffmpeg_filename,
-            uuid::Uuid::new_v4().simple()
-        ));
-
-        let extract_res = if url.ends_with(".zip") {
-            let arch = archive_tmp.clone();
-            let out = temp_bin.clone();
-            let target_name = feed.ffmpeg_filename.to_string();
-            tokio::task::spawn_blocking(move || {
-                extract_single_zip_binary(&arch, &target_name, &out)
-            })
-            .await
-            .map_err(|e| CoreError::Internal(format!("ffmpeg extract join error: {e}")))?
-        } else {
-            Err(CoreError::Platform(
-                "non-ZIP FFmpeg archive requires external tar/xz extraction or system package manager"
-                    .into(),
-            ))
-        };
-
-        let _ = tokio::fs::remove_file(&archive_tmp).await;
-        if let Err(e) = extract_res {
-            let _ = tokio::fs::remove_file(&temp_bin).await;
-            return Err(e);
-        }
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&temp_bin, std::fs::Permissions::from_mode(0o755));
-        }
-        replace_file_safely(&temp_bin, &dest).await?;
-        Ok(dest)
+        self.update_ffmpeg_suite_internal(false, None, None).await
     }
 
     async fn stream_to_file_with_progress(
@@ -566,6 +574,12 @@ impl MediaToolUpdaterService {
         }
 
         let total_bytes = resp.content_length().unwrap_or(0);
+        if total_bytes > MAX_TOOL_DOWNLOAD_BYTES {
+            return Err(CoreError::Security(format!(
+                "tool archive exceeds {} MiB safety cap",
+                MAX_TOOL_DOWNLOAD_BYTES / (1024 * 1024)
+            )));
+        }
         let mut downloaded_bytes: u64 = 0;
         let mut last_tick = Instant::now();
         let mut last_bytes: u64 = 0;
@@ -591,8 +605,14 @@ impl MediaToolUpdaterService {
                 status: None,
                 message: e.to_string(),
             })?;
+            downloaded_bytes = downloaded_bytes.saturating_add(data.len() as u64);
+            if downloaded_bytes > MAX_TOOL_DOWNLOAD_BYTES {
+                return Err(CoreError::Security(format!(
+                    "tool download exceeded {} MiB safety cap",
+                    MAX_TOOL_DOWNLOAD_BYTES / (1024 * 1024)
+                )));
+            }
             file.write_all(&data).await?;
-            downloaded_bytes += data.len() as u64;
 
             let elapsed = last_tick.elapsed().as_secs_f64();
             if elapsed >= 0.12 {
@@ -627,11 +647,6 @@ impl MediaToolUpdaterService {
             "Download complete",
         );
         Ok(())
-    }
-
-    async fn stream_to_file(&self, url: &str, dest: &Path) -> Result<()> {
-        self.stream_to_file_with_progress(url, dest, ManagedToolId::YtDlp, &None, None)
-            .await
     }
 
     pub async fn uninstall_yt_dlp(&self) -> Result<()> {
@@ -1006,10 +1021,65 @@ impl MediaToolUpdaterService {
             })
             .await
             .map_err(|e| CoreError::Internal(format!("ffmpeg extract join error: {e}")))?
+        } else if url.ends_with(".tar.xz") {
+            let arch = archive_tmp.clone();
+            let out_ff = tmp_ffmpeg.clone();
+            let out_fp = tmp_ffprobe.clone();
+            let staging = self
+                .bin_dir
+                .join(format!("ffmpeg_stage_{}", uuid::Uuid::new_v4().simple()));
+            let name_ff = ffmpeg_name.to_string();
+            let name_fp = ffprobe_name.to_string();
+            let stage_c = staging.clone();
+            let res = tokio::task::spawn_blocking(move || -> Result<bool> {
+                std::fs::create_dir_all(&stage_c)?;
+                let status = std::process::Command::new("tar")
+                    .args(["--no-same-owner", "--no-same-permissions", "-xJf"])
+                    .arg(&arch)
+                    .arg("-C")
+                    .arg(&stage_c)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map_err(|e| {
+                        CoreError::Platform(format!(
+                            "tar/xz unavailable to extract Linux FFmpeg archive: {e}"
+                        ))
+                    })?;
+                if !status.success() {
+                    return Err(CoreError::Platform(format!(
+                        "tar -xJf failed with exit code {:?}",
+                        status.code()
+                    )));
+                }
+                let canon_stage = std::fs::canonicalize(&stage_c)?;
+                let found_ff = find_file_recursive(&stage_c, &name_ff).ok_or_else(|| {
+                    CoreError::NotFound(format!("'{name_ff}' not found inside tar.xz archive"))
+                })?;
+                if !std::fs::canonicalize(&found_ff)?.starts_with(&canon_stage) {
+                    return Err(CoreError::Security(
+                        "extracted ffmpeg binary escaped staging directory".into(),
+                    ));
+                }
+                std::fs::copy(&found_ff, &out_ff)?;
+                let has_probe = if let Some(found_fp) = find_file_recursive(&stage_c, &name_fp) {
+                    std::fs::canonicalize(&found_fp)
+                        .ok()
+                        .is_some_and(|p| p.starts_with(&canon_stage))
+                        && std::fs::copy(&found_fp, &out_fp).is_ok()
+                } else {
+                    false
+                };
+                Ok(has_probe)
+            })
+            .await
+            .map_err(|e| CoreError::Internal(format!("ffmpeg tar.xz extract join error: {e}")))?;
+            let _ = tokio::fs::remove_dir_all(&staging).await;
+            res
         } else {
             Err(CoreError::Platform(
-                "non-ZIP FFmpeg archive requires external tar/xz extraction or system package manager"
-                    .into(),
+                "unsupported FFmpeg archive format for this OS".into(),
             ))
         };
 
@@ -1406,7 +1476,15 @@ fn extract_tar_gz_curl_binary(archive_path: &Path, out_path: &Path, is_win: bool
             .unwrap_or_default();
         if preferred.iter().any(|p| leaf.eq_ignore_ascii_case(p)) {
             let mut out = std::fs::File::create(out_path)?;
-            std::io::copy(&mut entry, &mut out)?;
+            let mut limited = std::io::Read::take(&mut entry, MAX_TOOL_BINARY_BYTES + 1);
+            let copied = std::io::copy(&mut limited, &mut out)?;
+            if copied > MAX_TOOL_BINARY_BYTES {
+                drop(out);
+                let _ = std::fs::remove_file(out_path);
+                return Err(CoreError::Security(
+                    "extracted curl-impersonate binary exceeds 256 MiB safety cap".into(),
+                ));
+            }
             return Ok(());
         }
     }
@@ -1455,6 +1533,32 @@ async fn replace_file_safely(temp: &Path, dest: &Path) -> Result<()> {
     }
 }
 
+fn find_file_recursive(root: &Path, filename: &str) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(root).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_file() {
+            if p.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(filename))
+            {
+                return Some(p);
+            }
+        } else if meta.is_dir() {
+            if let Some(found) = find_file_recursive(&p, filename) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
 fn extract_single_zip_binary(archive: &Path, target_filename: &str, out_path: &Path) -> Result<()> {
     let f = std::fs::File::open(archive)?;
     let mut zip = zip::ZipArchive::new(f)
@@ -1472,7 +1576,15 @@ fn extract_single_zip_binary(archive: &Path, target_filename: &str, out_path: &P
             .unwrap_or_default();
         if leaf.eq_ignore_ascii_case(target_filename) {
             let mut out = std::fs::File::create(out_path)?;
-            std::io::copy(&mut entry, &mut out)?;
+            let mut limited = std::io::Read::take(&mut entry, MAX_TOOL_BINARY_BYTES + 1);
+            let copied = std::io::copy(&mut limited, &mut out)?;
+            if copied > MAX_TOOL_BINARY_BYTES {
+                drop(out);
+                let _ = std::fs::remove_file(out_path);
+                return Err(CoreError::Security(format!(
+                    "extracted '{target_filename}' binary exceeds 256 MiB safety cap"
+                )));
+            }
             return Ok(());
         }
     }

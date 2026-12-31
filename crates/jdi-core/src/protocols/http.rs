@@ -1,21 +1,27 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
+use parking_lot::RwLock;
+use rand::Rng;
 use reqwest::header::{self, HeaderMap, HeaderValue};
 use reqwest::Method;
-use tokio::sync::Notify;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::task::JoinSet;
 use url::Url;
 
 use crate::engine::bandwidth::TokenBucketBandwidthLimiter;
-use crate::engine::segment_coordinator::{SegmentCoordinator, MIN_STEAL_THRESHOLD};
+use crate::engine::segment_coordinator::SegmentCoordinator;
+use crate::engine::speed_tracker::SpeedTracker;
 use crate::engine::zero_merge_writer::ZeroMergeFileWriter;
 use crate::models::{ProbeResult, ProxyConfig, ProxyType};
 use crate::protocols::host_cap_tracker::HostCapTracker;
-use crate::protocols::mirror_pool::{build_headers_for_url, MirrorPool};
+use crate::protocols::host_resolvers::HostResolverService;
+use crate::protocols::mirror_pool::{
+    build_headers_for_url, is_same_google_drive_family, same_origin, MirrorPool,
+};
 use crate::protocols::multi_ip_dns::MultiIpDnsResolver;
 use crate::text::{parse_content_disposition_filename, sanitize_filename};
 use crate::{CoreError, Result};
@@ -24,7 +30,9 @@ pub const OVERLAP_VERIFY_BYTES: i64 = 64;
 const MAX_REDIRECTS: usize = 10;
 const PROBE_HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 const PROBE_RANGE_TIMEOUT: Duration = Duration::from_secs(15);
-const MAX_RATE_LIMIT_RETRIES: u32 = 8;
+const MAX_RATE_LIMIT_RETRIES: u32 = 10;
+const MAX_AUTO_URL_REFRESHES: u32 = 3;
+const AUTO_REFRESH_COOLDOWN: Duration = Duration::from_secs(15);
 
 /// Metadata returned after a completed single-stream HTTP download.
 #[derive(Debug, Clone)]
@@ -34,6 +42,273 @@ pub struct SingleStreamOutcome {
     pub suggested_filename: Option<String>,
     pub mime_type: Option<String>,
     pub final_url: String,
+}
+
+/// Shared mutable download source supporting both manual `refresh_url` updates mid-transfer
+/// and automatic self-healing when redirected/resolved CDN signed URLs expire (`401/403/410`).
+pub struct LiveSource {
+    state: RwLock<LiveSourceState>,
+    refresh_mutex: AsyncMutex<()>,
+}
+
+struct LiveSourceState {
+    original_url: String,
+    current_url: String,
+    credential_origin: Url,
+    headers: HashMap<String, String>,
+    cookies: Option<String>,
+    expected_total_bytes: i64,
+    expected_etag: Option<String>,
+    expected_last_modified: Option<String>,
+    auto_refresh_count: u32,
+    last_refresh_at: Option<Instant>,
+}
+
+#[derive(Clone)]
+pub struct LiveSourceSnapshot {
+    pub credential_origin: Url,
+    pub current_url: String,
+    pub headers: HashMap<String, String>,
+    pub cookies: Option<String>,
+    pub expected_total_bytes: i64,
+    pub expected_etag: Option<String>,
+    pub expected_last_modified: Option<String>,
+}
+
+impl LiveSource {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        original_url: String,
+        current_url: String,
+        headers: HashMap<String, String>,
+        cookies: Option<String>,
+        expected_total_bytes: i64,
+        expected_etag: Option<String>,
+        expected_last_modified: Option<String>,
+    ) -> Result<Self> {
+        let credential_origin = Url::parse(&current_url)
+            .or_else(|_| Url::parse(&original_url))
+            .map_err(|e| CoreError::InvalidArgument(format!("invalid URL: {e}")))?;
+
+        Ok(Self {
+            state: RwLock::new(LiveSourceState {
+                original_url,
+                current_url,
+                credential_origin,
+                headers,
+                cookies,
+                expected_total_bytes,
+                expected_etag,
+                expected_last_modified,
+                auto_refresh_count: 0,
+                last_refresh_at: None,
+            }),
+            refresh_mutex: AsyncMutex::new(()),
+        })
+    }
+
+    pub fn snapshot(&self) -> LiveSourceSnapshot {
+        let st = self.state.read();
+        LiveSourceSnapshot {
+            credential_origin: st.credential_origin.clone(),
+            current_url: st.current_url.clone(),
+            headers: st.headers.clone(),
+            cookies: st.cookies.clone(),
+            expected_total_bytes: st.expected_total_bytes,
+            expected_etag: st.expected_etag.clone(),
+            expected_last_modified: st.expected_last_modified.clone(),
+        }
+    }
+
+    pub fn current_host(&self) -> String {
+        let st = self.state.read();
+        Url::parse(&st.current_url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+            .unwrap_or_default()
+    }
+
+    pub fn update_external(
+        &self,
+        new_url: String,
+        new_headers: Option<HashMap<String, String>>,
+        new_cookies: Option<String>,
+    ) {
+        let mut st = self.state.write();
+        if let Ok(parsed) = Url::parse(&new_url) {
+            st.credential_origin = parsed;
+        }
+        st.current_url = new_url;
+        if let Some(h) = new_headers {
+            st.headers = h;
+        }
+        if let Some(c) = new_cookies {
+            st.cookies = Some(c);
+        }
+        st.last_refresh_at = Some(Instant::now());
+    }
+
+    /// Attempts to re-resolve a fresh signed CDN URL from `original_url` when all active workers
+    /// encounter HTTP `401/403/410` mid-download. Returns `true` if the live URL was refreshed
+    /// (or just refreshed by a sibling worker within the last 5 seconds).
+    pub async fn try_self_heal_expired_url(
+        &self,
+        handler: &HttpProtocolHandler,
+        enable_host_resolvers: bool,
+    ) -> bool {
+        let _guard = self.refresh_mutex.lock().await;
+
+        let (orig_url, cur_url, headers, cookies, expected_total, expected_etag) = {
+            let st = self.state.read();
+            if let Some(last) = st.last_refresh_at {
+                if last.elapsed() < Duration::from_secs(5) {
+                    return true;
+                }
+                if last.elapsed() < AUTO_REFRESH_COOLDOWN {
+                    return false;
+                }
+            }
+            if st.auto_refresh_count >= MAX_AUTO_URL_REFRESHES {
+                return false;
+            }
+            let can_resolve_host =
+                enable_host_resolvers && HostResolverService::can_resolve(&st.original_url);
+            if st.original_url == st.current_url && !can_resolve_host {
+                // Static non-redirecting URL (e.g. direct /expired.bin): fail deterministically
+                // so user/caller can supply a refreshed URL.
+                return false;
+            }
+            (
+                st.original_url.clone(),
+                st.current_url.clone(),
+                st.headers.clone(),
+                st.cookies.clone(),
+                st.expected_total_bytes,
+                st.expected_etag.clone(),
+            )
+        };
+
+        let mut candidate_url = orig_url.clone();
+        let mut candidate_headers = headers.clone();
+        let mut candidate_cookies = cookies.clone();
+
+        if enable_host_resolvers && HostResolverService::can_resolve(&orig_url) {
+            if let Some(resolved) = HostResolverService::resolve_detailed(
+                handler.client(),
+                &orig_url,
+                &candidate_headers,
+                candidate_cookies.as_deref(),
+            )
+            .await
+            {
+                candidate_url = resolved.resolved_url;
+                for (k, v) in resolved.additional_headers {
+                    candidate_headers.insert(k, v);
+                }
+                if resolved.cookies.is_some() {
+                    candidate_cookies = resolved.cookies;
+                }
+            }
+        }
+
+        let Ok(probe) = handler
+            .probe(
+                &candidate_url,
+                &candidate_headers,
+                candidate_cookies.as_deref(),
+            )
+            .await
+        else {
+            return false;
+        };
+
+        if probe.final_url == cur_url {
+            return false;
+        }
+        if let Some(probed_total) = probe.total_bytes {
+            if expected_total > 0 && probed_total != expected_total {
+                return false;
+            }
+        }
+        if let (Some(stored_e), Some(probed_e)) = (expected_etag.as_deref(), probe.etag.as_deref())
+        {
+            if !stored_e.starts_with("W/") && !probed_e.starts_with("W/") && stored_e != probed_e {
+                return false;
+            }
+        }
+
+        let mut st = self.state.write();
+        if let (Ok(orig_u), Ok(final_u)) =
+            (Url::parse(&candidate_url), Url::parse(&probe.final_url))
+        {
+            if !same_origin(&orig_u, &final_u) && !is_same_google_drive_family(&orig_u, &final_u) {
+                candidate_headers.retain(|k, _| {
+                    !matches!(
+                        k.to_ascii_lowercase().as_str(),
+                        "authorization" | "cookie" | "referer"
+                    )
+                });
+                candidate_cookies = None;
+            }
+            st.credential_origin = final_u;
+        }
+        st.current_url = probe.final_url.clone();
+        st.headers = candidate_headers;
+        st.cookies = candidate_cookies;
+        st.auto_refresh_count += 1;
+        st.last_refresh_at = Some(Instant::now());
+
+        crate::ActivityLog::record(
+            "INFO",
+            "HTTP",
+            &format!(
+                "Self-healed expired CDN URL (refresh #{}/{}): {}",
+                st.auto_refresh_count, MAX_AUTO_URL_REFRESHES, probe.final_url
+            ),
+        );
+        true
+    }
+}
+
+/// Full configuration bundle for `HttpProtocolHandler::execute_segmented`.
+pub struct SegmentedDownloadParams {
+    pub download_id: String,
+    pub live_source: Arc<LiveSource>,
+    pub mirrors: Option<Arc<MirrorPool>>,
+    pub dynamic_max_conns: Arc<AtomicUsize>,
+    pub initial_workers: usize,
+    pub max_retries: u32,
+    pub base_retry_delay_ms: u64,
+    pub read_stall_timeout: Duration,
+    pub auto_reconnect: bool,
+    pub heavy_marathon_mode: bool,
+    pub enable_host_resolvers: bool,
+    pub enable_overlap_verify: bool,
+    pub coordinator: Arc<SegmentCoordinator>,
+    pub writer: Arc<ZeroMergeFileWriter>,
+    pub limiter: Arc<TokenBucketBandwidthLimiter>,
+    pub speed_tracker: Arc<SpeedTracker>,
+    pub cancel_flag: Arc<AtomicBool>,
+}
+
+struct HealthyStreamGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl HealthyStreamGuard {
+    fn enter(counter: &Arc<AtomicUsize>, proven: &Arc<AtomicBool>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        proven.store(true, Ordering::Release);
+        Self {
+            counter: Arc::clone(counter),
+        }
+    }
+}
+
+impl Drop for HealthyStreamGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Detects one-shot / live on-the-fly relay hosts (e.g. Send Anywhere dynamic ZIP transfers and
@@ -59,6 +334,100 @@ pub fn is_one_shot_or_live_relay_host(uri: &Url) -> bool {
         return true;
     }
     path.contains("/web/v1/key/")
+}
+
+/// Returns true if a filename is generic or lacks an extension (matching V1 `IsGenericOrExtensionlessName`).
+pub fn is_generic_or_extensionless_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let leaf = std::path::Path::new(trimmed)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(trimmed);
+    let Some((stem, ext)) = leaf.rsplit_once('.') else {
+        return true;
+    };
+    if stem.is_empty() || ext.is_empty() {
+        return true;
+    }
+    matches!(
+        stem.to_ascii_lowercase().as_str(),
+        "download"
+            | "file"
+            | "get"
+            | "uc"
+            | "index"
+            | "media"
+            | "videoplayback"
+            | "stream"
+            | "attachment"
+            | "blob"
+            | "untitled"
+            | "object"
+            | "watch"
+    )
+}
+
+/// Maps common HTTP `Content-Type` values to canonical file extensions (V1 parity).
+pub fn extension_for_mime_type(mime_type: &str) -> Option<&'static str> {
+    let normalized = mime_type
+        .split(';')
+        .next()
+        .unwrap_or(mime_type)
+        .trim()
+        .to_ascii_lowercase();
+    match normalized.as_str() {
+        "video/mp4" => Some(".mp4"),
+        "video/x-matroska" => Some(".mkv"),
+        "video/webm" => Some(".webm"),
+        "video/quicktime" => Some(".mov"),
+        "video/x-msvideo" => Some(".avi"),
+        "video/x-flv" => Some(".flv"),
+        "video/mpeg" => Some(".mpeg"),
+        "audio/mpeg" => Some(".mp3"),
+        "audio/mp4" | "audio/x-m4a" => Some(".m4a"),
+        "audio/flac" => Some(".flac"),
+        "audio/wav" | "audio/x-wav" => Some(".wav"),
+        "audio/ogg" => Some(".ogg"),
+        "audio/webm" => Some(".weba"),
+        "application/pdf" => Some(".pdf"),
+        "application/zip" | "application/x-zip-compressed" => Some(".zip"),
+        "application/x-7z-compressed" => Some(".7z"),
+        "application/vnd.rar" | "application/x-rar-compressed" => Some(".rar"),
+        "application/gzip" | "application/x-gzip" => Some(".gz"),
+        "application/x-tar" => Some(".tar"),
+        "application/x-iso9660-image" => Some(".iso"),
+        "application/x-msdownload" | "application/vnd.microsoft.portable-executable" => {
+            Some(".exe")
+        }
+        "application/x-msi" => Some(".msi"),
+        "application/vnd.android.package-archive" => Some(".apk"),
+        "application/x-bittorrent" => Some(".torrent"),
+        "application/json" => Some(".json"),
+        "text/plain" => Some(".txt"),
+        "text/csv" => Some(".csv"),
+        "image/png" => Some(".png"),
+        "image/jpeg" => Some(".jpg"),
+        "image/webp" => Some(".webp"),
+        "image/gif" => Some(".gif"),
+        _ => None,
+    }
+}
+
+pub fn ensure_extension_from_mime_type(filename: &str, mime_type: Option<&str>) -> String {
+    let sanitized = sanitize_filename(filename);
+    let Some(mapped) = mime_type.and_then(extension_for_mime_type) else {
+        return sanitized;
+    };
+    if !sanitized.contains('.') {
+        return format!("{sanitized}{mapped}");
+    }
+    if sanitized.eq_ignore_ascii_case("download.bin") && !mapped.eq_ignore_ascii_case(".bin") {
+        return format!("download{mapped}");
+    }
+    sanitized
 }
 
 /// Extracts only core Google session auth cookies for fallback retries when a bloated browser
@@ -209,7 +578,8 @@ impl HttpProtocolHandler {
     ) -> Result<(Url, reqwest::Response)> {
         let origin = Url::parse(initial_url)
             .map_err(|e| CoreError::InvalidArgument(format!("invalid URL: {e}")))?;
-        self.send_with_origin(
+        self.send_with_client(
+            &self.client,
             method,
             &origin,
             initial_url,
@@ -220,30 +590,6 @@ impl HttpProtocolHandler {
         .await
     }
 
-    async fn send_with_origin(
-        &self,
-        method: Method,
-        credential_origin: &Url,
-        initial_url: &str,
-        base_headers: &HashMap<String, String>,
-        cookies: Option<&str>,
-        extra_headers: &[(header::HeaderName, HeaderValue)],
-    ) -> Result<(Url, reqwest::Response)> {
-        self.send_with_client(
-            &self.client,
-            method,
-            credential_origin,
-            initial_url,
-            base_headers,
-            cookies,
-            extra_headers,
-        )
-        .await
-    }
-
-    /// Sends a segmented range request over the dedicated HTTP/1.1 multi-socket pool so each
-    /// worker gets its own TCP connection & congestion window; falls back to the ALPN H2/H1
-    /// client if a rare origin rejects HTTP/1.1 at the transport layer.
     #[allow(clippy::too_many_arguments)]
     async fn send_segment_request(
         &self,
@@ -295,6 +641,23 @@ impl HttpProtocolHandler {
     ) -> Result<(Url, reqwest::Response)> {
         let mut current = Url::parse(initial_url)
             .map_err(|e| CoreError::InvalidArgument(format!("invalid URL: {e}")))?;
+        if !matches!(current.scheme(), "http" | "https") {
+            return Err(CoreError::Security(format!(
+                "unsupported HTTP scheme '{}'",
+                current.scheme()
+            )));
+        }
+        if let Some(host) = current.host_str() {
+            let clean = host.trim_matches(['[', ']']);
+            if let Ok(ip) = clean.parse::<std::net::IpAddr>() {
+                if crate::protocols::debrid::is_blocked_always_ip(ip) {
+                    return Err(CoreError::Security(
+                        "link-local, metadata, or unspecified IP address blocked".into(),
+                    ));
+                }
+            }
+        }
+        let started_public = crate::protocols::debrid::is_safe_public_http_url(current.as_str());
 
         for _ in 0..=MAX_REDIRECTS {
             let mut h: HeaderMap =
@@ -319,10 +682,40 @@ impl HttpProtocolHandler {
                     .get(header::LOCATION)
                     .and_then(|v| v.to_str().ok())
                 {
-                    current = current.join(loc).map_err(|e| CoreError::Http {
+                    let next = current.join(loc).map_err(|e| CoreError::Http {
                         status: Some(resp.status().as_u16()),
                         message: format!("invalid redirect location '{loc}': {e}"),
                     })?;
+                    if !matches!(next.scheme(), "http" | "https") {
+                        return Err(CoreError::Security(
+                            "redirect to non-HTTP(S) scheme blocked".into(),
+                        ));
+                    }
+                    if let Some(host) = next.host_str() {
+                        let clean = host.trim_matches(['[', ']']);
+                        let lower = clean.to_ascii_lowercase();
+                        if lower == "metadata.google.internal" || lower == "instance-data" {
+                            return Err(CoreError::Security(
+                                "redirect to internal metadata host blocked".into(),
+                            ));
+                        }
+                        if let Ok(ip) = clean.parse::<std::net::IpAddr>() {
+                            if crate::protocols::debrid::is_blocked_always_ip(ip) {
+                                return Err(CoreError::Security(
+                                    "redirect to link-local/metadata/unspecified address blocked"
+                                        .into(),
+                                ));
+                            }
+                        }
+                    }
+                    if started_public
+                        && !crate::protocols::debrid::is_safe_public_http_url_async(&next).await
+                    {
+                        return Err(CoreError::Security(
+                            "redirect from public URL to private/loopback address blocked".into(),
+                        ));
+                    }
+                    current = next;
                     continue;
                 }
             }
@@ -345,8 +738,6 @@ impl HttpProtocolHandler {
         let parsed =
             Url::parse(url).map_err(|e| CoreError::InvalidArgument(format!("invalid URL: {e}")))?;
 
-        // One-shot / live on-the-fly relay hosts invalidate single-use tokens on extra probes:
-        // skip HEAD + Range probes and fall directly into a single GET stream.
         if is_one_shot_or_live_relay_host(&parsed) {
             let suggested = parsed
                 .path_segments()
@@ -364,8 +755,6 @@ impl HttpProtocolHandler {
             });
         }
 
-        // Close probe connections immediately so strict limit_conn hosts do not count
-        // the probe socket against the parallel download worker slots.
         let head_extra = [(header::CONNECTION, HeaderValue::from_static("close"))];
         let mut head_probe: Option<ProbeResult> = None;
         if let Ok(Ok((final_url, resp))) = tokio::time::timeout(
@@ -377,8 +766,14 @@ impl HttpProtocolHandler {
             if resp.status().is_success() {
                 let mut probe = parse_probe_headers(&final_url, resp.headers(), false);
                 let has_cd = resp.headers().contains_key(header::CONTENT_DISPOSITION);
-                // Many CDNs (including Google Drive) omit Content-Disposition on HEAD and only emit it on GET.
-                if !has_cd && probe.suggested_filename.is_none() {
+                let needs_name_hint = !has_cd
+                    && probe
+                        .suggested_filename
+                        .as_deref()
+                        .is_none_or(is_generic_or_extensionless_name);
+
+                // Many CDNs (including Google Drive) omit Content-Disposition on HEAD and emit it on GET.
+                if needs_name_hint {
                     let hint_extra = [
                         (header::RANGE, HeaderValue::from_static("bytes=0-0")),
                         (header::CONNECTION, HeaderValue::from_static("close")),
@@ -401,8 +796,12 @@ impl HttpProtocolHandler {
                                 rresp.headers(),
                                 rresp.status() == reqwest::StatusCode::PARTIAL_CONTENT,
                             );
-                            if rp.suggested_filename.is_some() {
-                                probe.suggested_filename = rp.suggested_filename;
+                            if let Some(rn) = rp.suggested_filename {
+                                if !is_generic_or_extensionless_name(&rn)
+                                    || rresp.headers().contains_key(header::CONTENT_DISPOSITION)
+                                {
+                                    probe.suggested_filename = Some(rn);
+                                }
                             }
                             if rp.mime_type.is_some() {
                                 probe.mime_type = rp.mime_type;
@@ -439,8 +838,6 @@ impl HttpProtocolHandler {
                     if let Some(fallback) = head_probe {
                         return Ok(fallback);
                     }
-                    // Strict CDNs (Google Drive Takeout, signed relays, anti-range proxies) often reject
-                    // `Range: bytes=0-0` with HTTP 400/405/416/501 while accepting a normal GET stream.
                     let code = resp.status().as_u16();
                     if matches!(code, 400 | 405 | 416 | 501) {
                         return Ok(ProbeResult {
@@ -482,22 +879,19 @@ impl HttpProtocolHandler {
                 }
                 Err(e)
             }
-            Err(_) => {
-                // Range probe timed out (common on live relays / streaming proxies) -> fall back to single stream.
-                Ok(head_probe.unwrap_or(ProbeResult {
-                    total_bytes: None,
-                    supports_ranges: false,
-                    suggested_filename: parsed
-                        .path_segments()
-                        .and_then(|mut s| s.rfind(|seg| !seg.is_empty()))
-                        .map(sanitize_filename)
-                        .filter(|s| !s.is_empty()),
-                    etag: None,
-                    last_modified: None,
-                    mime_type: None,
-                    final_url: parsed.to_string(),
-                }))
-            }
+            Err(_) => Ok(head_probe.unwrap_or(ProbeResult {
+                total_bytes: None,
+                supports_ranges: false,
+                suggested_filename: parsed
+                    .path_segments()
+                    .and_then(|mut s| s.rfind(|seg| !seg.is_empty()))
+                    .map(sanitize_filename)
+                    .filter(|s| !s.is_empty()),
+                etag: None,
+                last_modified: None,
+                mime_type: None,
+                final_url: parsed.to_string(),
+            })),
         }
     }
 
@@ -555,19 +949,55 @@ impl HttpProtocolHandler {
         writer: Arc<ZeroMergeFileWriter>,
         limiter: Arc<TokenBucketBandwidthLimiter>,
         cancel_flag: Arc<AtomicBool>,
-        checkpoint_notify: Arc<Notify>,
+        _checkpoint_notify: Arc<Notify>,
     ) -> Result<()> {
-        let primary_origin = Url::parse(&url)
-            .map_err(|e| CoreError::InvalidArgument(format!("invalid URL: {e}")))?;
-        let host = primary_origin
-            .host_str()
-            .map(str::to_ascii_lowercase)
-            .unwrap_or_default();
+        let live_source = Arc::new(LiveSource::new(
+            url.clone(),
+            url,
+            headers,
+            cookies,
+            -1,
+            None,
+            None,
+        )?);
+        self.execute_segmented(SegmentedDownloadParams {
+            download_id,
+            live_source,
+            mirrors,
+            dynamic_max_conns,
+            initial_workers,
+            max_retries,
+            base_retry_delay_ms: 500,
+            read_stall_timeout: Duration::from_secs(30),
+            auto_reconnect: true,
+            heavy_marathon_mode: false,
+            enable_host_resolvers: false,
+            enable_overlap_verify,
+            coordinator,
+            writer,
+            limiter,
+            speed_tracker: Arc::new(SpeedTracker::new()),
+            cancel_flag,
+        })
+        .await
+    }
 
-        let initial_cap = dynamic_max_conns.load(Ordering::Acquire).clamp(1, 48);
-        let host_initial_cap = self.host_caps.effective_cap(&host, initial_cap);
-        let start_workers = initial_workers.clamp(1, host_initial_cap);
+    pub async fn execute_segmented(
+        self: &Arc<Self>,
+        params: SegmentedDownloadParams,
+    ) -> Result<()> {
+        let params = Arc::new(params);
+        let initial_host = params.live_source.current_host();
+        let initial_cap = params
+            .dynamic_max_conns
+            .load(Ordering::Acquire)
+            .clamp(1, 48);
+        let host_initial_cap = self.host_caps.effective_cap(&initial_host, initial_cap);
+        let start_workers = params.initial_workers.clamp(1, host_initial_cap);
+
         let active_workers = Arc::new(AtomicUsize::new(0));
+        let healthy_streaming_workers = Arc::new(AtomicUsize::new(0));
+        let has_proven_healthy_traffic = Arc::new(AtomicBool::new(false));
         let target_workers = Arc::new(AtomicUsize::new(start_workers));
         let ack_count = Arc::new(AtomicUsize::new(0));
         let ramp_notify = Arc::new(Notify::new());
@@ -578,7 +1008,7 @@ impl HttpProtocolHandler {
         let mut next_worker_id = 0usize;
 
         loop {
-            if cancel_flag.load(Ordering::Acquire) {
+            if params.cancel_flag.load(Ordering::Acquire) {
                 join_set.abort_all();
                 return Err(CoreError::Canceled);
             }
@@ -586,12 +1016,16 @@ impl HttpProtocolHandler {
                 join_set.abort_all();
                 return Err(err);
             }
-            if coordinator.is_all_completed() {
+            if params.coordinator.is_all_completed() {
                 break;
             }
 
-            let live_requested = dynamic_max_conns.load(Ordering::Acquire).clamp(1, 48);
-            let host_cap = self.host_caps.effective_cap(&host, live_requested);
+            let cur_host = params.live_source.current_host();
+            let live_requested = params
+                .dynamic_max_conns
+                .load(Ordering::Acquire)
+                .clamp(1, 48);
+            let host_cap = self.host_caps.effective_cap(&cur_host, live_requested);
             let desired = target_workers
                 .load(Ordering::Acquire)
                 .min(host_cap)
@@ -600,9 +1034,10 @@ impl HttpProtocolHandler {
             let running = active_workers.load(Ordering::Acquire);
 
             if running < desired {
-                let lease = coordinator
+                let lease = params
+                    .coordinator
                     .try_acquire_next(next_worker_id)
-                    .or_else(|| coordinator.try_steal_work(next_worker_id));
+                    .or_else(|| params.coordinator.try_steal_work(next_worker_id));
 
                 if let Some(lease) = lease {
                     let worker_id = next_worker_id;
@@ -610,50 +1045,20 @@ impl HttpProtocolHandler {
                     active_workers.fetch_add(1, Ordering::AcqRel);
 
                     let handler = Arc::clone(self);
-                    let dl_id = download_id.clone();
-                    let origin_c = primary_origin.clone();
-                    let url_c = url.clone();
-                    let host_c = host.clone();
-                    let headers_c = headers.clone();
-                    let cookies_c = cookies.clone();
-                    let mirrors_c = mirrors.clone();
-                    let coord = Arc::clone(&coordinator);
-                    let writer_c = Arc::clone(&writer);
-                    let limiter_c = Arc::clone(&limiter);
-                    let cancel_c = Arc::clone(&cancel_flag);
+                    let p = Arc::clone(&params);
                     let active_c = Arc::clone(&active_workers);
+                    let healthy_c = Arc::clone(&healthy_streaming_workers);
+                    let proven_c = Arc::clone(&has_proven_healthy_traffic);
                     let target_c = Arc::clone(&target_workers);
-                    let dyn_max_c = Arc::clone(&dynamic_max_conns);
                     let acks_c = Arc::clone(&ack_count);
                     let ramp_c = Arc::clone(&ramp_notify);
                     let fatal_c = Arc::clone(&fatal_error);
-                    let notify_c = Arc::clone(&checkpoint_notify);
-                    let retries_limit = max_retries.max(3);
 
                     join_set.spawn(async move {
                         let res = handler
                             .run_worker_loop(
-                                worker_id,
-                                &dl_id,
-                                &origin_c,
-                                &url_c,
-                                &host_c,
-                                &headers_c,
-                                cookies_c.as_deref(),
-                                mirrors_c.as_deref(),
-                                lease,
-                                &dyn_max_c,
-                                retries_limit,
-                                enable_overlap_verify,
-                                &coord,
-                                &writer_c,
-                                &limiter_c,
-                                &cancel_c,
-                                &active_c,
-                                &target_c,
-                                &acks_c,
-                                &ramp_c,
-                                &notify_c,
+                                worker_id, lease, &p, &active_c, &healthy_c, &proven_c, &target_c,
+                                &acks_c, &ramp_c,
                             )
                             .await;
                         active_c.fetch_sub(1, Ordering::AcqRel);
@@ -672,20 +1077,32 @@ impl HttpProtocolHandler {
             }
 
             if join_set.is_empty() {
-                if coordinator.is_all_completed() {
+                if params.coordinator.is_all_completed() {
                     break;
                 }
+                if let Some(err) = fatal_error.lock().take() {
+                    return Err(err);
+                }
                 tokio::time::sleep(Duration::from_millis(60)).await;
-                if coordinator.try_acquire_next(next_worker_id).is_none()
-                    && !coordinator.is_all_completed()
+                let snap = params.coordinator.snapshot();
+                if snap
+                    .iter()
+                    .all(|c| matches!(c.state, crate::models::ChunkState::Completed))
                 {
-                    let snap = coordinator.snapshot();
-                    if snap
-                        .iter()
-                        .all(|c| matches!(c.state, crate::models::ChunkState::Completed))
-                    {
-                        break;
+                    break;
+                }
+                // Requeue any leftover Pending/Active segments once before declaring stall.
+                let mut had_recoverable = false;
+                for c in &snap {
+                    if matches!(
+                        c.state,
+                        crate::models::ChunkState::Pending | crate::models::ChunkState::Active
+                    ) {
+                        params.coordinator.release_to_pending(c.chunk_index);
+                        had_recoverable = true;
                     }
+                }
+                if !had_recoverable {
                     if let Some(err) = fatal_error.lock().take() {
                         return Err(err);
                     }
@@ -694,16 +1111,11 @@ impl HttpProtocolHandler {
                         message: "download stalled with unfinished segments".to_string(),
                     });
                 }
-                for c in coordinator.snapshot() {
-                    if c.state == crate::models::ChunkState::Active {
-                        coordinator.release_to_pending(c.chunk_index);
-                    }
-                }
             } else {
                 tokio::select! {
                     _ = join_set.join_next() => {}
                     _ = ramp_notify.notified() => {}
-                    _ = tokio::time::sleep(Duration::from_millis(30)) => {}
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
                 }
             }
         }
@@ -712,7 +1124,7 @@ impl HttpProtocolHandler {
         if let Some(err) = fatal_error.lock().take() {
             return Err(err);
         }
-        writer.flush_all().await?;
+        params.writer.flush_all().await?;
         Ok(())
     }
 
@@ -720,51 +1132,49 @@ impl HttpProtocolHandler {
     async fn run_worker_loop(
         &self,
         worker_id: usize,
-        download_id: &str,
-        primary_origin: &Url,
-        primary_url: &str,
-        host: &str,
-        headers: &HashMap<String, String>,
-        cookies: Option<&str>,
-        mirrors: Option<&MirrorPool>,
         mut lease: crate::engine::segment_coordinator::SegmentLease,
-        dynamic_max_conns: &AtomicUsize,
-        max_retries: u32,
-        enable_overlap_verify: bool,
-        coordinator: &SegmentCoordinator,
-        writer: &ZeroMergeFileWriter,
-        limiter: &TokenBucketBandwidthLimiter,
-        cancel_flag: &AtomicBool,
-        active_workers: &AtomicUsize,
-        target_workers: &AtomicUsize,
-        ack_count: &AtomicUsize,
-        ramp_notify: &Notify,
-        checkpoint_notify: &Notify,
+        params: &SegmentedDownloadParams,
+        active_workers: &Arc<AtomicUsize>,
+        healthy_streaming_workers: &Arc<AtomicUsize>,
+        has_proven_healthy_traffic: &Arc<AtomicBool>,
+        target_workers: &Arc<AtomicUsize>,
+        ack_count: &Arc<AtomicUsize>,
+        ramp_notify: &Arc<Notify>,
     ) -> Result<()> {
         let mut retries = 0u32;
         let mut rate_limit_retries = 0u32;
-        // Keep per-worker buffered flush window strictly below half of MIN_STEAL_THRESHOLD so
-        // work-stealing never splits inside unflushed bytes, and clamp every write to end_offset.
-        let flush_limit = writer
-            .flush_buffer_size()
-            .min((MIN_STEAL_THRESHOLD / 2) as usize)
-            .max(64 * 1024);
+        let retries_limit = params.max_retries.max(3);
+        let coordinator = &params.coordinator;
+        let cancel_flag = &params.cancel_flag;
+
+        // Reusable ping-pong double-buffered writer owned by this worker across retries & segments.
+        let mut buffered_writer = params
+            .writer
+            .create_buffered_writer(params.writer.flush_buffer_size());
 
         loop {
             if cancel_flag.load(Ordering::Acquire) {
+                coordinator.reset_unflushed(lease.chunk_index);
                 coordinator.release_to_pending(lease.chunk_index);
                 return Err(CoreError::Canceled);
             }
 
-            let cur_end = lease.end_offset();
-            if lease.current_offset > cur_end {
-                coordinator.mark_completed(lease.chunk_index);
-                checkpoint_notify.notify_one();
+            let Some((start_from, cur_end)) = coordinator.current_range(lease.chunk_index) else {
+                return Ok(());
+            };
+            lease.current_offset = start_from;
 
-                // Gracefully shed excess workers when the user switches to a lower performance mode mid-download.
-                let live_cap = self
-                    .host_caps
-                    .effective_cap(host, dynamic_max_conns.load(Ordering::Acquire).clamp(1, 48));
+            if cur_end >= 0 && start_from > cur_end {
+                coordinator.mark_completed(lease.chunk_index);
+
+                let host = params.live_source.current_host();
+                let live_cap = self.host_caps.effective_cap(
+                    &host,
+                    params
+                        .dynamic_max_conns
+                        .load(Ordering::Acquire)
+                        .clamp(1, 48),
+                );
                 if active_workers.load(Ordering::Acquire) > live_cap {
                     return Ok(());
                 }
@@ -783,43 +1193,134 @@ impl HttpProtocolHandler {
                 }
             }
 
-            let overlap = if enable_overlap_verify && lease.current_offset > lease.start_offset {
-                (lease.current_offset - lease.start_offset).min(OVERLAP_VERIFY_BYTES)
+            let src = params.live_source.snapshot();
+            let host = Url::parse(&src.current_url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+                .unwrap_or_default();
+
+            let overlap = if params.enable_overlap_verify && start_from > lease.start_offset {
+                (start_from - lease.start_offset).min(OVERLAP_VERIFY_BYTES)
             } else {
                 0
             };
-            let request_start = lease.current_offset - overlap;
+            let request_start = start_from - overlap;
             let range_header = HeaderValue::from_str(&format!("bytes={request_start}-{cur_end}"))
                 .map_err(|e| CoreError::InvalidArgument(e.to_string()))?;
 
-            let req_url = mirrors
+            let req_url = params
+                .mirrors
+                .as_deref()
                 .and_then(|m| m.next_mirror())
-                .unwrap_or_else(|| primary_url.to_string());
+                .unwrap_or_else(|| src.current_url.clone());
+            let is_mirror_target = req_url != src.current_url;
 
-            let resp = match self
-                .send_segment_request(
-                    primary_origin,
-                    &req_url,
-                    headers,
-                    cookies,
-                    &[(header::RANGE, range_header)],
-                )
-                .await
-            {
-                Ok((_, r)) => r,
-                Err(e) => {
-                    if let Some(m) = mirrors {
-                        if req_url != primary_url {
-                            m.evict(&req_url);
+            let mut extra_headers: Vec<(header::HeaderName, HeaderValue)> =
+                vec![(header::RANGE, range_header)];
+            let mut sent_if_range = false;
+            if !is_mirror_target {
+                if let Some(etag) = src.expected_etag.as_deref() {
+                    let trimmed = etag.trim();
+                    if !trimmed.is_empty() && !trimmed.starts_with("W/") {
+                        if let Ok(hv) = HeaderValue::from_str(trimmed) {
+                            extra_headers.push((header::IF_RANGE, hv));
+                            sent_if_range = true;
                         }
                     }
+                } else if let Some(lm) = src.expected_last_modified.as_deref() {
+                    if let Ok(hv) = HeaderValue::from_str(lm.trim()) {
+                        extra_headers.push((header::IF_RANGE, hv));
+                        sent_if_range = true;
+                    }
+                }
+            }
+
+            let resp = match tokio::time::timeout(
+                params.read_stall_timeout.max(Duration::from_secs(20)),
+                self.send_segment_request(
+                    &src.credential_origin,
+                    &req_url,
+                    &src.headers,
+                    src.cookies.as_deref(),
+                    &extra_headers,
+                ),
+            )
+            .await
+            {
+                Ok(Ok((_, r))) => r,
+                Ok(Err(e)) => {
+                    if is_mirror_target {
+                        if let Some(m) = params.mirrors.as_deref() {
+                            m.evict(&req_url);
+                        }
+                        retries += 1;
+                        if retries < retries_limit {
+                            continue;
+                        }
+                    }
+                    // Yield excess worker cleanly if host drops extra sockets while healthy streams run.
+                    if healthy_streaming_workers.load(Ordering::Acquire) > 0 {
+                        self.yield_excess_worker(
+                            worker_id,
+                            lease.chunk_index,
+                            &host,
+                            "socket rejection",
+                            healthy_streaming_workers,
+                            target_workers,
+                            coordinator,
+                        );
+                        return Ok(());
+                    }
                     retries += 1;
-                    if retries >= max_retries {
+                    if params.auto_reconnect
+                        && !is_loopback_host(&host)
+                        && retries >= 2
+                        && retries < retries_limit
+                    {
+                        wait_for_host_connectivity(&host, params.heavy_marathon_mode, cancel_flag)
+                            .await;
+                    }
+                    if retries >= retries_limit {
+                        coordinator.reset_unflushed(lease.chunk_index);
                         coordinator.mark_failed(lease.chunk_index);
                         return Err(e);
                     }
-                    let delay_ms = (200u64.saturating_mul(u64::from(retries))).min(4000);
-                    if !sleep_cancellable(Duration::from_millis(delay_ms), cancel_flag).await {
+                    let delay = compute_backoff_delay(params.base_retry_delay_ms, retries);
+                    if !sleep_cancellable(delay, cancel_flag).await {
+                        coordinator.reset_unflushed(lease.chunk_index);
+                        coordinator.release_to_pending(lease.chunk_index);
+                        return Err(CoreError::Canceled);
+                    }
+                    continue;
+                }
+                Err(_) => {
+                    if healthy_streaming_workers.load(Ordering::Acquire) > 0 {
+                        self.yield_excess_worker(
+                            worker_id,
+                            lease.chunk_index,
+                            &host,
+                            "header timeout",
+                            healthy_streaming_workers,
+                            target_workers,
+                            coordinator,
+                        );
+                        return Ok(());
+                    }
+                    retries += 1;
+                    if retries >= retries_limit {
+                        coordinator.reset_unflushed(lease.chunk_index);
+                        coordinator.mark_failed(lease.chunk_index);
+                        return Err(CoreError::Http {
+                            status: None,
+                            message: format!(
+                                "server did not send HTTP response headers within {}s",
+                                params.read_stall_timeout.as_secs().max(20)
+                            ),
+                        });
+                    }
+                    let delay = compute_backoff_delay(params.base_retry_delay_ms, retries);
+                    if !sleep_cancellable(delay, cancel_flag).await {
+                        coordinator.reset_unflushed(lease.chunk_index);
                         coordinator.release_to_pending(lease.chunk_index);
                         return Err(CoreError::Canceled);
                     }
@@ -828,18 +1329,61 @@ impl HttpProtocolHandler {
             };
 
             let status = resp.status();
-            if status == reqwest::StatusCode::SERVICE_UNAVAILABLE
-                || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+            let code = status.as_u16();
+
+            // Precondition / Range Not Satisfiable -> remote file changed.
+            if status == reqwest::StatusCode::PRECONDITION_FAILED
+                || status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE
             {
+                coordinator.reset_unflushed(lease.chunk_index);
+                coordinator.mark_failed(lease.chunk_index);
+                return Err(CoreError::RemoteResourceChanged(format!(
+                    "server returned HTTP {code} for range {request_start}-{cur_end}"
+                )));
+            }
+
+            // Rate-limit / transient upstream overload (429 / 503 / 502 / 504 / 509).
+            if matches!(code, 429 | 502 | 503 | 504 | 509) {
+                if is_mirror_target {
+                    if let Some(m) = params.mirrors.as_deref() {
+                        m.evict(&req_url);
+                    }
+                    retries += 1;
+                    if retries < retries_limit {
+                        continue;
+                    }
+                }
+
+                // If another worker is actively streaming, yield this excess worker immediately
+                // and lock the host concurrency ceiling (V1 YieldExcessWorker parity).
+                let healthy_now = healthy_streaming_workers.load(Ordering::Acquire);
+                if healthy_now > 0
+                    || (worker_id > 0
+                        && (has_proven_healthy_traffic.load(Ordering::Acquire)
+                            || rate_limit_retries >= 1))
+                {
+                    self.yield_excess_worker(
+                        worker_id,
+                        lease.chunk_index,
+                        &host,
+                        &format!("HTTP {code}"),
+                        healthy_streaming_workers,
+                        target_workers,
+                        coordinator,
+                    );
+                    return Ok(());
+                }
+
                 let cur_active = active_workers.load(Ordering::Acquire);
-                let new_cap = self.host_caps.record_rate_limit(host, cur_active);
+                let new_cap = self.host_caps.record_rate_limit(&host, cur_active);
                 target_workers.store(new_cap, Ordering::Release);
 
                 rate_limit_retries += 1;
                 if rate_limit_retries > MAX_RATE_LIMIT_RETRIES {
+                    coordinator.reset_unflushed(lease.chunk_index);
                     coordinator.mark_failed(lease.chunk_index);
                     return Err(CoreError::Http {
-                        status: Some(status.as_u16()),
+                        status: Some(code),
                         message: format!(
                             "rate limited (HTTP {status}) after {MAX_RATE_LIMIT_RETRIES} retries"
                         ),
@@ -851,56 +1395,118 @@ impl HttpProtocolHandler {
                     .get(header::RETRY_AFTER)
                     .and_then(|v| v.to_str().ok())
                     .and_then(|s| s.trim().parse::<u64>().ok())
-                    .map(|s| s.clamp(1, 15));
+                    .map(|s| s.clamp(1, 20));
                 let backoff = match retry_after_secs {
                     Some(s) => Duration::from_secs(s),
                     None => Duration::from_millis(
                         500u64
                             .saturating_mul(1u64 << (rate_limit_retries - 1).min(5))
-                            .min(15_000),
+                            .min(20_000),
                     ),
                 };
 
-                // Shed excess workers down to `new_cap`; keep surviving worker(s) on this chunk
-                // so `rate_limit_retries` enforces a strict upper bound instead of spinning forever.
                 if cur_active > new_cap {
+                    coordinator.reset_unflushed(lease.chunk_index);
                     coordinator.release_to_pending(lease.chunk_index);
-                    sleep_cancellable(backoff.min(Duration::from_secs(2)), cancel_flag).await;
+                    let _ =
+                        sleep_cancellable(backoff.min(Duration::from_secs(2)), cancel_flag).await;
                     return Ok(());
                 }
                 if !sleep_cancellable(backoff, cancel_flag).await {
+                    coordinator.reset_unflushed(lease.chunk_index);
                     coordinator.release_to_pending(lease.chunk_index);
                     return Err(CoreError::Canceled);
                 }
                 continue;
             }
 
-            if !status.is_success() {
-                if let Some(m) = mirrors {
-                    if req_url != primary_url {
+            // Auth / Forbidden / Gone (401 / 403 / 410):
+            // 1. On strict limit_conn hosts (e.g. Fshare / Nginx WAF), excess parallel sockets
+            //    often receive 403 while healthy workers stream fine -> yield excess worker cleanly!
+            // 2. If all workers lost access because a redirected/resolved CDN token expired ->
+            //    self-heal transparently from `original_url`!
+            if matches!(code, 401 | 403 | 410) {
+                if is_mirror_target {
+                    if let Some(m) = params.mirrors.as_deref() {
                         m.evict(&req_url);
-                        retries += 1;
-                        if retries < 5 {
-                            continue;
-                        }
+                    }
+                    retries += 1;
+                    if retries < retries_limit {
+                        continue;
                     }
                 }
+
+                if code == 403 {
+                    // Brief settle check when multiple workers race at t=0 so a fast 403 on
+                    // worker #3+ doesn't abort before workers #0..1 finish receiving 206 headers.
+                    if healthy_streaming_workers.load(Ordering::Acquire) == 0
+                        && worker_id > 0
+                        && active_workers.load(Ordering::Acquire) > 1
+                    {
+                        let _ = sleep_cancellable(Duration::from_millis(120), cancel_flag).await;
+                    }
+                    if healthy_streaming_workers.load(Ordering::Acquire) > 0
+                        || (worker_id > 0 && has_proven_healthy_traffic.load(Ordering::Acquire))
+                    {
+                        self.yield_excess_worker(
+                            worker_id,
+                            lease.chunk_index,
+                            &host,
+                            "HTTP 403",
+                            healthy_streaming_workers,
+                            target_workers,
+                            coordinator,
+                        );
+                        return Ok(());
+                    }
+                }
+
+                if params
+                    .live_source
+                    .try_self_heal_expired_url(self, params.enable_host_resolvers)
+                    .await
+                {
+                    retries = 0;
+                    rate_limit_retries = 0;
+                    continue;
+                }
+
+                coordinator.reset_unflushed(lease.chunk_index);
                 coordinator.mark_failed(lease.chunk_index);
                 return Err(CoreError::Http {
-                    status: Some(status.as_u16()),
+                    status: Some(code),
                     message: format!("segment HTTP {status}"),
                 });
             }
 
-            // Reject 200 OK when requesting a non-zero offset (server ignored Range header),
-            // and validate Content-Range starts at `request_start` on 206 Partial Content.
-            if status == reqwest::StatusCode::OK && request_start > 0 {
+            if !status.is_success() {
+                if is_mirror_target {
+                    if let Some(m) = params.mirrors.as_deref() {
+                        m.evict(&req_url);
+                    }
+                    retries += 1;
+                    if retries < retries_limit {
+                        continue;
+                    }
+                }
+                coordinator.reset_unflushed(lease.chunk_index);
+                coordinator.mark_failed(lease.chunk_index);
+                return Err(CoreError::Http {
+                    status: Some(code),
+                    message: format!("segment HTTP {status}"),
+                });
+            }
+
+            // Validate 200 vs 206 consistency.
+            if status == reqwest::StatusCode::OK && (request_start > 0 || sent_if_range) {
+                coordinator.reset_unflushed(lease.chunk_index);
                 coordinator.mark_failed(lease.chunk_index);
                 return Err(CoreError::RemoteResourceChanged(
-                    "server ignored Range header and returned 200 OK for non-zero offset"
+                    "server returned 200 OK instead of 206 Partial Content for range/If-Range request"
                         .to_string(),
                 ));
             }
+
             if status == reqwest::StatusCode::PARTIAL_CONTENT {
                 if let Some(cr) = resp
                     .headers()
@@ -909,16 +1515,52 @@ impl HttpProtocolHandler {
                 {
                     let expected_prefix = format!("bytes {request_start}-");
                     if !cr.starts_with(&expected_prefix) {
+                        coordinator.reset_unflushed(lease.chunk_index);
                         coordinator.mark_failed(lease.chunk_index);
                         return Err(CoreError::RemoteResourceChanged(format!(
                             "unexpected Content-Range '{cr}', expected prefix '{expected_prefix}'"
                         )));
                     }
+                    if src.expected_total_bytes > 0 {
+                        if let Some((_, total_str)) = cr.rsplit_once('/') {
+                            if let Ok(cr_total) = total_str.trim().parse::<i64>() {
+                                if cr_total != src.expected_total_bytes {
+                                    coordinator.reset_unflushed(lease.chunk_index);
+                                    coordinator.mark_failed(lease.chunk_index);
+                                    return Err(CoreError::RemoteResourceChanged(format!(
+                                        "remote file size changed from {} to {cr_total} bytes",
+                                        src.expected_total_bytes
+                                    )));
+                                }
+                            }
+                        }
+                    }
                 }
+                if let (Some(expected_etag), Some(actual_etag)) = (
+                    src.expected_etag.as_deref(),
+                    resp.headers()
+                        .get(header::ETAG)
+                        .and_then(|v| v.to_str().ok()),
+                ) {
+                    if !expected_etag.starts_with("W/")
+                        && !actual_etag.starts_with("W/")
+                        && expected_etag.trim() != actual_etag.trim()
+                    {
+                        coordinator.reset_unflushed(lease.chunk_index);
+                        coordinator.mark_failed(lease.chunk_index);
+                        return Err(CoreError::RemoteResourceChanged(format!(
+                            "remote ETag changed from {expected_etag} to {actual_etag}"
+                        )));
+                    }
+                }
+
                 let acks = ack_count.fetch_add(1, Ordering::AcqRel) + 1;
                 let cur_target = target_workers.load(Ordering::Acquire);
-                let live_requested = dynamic_max_conns.load(Ordering::Acquire).clamp(1, 48);
-                let host_cap = self.host_caps.effective_cap(host, live_requested);
+                let live_requested = params
+                    .dynamic_max_conns
+                    .load(Ordering::Acquire)
+                    .clamp(1, 48);
+                let host_cap = self.host_caps.effective_cap(&host, live_requested);
                 if cur_target < host_cap && acks >= cur_target.min(2) {
                     let next_target = (cur_target * 2).min(host_cap);
                     target_workers.store(next_target, Ordering::Release);
@@ -927,11 +1569,11 @@ impl HttpProtocolHandler {
                     target_workers.store(host_cap, Ordering::Release);
                 }
             } else if status == reqwest::StatusCode::OK {
-                // Server returned 200 OK for bytes=0-end; if we haven't split yet, keep trying
-                // to ramp on chunk 1+ so servers that return 200 for full-file 0..end still scale
-                // up once sub-ranges are requested.
-                let live_requested = dynamic_max_conns.load(Ordering::Acquire).clamp(1, 48);
-                let host_cap = self.host_caps.effective_cap(host, live_requested);
+                let live_requested = params
+                    .dynamic_max_conns
+                    .load(Ordering::Acquire)
+                    .clamp(1, 48);
+                let host_cap = self.host_caps.effective_cap(&host, live_requested);
                 let cur_target = target_workers.load(Ordering::Acquire);
                 if cur_target < host_cap {
                     let next_target = (cur_target * 2).min(host_cap);
@@ -942,7 +1584,8 @@ impl HttpProtocolHandler {
 
             let expected_overlap = if overlap > 0 {
                 Some(
-                    writer
+                    params
+                        .writer
                         .read_exact_at(request_start as u64, overlap as usize)
                         .await?,
                 )
@@ -952,167 +1595,227 @@ impl HttpProtocolHandler {
 
             let mut overlap_buf: Vec<u8> = Vec::with_capacity(overlap as usize);
             let mut overlap_verified = overlap == 0;
-            let mut write_buf: Vec<u8> = Vec::with_capacity(flush_limit);
-            let mut write_offset = lease.current_offset as u64;
-            let offset_before_request = lease.current_offset;
-
+            let offset_before_request = start_from;
             let mut stream = resp.bytes_stream();
-            let mut stream_errored = false;
+            let mut stream_error: Option<CoreError> = None;
 
-            while let Some(chunk_res) = stream.next().await {
-                if cancel_flag.load(Ordering::Acquire) {
-                    flush_clamped(
-                        writer,
-                        coordinator,
-                        &mut lease,
-                        &mut write_offset,
-                        &mut write_buf,
-                    )
-                    .await?;
-                    coordinator.release_to_pending(lease.chunk_index);
-                    checkpoint_notify.notify_one();
-                    return Err(CoreError::Canceled);
-                }
+            {
+                let _healthy_guard = HealthyStreamGuard::enter(
+                    healthy_streaming_workers,
+                    has_proven_healthy_traffic,
+                );
 
-                let bytes = match chunk_res {
-                    Ok(b) => b,
-                    Err(e) => {
-                        flush_clamped(
-                            writer,
-                            coordinator,
-                            &mut lease,
-                            &mut write_offset,
-                            &mut write_buf,
-                        )
-                        .await?;
-                        stream_errored = true;
-                        retries += 1;
-                        if retries >= max_retries {
-                            coordinator.mark_failed(lease.chunk_index);
-                            return Err(CoreError::Http {
+                loop {
+                    if cancel_flag.load(Ordering::Acquire) {
+                        let _ = buffered_writer.flush(coordinator, lease.chunk_index).await;
+                        coordinator.reset_unflushed(lease.chunk_index);
+                        coordinator.release_to_pending(lease.chunk_index);
+                        return Err(CoreError::Canceled);
+                    }
+
+                    let next_item =
+                        tokio::time::timeout(params.read_stall_timeout, stream.next()).await;
+                    let bytes = match next_item {
+                        Ok(Some(Ok(b))) => b,
+                        Ok(Some(Err(e))) => {
+                            stream_error = Some(CoreError::Http {
                                 status: None,
                                 message: e.to_string(),
                             });
+                            break;
                         }
+                        Ok(None) => break,
+                        Err(_) => {
+                            stream_error = Some(CoreError::Http {
+                                status: None,
+                                message: format!(
+                                    "worker {worker_id} chunk {} stalled after {}s without data",
+                                    lease.chunk_index,
+                                    params.read_stall_timeout.as_secs()
+                                ),
+                            });
+                            break;
+                        }
+                    };
+
+                    let mut slice = bytes.as_ref();
+                    if !overlap_verified {
+                        let need = (overlap as usize) - overlap_buf.len();
+                        let take = need.min(slice.len());
+                        overlap_buf.extend_from_slice(&slice[..take]);
+                        slice = &slice[take..];
+
+                        if overlap_buf.len() == overlap as usize {
+                            if expected_overlap.as_deref() != Some(overlap_buf.as_slice()) {
+                                coordinator.reset_unflushed(lease.chunk_index);
+                                coordinator.mark_failed(lease.chunk_index);
+                                return Err(CoreError::RemoteResourceChanged(
+                                    "64-byte resume overlap mismatch: remote file changed on server"
+                                        .to_string(),
+                                ));
+                            }
+                            overlap_verified = true;
+                        }
+                    }
+
+                    if slice.is_empty() {
+                        continue;
+                    }
+
+                    let Some((accepted, write_offset, reached_end)) =
+                        coordinator.try_claim_bytes(lease.chunk_index, slice.len())
+                    else {
+                        break;
+                    };
+
+                    params.limiter.throttle(&params.download_id, accepted).await;
+                    params.speed_tracker.record_bytes(accepted);
+                    buffered_writer
+                        .append(
+                            write_offset,
+                            &slice[..accepted],
+                            coordinator,
+                            lease.chunk_index,
+                        )
+                        .await?;
+
+                    if reached_end || accepted < slice.len() {
                         break;
                     }
-                };
-
-                limiter.throttle(download_id, bytes.len()).await;
-
-                let mut slice = bytes.as_ref();
-                if !overlap_verified {
-                    let need = (overlap as usize) - overlap_buf.len();
-                    let take = need.min(slice.len());
-                    overlap_buf.extend_from_slice(&slice[..take]);
-                    slice = &slice[take..];
-
-                    if overlap_buf.len() == overlap as usize {
-                        if expected_overlap.as_deref() != Some(overlap_buf.as_slice()) {
-                            coordinator.mark_failed(lease.chunk_index);
-                            return Err(CoreError::RemoteResourceChanged(
-                                "64-byte resume overlap mismatch: remote file changed on server"
-                                    .to_string(),
-                            ));
-                        }
-                        overlap_verified = true;
-                    }
-                }
-
-                if slice.is_empty() {
-                    continue;
-                }
-
-                let latest_end = lease.end_offset();
-                let remaining_allowed =
-                    (latest_end - (write_offset as i64 + write_buf.len() as i64) + 1).max(0)
-                        as usize;
-                if remaining_allowed == 0 {
-                    break;
-                }
-
-                let to_take = slice.len().min(remaining_allowed);
-                write_buf.extend_from_slice(&slice[..to_take]);
-
-                if write_buf.len() >= flush_limit {
-                    flush_clamped(
-                        writer,
-                        coordinator,
-                        &mut lease,
-                        &mut write_offset,
-                        &mut write_buf,
-                    )
-                    .await?;
-                    checkpoint_notify.notify_one();
-                }
-
-                if to_take < slice.len() {
-                    break;
                 }
             }
 
-            flush_clamped(
-                writer,
-                coordinator,
-                &mut lease,
-                &mut write_offset,
-                &mut write_buf,
-            )
-            .await?;
-            checkpoint_notify.notify_one();
+            // Always flush buffered bytes to disk so Pause / Stall / Drop loses zero received data.
+            let flush_res = buffered_writer.flush(coordinator, lease.chunk_index).await;
+            coordinator.reset_unflushed(lease.chunk_index);
+            flush_res?;
 
-            if !stream_errored && !overlap_verified {
-                coordinator.mark_failed(lease.chunk_index);
-                return Err(CoreError::RemoteResourceChanged(
-                    "remote stream terminated before 64-byte resume overlap could be verified"
-                        .to_string(),
-                ));
-            }
+            if let Some((committed, expected_end)) = coordinator.current_range(lease.chunk_index) {
+                lease.current_offset = committed;
 
-            if lease.current_offset > lease.end_offset() {
-                coordinator.mark_completed(lease.chunk_index);
-                checkpoint_notify.notify_one();
-
-                // Gracefully shed excess workers if user switched to a lower mode mid-download.
-                let live_cap = self
-                    .host_caps
-                    .effective_cap(host, dynamic_max_conns.load(Ordering::Acquire).clamp(1, 48));
-                if active_workers.load(Ordering::Acquire) > live_cap {
-                    return Ok(());
-                }
-
-                match coordinator
-                    .try_acquire_next(worker_id)
-                    .or_else(|| coordinator.try_steal_work(worker_id))
-                {
-                    Some(next) => {
-                        lease = next;
-                        retries = 0;
-                    }
-                    None => return Ok(()),
-                }
-            } else if !stream_errored {
-                // Clean premature EOF before reaching end_offset: retry with strict cap.
-                if lease.current_offset > offset_before_request {
-                    retries = retries.saturating_add(1);
-                } else {
-                    retries += 1;
-                }
-                if retries >= max_retries {
+                if stream_error.is_none() && !overlap_verified {
                     coordinator.mark_failed(lease.chunk_index);
-                    return Err(CoreError::Http {
-                        status: None,
-                        message: "premature EOF before segment completion after max retries"
+                    return Err(CoreError::RemoteResourceChanged(
+                        "remote stream terminated before 64-byte resume overlap could be verified"
                             .to_string(),
-                    });
+                    ));
                 }
-                let delay_ms = (150u64.saturating_mul(u64::from(retries))).min(3000);
-                if !sleep_cancellable(Duration::from_millis(delay_ms), cancel_flag).await {
-                    coordinator.release_to_pending(lease.chunk_index);
-                    return Err(CoreError::Canceled);
+
+                if expected_end >= 0 && committed > expected_end {
+                    coordinator.mark_completed(lease.chunk_index);
+
+                    let live_cap = self.host_caps.effective_cap(
+                        &host,
+                        params
+                            .dynamic_max_conns
+                            .load(Ordering::Acquire)
+                            .clamp(1, 48),
+                    );
+                    if active_workers.load(Ordering::Acquire) > live_cap {
+                        return Ok(());
+                    }
+
+                    match coordinator
+                        .try_acquire_next(worker_id)
+                        .or_else(|| coordinator.try_steal_work(worker_id))
+                    {
+                        Some(next) => {
+                            lease = next;
+                            retries = 0;
+                            rate_limit_retries = 0;
+                            continue;
+                        }
+                        None => return Ok(()),
+                    }
+                }
+
+                // Mid-stream error or premature EOF before segment completion:
+                // Reset retry counter if substantial progress (>= 256 KiB) was flushed on this attempt
+                // so a 50 GB download over hours doesn't exhaust retries from occasional ISP hiccups!
+                if committed - offset_before_request >= 256 * 1024 && stream_error.is_some() {
+                    retries = 0;
+                }
+
+                if let Some(err) = stream_error {
+                    if healthy_streaming_workers.load(Ordering::Acquire) > 0 && retries >= 2 {
+                        self.yield_excess_worker(
+                            worker_id,
+                            lease.chunk_index,
+                            &host,
+                            "stream stall/drop",
+                            healthy_streaming_workers,
+                            target_workers,
+                            coordinator,
+                        );
+                        return Ok(());
+                    }
+                    retries += 1;
+                    if params.auto_reconnect
+                        && !is_loopback_host(&host)
+                        && retries >= 2
+                        && retries < retries_limit
+                    {
+                        wait_for_host_connectivity(&host, params.heavy_marathon_mode, cancel_flag)
+                            .await;
+                    }
+                    if retries >= retries_limit {
+                        coordinator.mark_failed(lease.chunk_index);
+                        return Err(err);
+                    }
+                    let delay = compute_backoff_delay(params.base_retry_delay_ms, retries);
+                    if !sleep_cancellable(delay, cancel_flag).await {
+                        coordinator.release_to_pending(lease.chunk_index);
+                        return Err(CoreError::Canceled);
+                    }
+                } else {
+                    // Clean premature EOF before reaching expected_end.
+                    retries += 1;
+                    if retries >= retries_limit {
+                        coordinator.mark_failed(lease.chunk_index);
+                        return Err(CoreError::Http {
+                            status: None,
+                            message: "premature EOF before segment completion after max retries"
+                                .to_string(),
+                        });
+                    }
+                    let delay = compute_backoff_delay(params.base_retry_delay_ms, retries);
+                    if !sleep_cancellable(delay, cancel_flag).await {
+                        coordinator.release_to_pending(lease.chunk_index);
+                        return Err(CoreError::Canceled);
+                    }
                 }
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn yield_excess_worker(
+        &self,
+        worker_id: usize,
+        chunk_index: i32,
+        host: &str,
+        reason: &str,
+        healthy_streaming_workers: &AtomicUsize,
+        target_workers: &AtomicUsize,
+        coordinator: &SegmentCoordinator,
+    ) {
+        let proven_healthy = healthy_streaming_workers.load(Ordering::Acquire);
+        let detected_cap = if proven_healthy > 0 {
+            proven_healthy
+        } else {
+            worker_id.max(1)
+        };
+        let locked = self.host_caps.lock_host_ceiling(host, detected_cap);
+        target_workers.store(locked, Ordering::Release);
+        coordinator.reset_unflushed(chunk_index);
+        coordinator.release_to_pending(chunk_index);
+        crate::ActivityLog::record(
+            "INFO",
+            "HTTP",
+            &format!(
+                "Host '{host}' limited parallel connections ({reason}); locked optimal concurrency at {locked} and yielded worker #{worker_id} cleanly."
+            ),
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1156,6 +1859,37 @@ impl HttpProtocolHandler {
         progress_counter: Option<&Arc<AtomicI64>>,
         total_bytes_counter: Option<&Arc<AtomicI64>>,
     ) -> Result<SingleStreamOutcome> {
+        self.download_single_stream_with_telemetry(
+            download_id,
+            url,
+            headers,
+            cookies,
+            writer,
+            limiter,
+            cancel_flag,
+            progress_counter,
+            total_bytes_counter,
+            Duration::from_secs(45),
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn download_single_stream_with_telemetry(
+        &self,
+        download_id: &str,
+        url: &str,
+        headers: &HashMap<String, String>,
+        cookies: Option<&str>,
+        writer: &ZeroMergeFileWriter,
+        limiter: &TokenBucketBandwidthLimiter,
+        cancel_flag: &AtomicBool,
+        progress_counter: Option<&Arc<AtomicI64>>,
+        total_bytes_counter: Option<&Arc<AtomicI64>>,
+        read_stall_timeout: Duration,
+        speed_tracker: Option<&Arc<SpeedTracker>>,
+    ) -> Result<SingleStreamOutcome> {
         let mut last_err: Option<CoreError> = None;
         let mut resp_pair: Option<(Url, reqwest::Response)> = None;
 
@@ -1196,8 +1930,7 @@ impl HttpProtocolHandler {
             }
         };
 
-        // Fallback 1: if server rejected forwarded headers with HTTP 400 (common on Google Takeout/CDN),
-        // retry once with empty forwarded headers (keeping sanitized cookies).
+        // Fallback 1: retry without forwarded headers on HTTP 400 (Google Takeout / CDN).
         if resp.status() == reqwest::StatusCode::BAD_REQUEST && !headers.is_empty() {
             crate::ActivityLog::record(
                 "WARN",
@@ -1216,8 +1949,7 @@ impl HttpProtocolHandler {
             }
         }
 
-        // Fallback 2: if still HTTP 400 and cookies were provided, retry with minimal Google auth
-        // cookies (for Google hosts) or without cookies (for non-Google hosts).
+        // Fallback 2: retry with minimal Google auth cookies or without cookies on HTTP 400.
         if resp.status() == reqwest::StatusCode::BAD_REQUEST {
             if let Some(raw_ck) = cookies.filter(|s| !s.trim().is_empty()) {
                 let empty_headers = HashMap::new();
@@ -1233,18 +1965,6 @@ impl HttpProtocolHandler {
                 } else {
                     None
                 };
-                crate::ActivityLog::record(
-                    "WARN",
-                    "HTTP",
-                    &format!(
-                        "Single-stream still HTTP 400 for {download_id}; retrying with {} cookies",
-                        if minimal_cookie.is_some() {
-                            "minimal Google auth"
-                        } else {
-                            "no"
-                        }
-                    ),
-                );
                 if let Ok((fu, r)) = self
                     .send_following_safe_redirects(
                         Method::GET,
@@ -1288,7 +2008,6 @@ impl HttpProtocolHandler {
             });
         }
 
-        // Guard against silent redirect to Google Accounts login HTML page when expecting a file.
         let parsed_meta = parse_probe_headers(&final_url, resp.headers(), false);
         let final_host = final_url
             .host_str()
@@ -1312,31 +2031,65 @@ impl HttpProtocolHandler {
             }
         }
 
+        let flush_size = writer.flush_buffer_size().min(1024 * 1024);
         let mut offset = 0u64;
-        let mut buf = Vec::with_capacity(writer.flush_buffer_size().min(512 * 1024));
+        let mut buf = Vec::with_capacity(flush_size);
         let mut stream = resp.bytes_stream();
-        while let Some(chunk) = stream.next().await {
+        let stall = read_stall_timeout.max(Duration::from_secs(15));
+
+        loop {
             if cancel_flag.load(Ordering::Acquire) {
+                if !buf.is_empty() {
+                    let _ = writer.write_at(offset, &buf).await;
+                }
                 return Err(CoreError::Canceled);
             }
-            let bytes = chunk.map_err(|e| CoreError::Http {
-                status: None,
-                message: e.to_string(),
-            })?;
-            limiter.throttle(download_id, bytes.len()).await;
-            buf.extend_from_slice(&bytes);
-            if buf.len() >= writer.flush_buffer_size() {
-                writer.write_at(offset, &buf).await?;
-                offset += buf.len() as u64;
-                buf.clear();
+            let chunk = match tokio::time::timeout(stall, stream.next()).await {
+                Ok(Some(Ok(b))) => b,
+                Ok(Some(Err(e))) => {
+                    if !buf.is_empty() {
+                        let _ = writer.write_at(offset, &buf).await;
+                    }
+                    return Err(CoreError::Http {
+                        status: None,
+                        message: e.to_string(),
+                    });
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    if !buf.is_empty() {
+                        let _ = writer.write_at(offset, &buf).await;
+                    }
+                    return Err(CoreError::Http {
+                        status: None,
+                        message: format!(
+                            "single-stream download stalled after {}s without data",
+                            stall.as_secs()
+                        ),
+                    });
+                }
+            };
+
+            limiter.throttle(download_id, chunk.len()).await;
+            if let Some(st) = speed_tracker {
+                st.record_bytes(chunk.len());
+            }
+            buf.extend_from_slice(&chunk);
+            if buf.len() >= flush_size {
+                let len = buf.len() as u64;
+                let flushed = std::mem::replace(&mut buf, Vec::with_capacity(flush_size));
+                buf = writer.write_owned_buf_at(offset, flushed).await?;
+                offset += len;
             }
             if let Some(counter) = progress_counter {
                 counter.store((offset + buf.len() as u64) as i64, Ordering::Release);
             }
         }
+
         if !buf.is_empty() {
-            writer.write_at(offset, &buf).await?;
-            offset += buf.len() as u64;
+            let len = buf.len() as u64;
+            let _ = writer.write_owned_buf_at(offset, buf).await?;
+            offset += len;
             if let Some(counter) = progress_counter {
                 counter.store(offset as i64, Ordering::Release);
             }
@@ -1349,6 +2102,72 @@ impl HttpProtocolHandler {
             mime_type: parsed_meta.mime_type,
             final_url: final_url.to_string(),
         })
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let lower = host.trim().to_ascii_lowercase();
+    lower.is_empty() || lower == "localhost" || lower == "127.0.0.1" || lower == "::1"
+}
+
+fn compute_backoff_delay(base_retry_delay_ms: u64, attempt: u32) -> Duration {
+    let base = base_retry_delay_ms.clamp(100, 5_000);
+    let shift = attempt.saturating_sub(1).min(6);
+    let exp = base.saturating_mul(1u64 << shift).min(15_000);
+    let jitter = rand::thread_rng().gen_range(25..=200);
+    Duration::from_millis((exp + jitter).min(15_200))
+}
+
+async fn wait_for_host_connectivity(
+    host: &str,
+    heavy_marathon_mode: bool,
+    cancel_flag: &AtomicBool,
+) {
+    if host.is_empty() || is_loopback_host(host) {
+        return;
+    }
+    let max_wait = if heavy_marathon_mode {
+        Duration::from_secs(60 * 60)
+    } else {
+        Duration::from_secs(5 * 60)
+    };
+    let deadline = tokio::time::Instant::now() + max_wait;
+
+    // Quick initial check: if DNS still resolves immediately, the outage is server-side not local network.
+    if tokio::time::timeout(Duration::from_secs(2), tokio::net::lookup_host((host, 443)))
+        .await
+        .is_ok_and(|r| r.is_ok())
+    {
+        return;
+    }
+
+    crate::ActivityLog::record(
+        "WARN",
+        "HTTP",
+        &format!(
+            "Network connectivity lost for '{host}'; freezing worker and waiting up to {}m for reconnect...",
+            max_wait.as_secs() / 60
+        ),
+    );
+
+    while tokio::time::Instant::now() < deadline {
+        if cancel_flag.load(Ordering::Acquire) {
+            return;
+        }
+        if tokio::time::timeout(Duration::from_secs(2), tokio::net::lookup_host((host, 443)))
+            .await
+            .is_ok_and(|r| r.is_ok())
+        {
+            crate::ActivityLog::record(
+                "INFO",
+                "HTTP",
+                &format!("Network connectivity restored for '{host}'; resuming download."),
+            );
+            return;
+        }
+        if !sleep_cancellable(Duration::from_secs(3), cancel_flag).await {
+            return;
+        }
     }
 }
 
@@ -1365,30 +2184,6 @@ async fn sleep_cancellable(duration: Duration, cancel_flag: &AtomicBool) -> bool
         let step = (deadline - now).min(Duration::from_millis(100));
         tokio::time::sleep(step).await;
     }
-}
-
-async fn flush_clamped(
-    writer: &ZeroMergeFileWriter,
-    coordinator: &SegmentCoordinator,
-    lease: &mut crate::engine::segment_coordinator::SegmentLease,
-    write_offset: &mut u64,
-    write_buf: &mut Vec<u8>,
-) -> Result<()> {
-    if write_buf.is_empty() {
-        return Ok(());
-    }
-    let allowed = (lease.end_offset() - (*write_offset as i64) + 1).max(0) as usize;
-    let clamped = write_buf.len().min(allowed);
-    if clamped > 0 {
-        writer
-            .write_at(*write_offset, &write_buf[..clamped])
-            .await?;
-        *write_offset += clamped as u64;
-        lease.current_offset = *write_offset as i64;
-        coordinator.report_progress(lease.chunk_index, lease.current_offset);
-    }
-    write_buf.clear();
-    Ok(())
 }
 
 fn parse_probe_headers(final_url: &Url, headers: &HeaderMap, is_partial: bool) -> ProbeResult {
@@ -1416,7 +2211,12 @@ fn parse_probe_headers(final_url: &Url, headers: &HeaderMap, is_partial: bool) -
             .map(|s| s.to_ascii_lowercase().contains("bytes"))
             .unwrap_or(false);
 
-    let suggested_filename = headers
+    let mime_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(ToOwned::to_owned);
+
+    let raw_suggested = headers
         .get(header::CONTENT_DISPOSITION)
         .and_then(|v| v.to_str().ok())
         .and_then(parse_content_disposition_filename)
@@ -1427,6 +2227,9 @@ fn parse_probe_headers(final_url: &Url, headers: &HeaderMap, is_partial: bool) -
                 .filter(|s| !s.is_empty())
                 .map(sanitize_filename)
         });
+
+    let suggested_filename =
+        raw_suggested.map(|name| ensure_extension_from_mime_type(&name, mime_type.as_deref()));
 
     ProbeResult {
         final_url: final_url.to_string(),
@@ -1440,10 +2243,7 @@ fn parse_probe_headers(final_url: &Url, headers: &HeaderMap, is_partial: bool) -
             .get(header::LAST_MODIFIED)
             .and_then(|v| v.to_str().ok())
             .map(ToOwned::to_owned),
-        mime_type: headers
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .map(ToOwned::to_owned),
+        mime_type,
         suggested_filename,
     }
 }

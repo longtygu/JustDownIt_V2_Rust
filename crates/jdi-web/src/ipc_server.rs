@@ -456,6 +456,18 @@ impl IpcProcessor {
                 else {
                     return error_ack(req_id, "Missing download URL.");
                 };
+                if raw_url.chars().any(char::is_control) {
+                    return error_ack(req_id, "Invalid download URL.");
+                }
+                let Ok(parsed_url) = Url::parse(raw_url) else {
+                    return error_ack(req_id, "Invalid download URL.");
+                };
+                if !matches!(
+                    parsed_url.scheme().to_ascii_lowercase().as_str(),
+                    "http" | "https" | "ftp" | "ftps" | "sftp" | "magnet"
+                ) {
+                    return error_ack(req_id, "Unsupported download URL scheme.");
+                }
                 let filename = env
                     .filename
                     .as_deref()
@@ -922,6 +934,22 @@ fn validate_loopback_headers(
             r#"{"ok":false,"message":"Missing Origin on preflight."}"#,
         )
             .into_response());
+    }
+
+    if let Some(fetch_site) = headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !fetch_site.eq_ignore_ascii_case("none") {
+            return Err((
+                StatusCode::FORBIDDEN,
+                [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
+                r#"{"ok":false,"message":"Untrusted Sec-Fetch-Site context."}"#,
+            )
+                .into_response());
+        }
     }
 
     let client_hdr = headers

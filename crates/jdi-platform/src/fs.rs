@@ -9,6 +9,9 @@ pub struct OsPlatformFs;
 
 impl PlatformFs for OsPlatformFs {
     fn preallocate_sparse(&self, file: &File, total_bytes: u64) -> Result<()> {
+        const SPARSE_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
+        const NON_SPARSE_MAX_PREALLOC_BYTES: u64 = 64 * 1024 * 1024;
+
         if total_bytes == 0 {
             return Ok(());
         }
@@ -19,25 +22,40 @@ impl PlatformFs for OsPlatformFs {
             use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
             use windows_sys::Win32::System::IO::DeviceIoControl;
 
-            let handle = file.as_raw_handle();
-            let mut bytes_returned: u32 = 0;
-            // SAFETY: `handle` is a valid open Windows file handle borrowed from `file`.
-            // `FSCTL_SET_SPARSE` requires no input/output buffer and fails harmlessly on non-NTFS volumes.
-            let _ = unsafe {
-                DeviceIoControl(
-                    handle,
-                    FSCTL_SET_SPARSE,
-                    std::ptr::null(),
-                    0,
-                    std::ptr::null_mut(),
-                    0,
-                    &mut bytes_returned,
-                    std::ptr::null_mut(),
-                )
+            let sparse_ok = if total_bytes >= SPARSE_THRESHOLD_BYTES {
+                let handle = file.as_raw_handle();
+                let mut bytes_returned: u32 = 0;
+                // SAFETY: `handle` is a valid open Windows file handle borrowed from `file`.
+                // `FSCTL_SET_SPARSE` requires no input/output buffer and returns 0 on non-NTFS volumes.
+                unsafe {
+                    DeviceIoControl(
+                        handle,
+                        FSCTL_SET_SPARSE,
+                        std::ptr::null(),
+                        0,
+                        std::ptr::null_mut(),
+                        0,
+                        &mut bytes_returned,
+                        std::ptr::null_mut(),
+                    ) != 0
+                }
+            } else {
+                false
             };
+
+            // Only call `set_len` when sparse allocation succeeded or file is <= 64 MiB.
+            // On FAT32/exFAT drives where FSCTL_SET_SPARSE is unsupported, calling `set_len`
+            // on a multi-GB file would synchronously zero-fill the entire drive and stall startup.
+            if sparse_ok || total_bytes <= NON_SPARSE_MAX_PREALLOC_BYTES {
+                file.set_len(total_bytes)?;
+            }
         }
 
-        file.set_len(total_bytes)?;
+        #[cfg(not(windows))]
+        {
+            file.set_len(total_bytes)?;
+        }
+
         Ok(())
     }
 

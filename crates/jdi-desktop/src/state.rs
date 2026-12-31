@@ -325,6 +325,7 @@ pub struct BatchDownloadForm {
 #[derive(Debug, Clone, Default)]
 pub struct MediaDownloadForm {
     pub url: String,
+    pub suggested_title: String,
     pub save_dir: String,
     pub format_id: String,
     pub audio_only: bool,
@@ -1724,8 +1725,8 @@ impl JustDownItApp {
                         ),
                     );
                     self.activity_log_preview = ActivityLog::snapshot(240);
-                    self.yt_dlp_installed = backend.tool_updater.yt_dlp_status().is_installed;
-                    self.ffmpeg_installed = backend.tool_updater.ffmpeg_status().is_installed;
+                    self.yt_dlp_installed = backend.media_engine.is_available();
+                    self.ffmpeg_installed = backend.media_engine.is_ffmpeg_available();
                     self.browser_dl_rx = Some(backend.ipc_bridge.subscribe_download_intercepted());
                     self.browser_media_rx =
                         Some(backend.ipc_bridge.subscribe_media_download_requested());
@@ -2100,13 +2101,32 @@ impl JustDownItApp {
                         &format!("Media request captured: {}", ev.url),
                     );
                     self.media_form.url = ev.url;
+                    self.media_form.suggested_title = ev.title.unwrap_or_default();
                     self.media_form.cookies = ev.cookies.unwrap_or_default();
                     self.media_form.referer = ev.referer.unwrap_or_default();
                     self.media_form.user_agent = ev.user_agent.unwrap_or_default();
+                    self.media_form.info = None;
+                    self.media_form.error = None;
                     let raw_preset = ev.format_preset.unwrap_or_default();
-                    self.media_form.format_id =
-                        jdi_core::media::yt_dlp::normalize_yt_dlp_format_id(&raw_preset, false);
+                    let preset_lower = raw_preset.trim().to_ascii_lowercase();
+                    if matches!(
+                        preset_lower.as_str(),
+                        "mp3" | "audio" | "m4a" | "flac" | "opus" | "wav" | "aac"
+                    ) {
+                        self.media_form.audio_only = true;
+                        self.media_form.audio_extract_format = if preset_lower == "audio" {
+                            "mp3".to_string()
+                        } else {
+                            preset_lower
+                        };
+                        self.media_form.format_id = "bestaudio/best".to_string();
+                    } else {
+                        self.media_form.audio_only = false;
+                        self.media_form.format_id =
+                            jdi_core::media::yt_dlp::normalize_yt_dlp_format_id(&raw_preset, false);
+                    }
                     tasks.push(self.open_or_focus_window(WindowKind::MediaDownload));
+                    tasks.push(self.update(Message::MediaProbe));
                 }
 
                 let mut queue_ev = None;
@@ -3174,12 +3194,21 @@ impl JustDownItApp {
                 let url = self.media_form.url.trim().to_string();
                 let cookies =
                     (!self.media_form.cookies.is_empty()).then(|| self.media_form.cookies.clone());
+                let referer = (!self.media_form.referer.trim().is_empty())
+                    .then(|| self.media_form.referer.trim().to_string());
+                let user_agent = (!self.media_form.user_agent.trim().is_empty())
+                    .then(|| self.media_form.user_agent.trim().to_string());
                 self.media_form.probing = true;
                 self.media_form.error = None;
                 Task::perform(
                     async move {
                         b.media_engine
-                            .probe_formats(&url, cookies.as_deref())
+                            .probe_formats_with_context(
+                                &url,
+                                cookies.as_deref(),
+                                referer.as_deref(),
+                                user_agent.as_deref(),
+                            )
                             .await
                             .map_err(|e| e.to_string())
                     },
@@ -3240,8 +3269,21 @@ impl JustDownItApp {
                     SponsorBlockMode::Off => {}
                 }
 
+                let suggested_name = self
+                    .media_form
+                    .info
+                    .as_ref()
+                    .map(|i| i.title.trim())
+                    .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("Untitled Media"))
+                    .or_else(|| {
+                        let t = self.media_form.suggested_title.trim();
+                        (!t.is_empty()).then_some(t)
+                    })
+                    .map(jdi_core::text::sanitize_filename);
+
                 let req = DownloadRequest {
                     url,
+                    filename: suggested_name,
                     save_directory: if self.media_form.save_dir.trim().is_empty() {
                         self.settings.default_download_directory.clone()
                     } else {

@@ -62,7 +62,7 @@ pub struct HttpPartPreviewServer;
 impl HttpPartPreviewServer {
     pub async fn start(part_path: PathBuf, total_bytes: u64) -> Result<PreviewHandle> {
         let mut token_bytes = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut token_bytes);
+        rand::rngs::OsRng.fill_bytes(&mut token_bytes);
         let token = hex::encode(token_bytes);
 
         let state = PreviewState {
@@ -205,6 +205,8 @@ async fn handle_preview(
                 header::CONTENT_RANGE,
                 format!("bytes {start}-{end}/{total_len}"),
             )
+            .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+            .header(header::CACHE_CONTROL, "no-store")
             .body(Body::from_stream(body_stream))
             .unwrap()
     } else {
@@ -212,6 +214,8 @@ async fn handle_preview(
             .status(StatusCode::OK)
             .header(header::ACCEPT_RANGES, "bytes")
             .header(header::CONTENT_LENGTH, content_len)
+            .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+            .header(header::CACHE_CONTROL, "no-store")
             .body(Body::from_stream(body_stream))
             .unwrap()
     }

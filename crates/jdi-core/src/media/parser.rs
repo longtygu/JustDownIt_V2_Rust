@@ -50,7 +50,7 @@ fn progress_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)^\[download\]\s+(?P<pct>\d+(?:\.\d+)?)%\s+of\s+~?(?P<total>\d+(?:\.\d+)?)(?P<tunit>[KMGTP]?i?B)(?:\s+in\s+\d{2}:\d{2}(?::\d{2})?)?\s+at\s+(?P<speed>\d+(?:\.\d+)?)(?P<sunit>[KMGTP]?i?B)/s(?:\s+ETA\s+(?P<eta>\d{2}:\d{2}(?::\d{2})?))?",
+            r"(?i)^\[download\]\s+(?P<pct>\d+(?:\.\d+)?)%\s+of\s+~?\s*(?P<total>\d+(?:\.\d+)?)(?P<tunit>[KMGTP]?i?B)(?:\s+in\s+\d{2}:\d{2}(?::\d{2})?)?\s+at\s+(?:(?P<speed>\d+(?:\.\d+)?)(?P<sunit>[KMGTP]?i?B)/s|Unknown\s*B/s)(?:\s+ETA\s+(?:(?P<eta>\d{2}:\d{2}(?::\d{2})?)|Unknown))?",
         )
         .expect("valid yt-dlp progress regex")
     })
@@ -66,9 +66,8 @@ impl YtDlpParser {
         let root: Value = serde_json::from_str(json)?;
         let title = get_string(&root, "title").unwrap_or_else(|| "Untitled Media".to_string());
         let uploader = get_string(&root, "uploader").or_else(|| get_string(&root, "channel"));
-        let duration = get_f64(&root, "duration")
-            .filter(|&d| d >= 0.0 && d.is_finite())
-            .map(Duration::from_secs_f64);
+        let duration_secs = get_f64(&root, "duration").filter(|&d| d >= 0.0 && d.is_finite());
+        let duration = duration_secs.map(Duration::from_secs_f64);
         let thumbnail_url = get_string(&root, "thumbnail");
 
         let mut formats = Vec::new();
@@ -89,11 +88,27 @@ impl YtDlpParser {
                 let width = get_i32(f, "width");
                 let height = get_i32(f, "height");
                 let fps = get_f64(f, "fps");
-                let vcodec = get_string(f, "vcodec");
+                let mut vcodec = get_string(f, "vcodec");
                 let acodec = get_string(f, "acodec");
                 let hdr = get_string(f, "dynamic_range");
-                let filesize = get_i64(f, "filesize").or_else(|| get_i64(f, "filesize_approx"));
+                let mut filesize = get_i64(f, "filesize").or_else(|| get_i64(f, "filesize_approx"));
+                if filesize.is_none_or(|s| s <= 0) {
+                    if let (Some(dur), Some(tbr)) = (duration_secs, get_f64(f, "tbr")) {
+                        if dur > 0.0 && tbr > 0.0 {
+                            filesize = Some((tbr * 1000.0 / 8.0 * dur).round() as i64);
+                        }
+                    }
+                }
                 let note = get_string(f, "format_note");
+                let protocol = get_string(f, "protocol");
+                if vcodec.as_deref().is_none_or(|v| v.trim().is_empty())
+                    && (height.is_some_and(|h| h > 0) || width.is_some_and(|w| w > 0))
+                    && protocol
+                        .as_deref()
+                        .is_some_and(|p| p.to_ascii_lowercase().contains("m3u8"))
+                {
+                    vcodec = Some("hls".to_string());
+                }
 
                 let res_label = match height {
                     Some(h) if h > 0 => format!("{h}p"),
@@ -170,14 +185,18 @@ impl YtDlpParser {
         let pct: f64 = caps.name("pct")?.as_str().parse().ok()?;
         let total_val: f64 = caps.name("total")?.as_str().parse().ok()?;
         let total_mult = unit_multiplier(caps.name("tunit")?.as_str());
-        let speed_val: f64 = caps.name("speed")?.as_str().parse().ok()?;
-        let speed_mult = unit_multiplier(caps.name("sunit")?.as_str());
+        let speed_bps = match (caps.name("speed"), caps.name("sunit")) {
+            (Some(sv), Some(su)) => {
+                sv.as_str().parse::<f64>().unwrap_or(0.0) * unit_multiplier(su.as_str())
+            }
+            _ => 0.0,
+        };
         let eta = caps.name("eta").and_then(|m| parse_eta(m.as_str()));
 
         Some(MediaProgressUpdate {
             percent: pct.clamp(0.0, 100.0),
             total_bytes: (total_val * total_mult).round() as i64,
-            speed_bps: speed_val * speed_mult,
+            speed_bps,
             eta,
         })
     }

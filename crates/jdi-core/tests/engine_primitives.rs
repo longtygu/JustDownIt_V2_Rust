@@ -337,3 +337,112 @@ async fn test_bandwidth_limiter_enforces_rate_across_concurrent_workers() {
         "concurrent workers bypassed bandwidth limit: elapsed {elapsed:?}"
     );
 }
+
+#[test]
+fn test_segment_coordinator_buffered_offset_prevents_steal_inside_unflushed_bytes() {
+    let total: i64 = 4 * 1024 * 1024; // 4 MiB
+    let initial = SegmentCoordinator::create_initial_chunks("dl-buf", total, 1, true, false);
+    assert_eq!(initial.len(), 1);
+    let coord = SegmentCoordinator::new(initial);
+
+    let lease0 = coord.try_acquire_next(0).expect("worker 0 lease");
+    // Worker 0 claims 3 MiB into RAM double buffer without flushing to disk yet (`current_offset` stays 0).
+    let claimed_bytes = 3 * 1024 * 1024usize;
+    let (accepted, write_off, reached_end) = coord
+        .try_claim_bytes(lease0.chunk_index, claimed_bytes)
+        .expect("claim bytes");
+    assert_eq!(accepted, claimed_bytes);
+    assert_eq!(write_off, 0);
+    assert!(!reached_end);
+
+    // Remaining unbuffered bytes = 1 MiB (> 512 KiB): worker 1 MUST steal strictly >= 3 MiB!
+    let lease1 = coord
+        .try_steal_work(1)
+        .expect("worker 1 steals past buffered_offset");
+    assert!(
+        lease1.start_offset >= claimed_bytes as i64,
+        "stolen start {} overlapped unflushed RAM bytes [0..{claimed_bytes})",
+        lease1.start_offset
+    );
+    assert_eq!(lease0.end_offset() + 1, lease1.start_offset);
+    assert_eq!(lease1.end_offset(), total - 1);
+}
+
+#[tokio::test]
+async fn test_chunk_buffered_writer_ping_pong_out_of_order_and_flush_preserves_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let temp_path = dir.path().join("pingpong.bin.jdi.part");
+    let final_path = dir.path().join("pingpong.bin");
+
+    let total: usize = 1024 * 1024; // 1 MiB
+    let expected: Vec<u8> = (0..total).map(|i| ((i * 37 + 13) % 256) as u8).collect();
+
+    let fs = Arc::new(OsPlatformFs);
+    let bp = Arc::new(DiskBackpressureController::new(16));
+    let writer = Arc::new(
+        ZeroMergeFileWriter::open(temp_path, Some(total as u64), fs, bp, 128 * 1024).unwrap(),
+    );
+
+    let chunks = SegmentCoordinator::create_initial_chunks("dl-pp", total as i64, 2, true, false);
+    assert_eq!(chunks.len(), 2);
+    let coord = Arc::new(SegmentCoordinator::new(chunks));
+
+    let l0 = coord.try_acquire_next(0).unwrap();
+    let l1 = coord.try_acquire_next(1).unwrap();
+
+    // Two concurrent ping-pong writers writing in 64 KiB slices out of order.
+    let mut bw0 = writer.create_buffered_writer(128 * 1024);
+    let mut bw1 = writer.create_buffered_writer(128 * 1024);
+
+    let mid = (l0.end_offset() + 1) as usize;
+    let mut off1 = mid;
+    while off1 < total {
+        let end = (off1 + 65536).min(total);
+        let (acc, wo, _) = coord.try_claim_bytes(l1.chunk_index, end - off1).unwrap();
+        bw1.append(wo, &expected[off1..off1 + acc], &coord, l1.chunk_index)
+            .await
+            .unwrap();
+        off1 += acc;
+    }
+    bw1.flush(&coord, l1.chunk_index).await.unwrap();
+    coord.mark_completed(l1.chunk_index);
+
+    let mut off0 = 0usize;
+    while off0 < mid {
+        let end = (off0 + 49152).min(mid);
+        let (acc, wo, _) = coord.try_claim_bytes(l0.chunk_index, end - off0).unwrap();
+        bw0.append(wo, &expected[off0..off0 + acc], &coord, l0.chunk_index)
+            .await
+            .unwrap();
+        off0 += acc;
+    }
+    bw0.flush(&coord, l0.chunk_index).await.unwrap();
+    coord.mark_completed(l0.chunk_index);
+
+    assert!(coord.is_all_completed());
+    assert_eq!(coord.downloaded_bytes(), total as i64);
+    writer.finalize(&final_path).await.unwrap();
+    let actual = tokio::fs::read(&final_path).await.unwrap();
+    assert_eq!(actual, expected);
+}
+
+#[tokio::test]
+async fn test_speed_tracker_rolling_window_decays_to_zero_when_stalled() {
+    use jdi_core::engine::speed_tracker::SpeedTracker;
+
+    let tracker = SpeedTracker::new();
+    tracker.record_bytes(1024 * 1024); // 1 MiB
+    let active_speed = tracker.current_speed_bps();
+    assert!(
+        active_speed > 100_000.0,
+        "expected positive active rolling speed, got {active_speed}"
+    );
+
+    // Wait > 3.1s with zero incoming bytes -> rolling speed must decay cleanly to 0 B/s!
+    tokio::time::sleep(Duration::from_millis(3200)).await;
+    let stalled_speed = tracker.current_speed_bps();
+    assert_eq!(
+        stalled_speed, 0.0,
+        "rolling window speed must decay to 0 when stalled, got {stalled_speed}"
+    );
+}

@@ -108,13 +108,17 @@ impl DesktopBackend {
             settings.clone(),
         ));
 
-        // Always pass the managed bin/ffmpeg path; YtDlpMediaEngine & PostProcessor check `.exists()`
-        // dynamically at execution time so newly downloaded FFmpeg works immediately without restart.
+        let tool_updater = Arc::new(MediaToolUpdaterService::new(paths.bin_dir()));
+
+        // Always pass the managed bin/ffmpeg path + install_dir + tool_updater so YtDlpMediaEngine
+        // resolves tools across bin/ + install_dir + PATH and auto-bootstraps missing tools seamlessly.
         let ffmpeg_managed = Some(paths.ffmpeg_path());
-        let media_engine = Arc::new(YtDlpMediaEngine::new(
+        let media_engine = Arc::new(YtDlpMediaEngine::with_updater(
             paths.yt_dlp_path(),
             ffmpeg_managed.clone(),
+            Some(paths.install_dir().to_path_buf()),
             paths.base_dir().join("tmp"),
+            tool_updater.clone(),
         ));
         let media_converter = Arc::new(MediaConverterService::new(ffmpeg_managed.clone()));
         let post_processor = Arc::new(PostProcessor::with_hooks(
@@ -144,7 +148,6 @@ impl DesktopBackend {
 
         let eco_power = Arc::new(EcoPowerService::new(platform.power(), settings.clone()));
         engine.set_eco_power(eco_power.clone());
-        let tool_updater = Arc::new(MediaToolUpdaterService::new(paths.bin_dir()));
         let app_updater = Arc::new(GitHubAppUpdater::new(
             env!("CARGO_PKG_VERSION"),
             paths.install_dir().to_path_buf(),

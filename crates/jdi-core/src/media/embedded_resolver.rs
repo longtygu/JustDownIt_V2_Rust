@@ -180,7 +180,7 @@ impl EmbeddedMediaStreamResolver {
         let base_uri = Url::parse(page_url.trim()).ok()?;
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(8))
-            .redirect(reqwest::redirect::Policy::limited(5))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .ok()?;
 
@@ -249,6 +249,7 @@ impl EmbeddedMediaStreamResolver {
             }
         }
 
+        direct.retain(|c| crate::protocols::debrid::is_safe_public_http_url(&c.stream_url));
         if direct.is_empty() {
             return None;
         }
@@ -503,20 +504,61 @@ async fn fetch_html_bounded(
     user_agent: Option<&str>,
     timeout: Duration,
 ) -> Option<String> {
-    let mut req = client.get(uri.clone()).header(
-        header::USER_AGENT,
-        user_agent
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(DEFAULT_UA),
+    const MAX_REDIRECTS: usize = 5;
+    let origin_key = (
+        uri.scheme().to_ascii_lowercase(),
+        uri.host_str().map(str::to_ascii_lowercase),
+        uri.port_or_known_default(),
     );
-    if let Some(c) = cookies.filter(|s| !s.trim().is_empty()) {
-        req = req.header(header::COOKIE, c);
-    }
-    if let Some(r) = referer.filter(|s| !s.trim().is_empty()) {
-        req = req.header(header::REFERER, r);
+    let mut current = uri.clone();
+    let mut active_cookies = cookies.filter(|s| !s.trim().is_empty());
+
+    let mut resp = None;
+    for _ in 0..=MAX_REDIRECTS {
+        if !crate::protocols::debrid::is_safe_public_http_url_async(&current).await {
+            return None;
+        }
+        let mut req = client.get(current.clone()).header(
+            header::USER_AGENT,
+            user_agent
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(DEFAULT_UA),
+        );
+        if let Some(c) = active_cookies {
+            req = req.header(header::COOKIE, c);
+        }
+        if let Some(r) = referer.filter(|s| !s.trim().is_empty()) {
+            req = req.header(header::REFERER, r);
+        }
+
+        let r = tokio::time::timeout(timeout, req.send()).await.ok()?.ok()?;
+        if r.status().is_redirection() {
+            if let Some(loc) = r
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+            {
+                let next = current.join(loc).ok()?;
+                if !matches!(next.scheme(), "http" | "https") {
+                    return None;
+                }
+                let next_key = (
+                    next.scheme().to_ascii_lowercase(),
+                    next.host_str().map(str::to_ascii_lowercase),
+                    next.port_or_known_default(),
+                );
+                if next_key != origin_key {
+                    active_cookies = None;
+                }
+                current = next;
+                continue;
+            }
+        }
+        resp = Some(r);
+        break;
     }
 
-    let resp = tokio::time::timeout(timeout, req.send()).await.ok()?.ok()?;
+    let resp = resp?;
     if !resp.status().is_success() {
         return None;
     }

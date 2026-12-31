@@ -37,12 +37,23 @@ pub fn is_safe_public_http_url(raw: &str) -> bool {
     if !matches!(parsed.scheme(), "http" | "https") {
         return false;
     }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
     let Some(host) = parsed.host_str() else {
         return false;
     };
     let clean_host = host.trim_matches(['[', ']']);
-    if clean_host.eq_ignore_ascii_case("localhost")
-        || clean_host.to_ascii_lowercase().ends_with(".localhost")
+    if clean_host.is_empty() {
+        return false;
+    }
+    let lower = clean_host.to_ascii_lowercase();
+    if lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+        || lower == "metadata.google.internal"
+        || lower == "instance-data"
     {
         return false;
     }
@@ -52,28 +63,82 @@ pub fn is_safe_public_http_url(raw: &str) -> bool {
     true
 }
 
-fn is_non_public_ip(ip: IpAddr) -> bool {
+/// Returns true for addresses that are always blocked (cloud metadata / link-local / unspecified /
+/// broadcast / multicast), even on local or LAN downloads.
+pub fn is_blocked_always_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
-            v4.is_loopback()
-                || v4.is_private()
+            v4.octets()[0] == 0
                 || v4.is_link_local()
                 || v4.is_unspecified()
                 || v4.is_broadcast()
                 || v4.is_multicast()
-                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_blocked_always_ip(IpAddr::V4(mapped));
+            }
+            let segs = v6.segments();
+            let is_aws_ec2_meta = segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
+            v6.is_unspecified()
+                || v6.is_multicast()
+                || (segs[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
+                || is_aws_ec2_meta
+        }
+    }
+}
+
+pub fn is_non_public_ip(ip: IpAddr) -> bool {
+    if is_blocked_always_ip(ip) {
+        return true;
+    }
+    match ip {
+        IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || (oct[0] == 100 && (oct[1] & 0b1100_0000) == 64) // CGNAT 100.64.0.0/10
+                || (oct[0] == 198 && (oct[1] & 0xfe) == 18) // Benchmarking 198.18.0.0/15
         }
         IpAddr::V6(v6) => {
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 return is_non_public_ip(IpAddr::V4(mapped));
             }
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (v6.segments()[0] & 0xfe00) == 0xfc00 // unique local fc00::/7
-                || (v6.segments()[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
+            v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00 // unique local fc00::/7
         }
     }
+}
+
+/// Validates a URL synchronously AND resolves DNS asynchronously (3s timeout) to ensure
+/// every resolved IP address is strictly public (defeating DNS-rebinding SSRF).
+pub async fn is_safe_public_http_url_async(url: &Url) -> bool {
+    if !is_safe_public_http_url(url.as_str()) {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let clean_host = host.trim_matches(['[', ']']);
+    if clean_host.parse::<IpAddr>().is_ok() {
+        return true;
+    }
+    let port = url.port_or_known_default().unwrap_or(80);
+    let Ok(Ok(addrs)) = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        tokio::net::lookup_host((clean_host, port)),
+    )
+    .await
+    else {
+        return false;
+    };
+    let mut saw_any = false;
+    for addr in addrs {
+        saw_any = true;
+        if is_non_public_ip(addr.ip()) {
+            return false;
+        }
+    }
+    saw_any
 }
 
 fn sanitize_reqwest_error(e: reqwest::Error) -> CoreError {
@@ -101,8 +166,9 @@ pub struct DebridService {
 impl DebridService {
     pub fn new(settings: PortableSettings) -> Self {
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(25))
-            .user_agent("JustDownIt/1.0.0")
+            .user_agent("JustDownIt/1.0.3")
             .build()
             .expect("reqwest client");
         Self {

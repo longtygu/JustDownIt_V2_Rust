@@ -76,13 +76,18 @@ pub struct TokioProcessRunner;
 #[async_trait]
 impl ProcessRunner for TokioProcessRunner {
     async fn run(&self, program: &str, args: &[String]) -> Result<i32> {
-        let mut child = tokio::process::Command::new(program)
-            .args(args)
+        let mut cmd = tokio::process::Command::new(program);
+        cmd.args(args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .spawn()?;
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = cmd.spawn()?;
         let status = tokio::time::timeout(std::time::Duration::from_secs(600), child.wait())
             .await
             .map_err(|_| {
@@ -490,13 +495,14 @@ impl PostProcessor {
             vec![
                 "x".to_string(),
                 "-y".to_string(),
-                "-snl".to_string(),
                 format!("-o{}", stage_dir.display()),
                 "--".to_string(),
                 canon_archive.to_string_lossy().into_owned(),
             ]
         } else if name == "bsdtar" {
             vec![
+                "--no-same-owner".to_string(),
+                "--no-same-permissions".to_string(),
                 "-xf".to_string(),
                 canon_archive.to_string_lossy().into_owned(),
                 "-C".to_string(),

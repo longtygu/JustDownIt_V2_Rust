@@ -6,5 +6,6 @@ pub mod hash_verifier;
 pub mod preview_server;
 pub mod remote_zip;
 pub mod segment_coordinator;
+pub mod speed_tracker;
 pub mod zero_merge_writer;
 pub mod zone;

@@ -579,12 +579,21 @@ impl MediaConverterService {
             });
         };
 
-        let out = Command::new(ffmpeg)
-            .args(["-hide_banner", "-i"])
+        let mut cmd = Command::new(ffmpeg);
+        cmd.args(["-hide_banner", "-i"])
             .arg(input_path)
             .stdin(Stdio::null())
-            .output()
-            .await?;
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let out = tokio::time::timeout(Duration::from_secs(15), cmd.output())
+            .await
+            .map_err(|_| CoreError::Internal("FFmpeg media probe timed out".into()))??;
         let stderr = String::from_utf8_lossy(&out.stderr);
         Ok(parse_probe_output(&full_str, size_bytes, &stderr))
     }
@@ -835,13 +844,18 @@ async fn run_ffmpeg_with_progress<F>(
 where
     F: FnMut(f64),
 {
-    let mut child = Command::new(ffmpeg)
-        .args(args)
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd.spawn()?;
 
     // Concurrently drain stderr in a bounded buffer so FFmpeg never deadlocks on a full OS pipe.
     let stderr_handle = child.stderr.take().map(|mut stderr| {

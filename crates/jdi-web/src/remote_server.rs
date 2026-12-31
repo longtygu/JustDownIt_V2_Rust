@@ -57,13 +57,25 @@ pub fn is_blocked_metadata_url(url: &Url) -> bool {
         return true;
     };
     let clean = host.trim_matches(['[', ']']);
+    let lower = clean.to_ascii_lowercase();
+    if lower == "metadata.google.internal" || lower == "instance-data" {
+        return true;
+    }
     if let Ok(ip) = clean.parse::<IpAddr>() {
         return match ip {
-            IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified() || v4.is_multicast(),
+            IpAddr::V4(v4) => {
+                v4.octets()[0] == 0
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_broadcast()
+                    || v4.is_multicast()
+            }
             IpAddr::V6(v6) => {
                 if let Some(mapped) = v6.to_ipv4_mapped() {
-                    return mapped.is_link_local()
+                    return mapped.octets()[0] == 0
+                        || mapped.is_link_local()
                         || mapped.is_unspecified()
+                        || mapped.is_broadcast()
                         || mapped.is_multicast();
                 }
                 v6.is_unspecified()

@@ -948,3 +948,430 @@ async fn test_five_performance_modes_distinct_engine_policies_and_parallel_chunk
     .unwrap();
     assert_eq!(actual_sha, expected_sha);
 }
+
+#[tokio::test]
+async fn test_excess_worker_403_yields_cleanly_without_aborting_download() {
+    let payload: Vec<u8> = (0..(4 * 1024 * 1024))
+        .map(|i| ((i * 19 + 3) % 256) as u8)
+        .collect();
+    let expected_sha = hex::encode(Sha256::digest(&payload));
+
+    let active_conns = Arc::new(AtomicUsize::new(0));
+    let payload_shared = Arc::new(payload);
+    let active_c = Arc::clone(&active_conns);
+    let pay_c = Arc::clone(&payload_shared);
+
+    let app = Router::new().route(
+        "/strict403.bin",
+        get(move |headers: HeaderMap| {
+            let active = Arc::clone(&active_c);
+            let data = Arc::clone(&pay_c);
+            async move {
+                let prev = active.fetch_add(1, Ordering::SeqCst);
+                if prev >= 2 {
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    return StatusCode::FORBIDDEN.into_response();
+                }
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                let resp = serve_bytes(&data, &headers, "\"etag-strict403\"", "strict403.bin");
+                active.fetch_sub(1, Ordering::SeqCst);
+                resp
+            }
+        })
+        .head({
+            let data = Arc::clone(&payload_shared);
+            move |headers: HeaderMap| {
+                let data = Arc::clone(&data);
+                async move { serve_bytes(&data, &headers, "\"etag-strict403\"", "strict403.bin") }
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo) = setup_engine(dir.path()).await;
+
+    let item = engine
+        .enqueue(DownloadRequest {
+            url: format!("http://127.0.0.1:{}/strict403.bin", addr.port()),
+            save_directory: dir.path().join("downloads").to_string_lossy().into_owned(),
+            max_connections: Some(8),
+            auto_start: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let status = wait_terminal(&repo, &item.id).await;
+    assert_eq!(
+        status,
+        DownloadStatus::Completed,
+        "download must complete cleanly when excess workers receive HTTP 403"
+    );
+    let final_item = repo.get_by_id(&item.id).await.unwrap().unwrap();
+    let actual_sha = HashVerifier::compute(
+        std::path::Path::new(&final_item.final_path),
+        HashAlgorithmType::Sha256,
+    )
+    .await
+    .unwrap();
+    assert_eq!(actual_sha, expected_sha);
+}
+
+#[tokio::test]
+async fn test_mid_download_expired_cdn_url_self_heals_from_original_redirector() {
+    let payload: Vec<u8> = (0..(3 * 1024 * 1024))
+        .map(|i| ((i * 41 + 9) % 256) as u8)
+        .collect();
+    let expected_sha = hex::encode(Sha256::digest(&payload));
+
+    let v1_hits = Arc::new(AtomicUsize::new(0));
+    let token_ver = Arc::new(AtomicUsize::new(1));
+    let payload_shared = Arc::new(payload);
+
+    let tv_redir = Arc::clone(&token_ver);
+    let v1_hits_c = Arc::clone(&v1_hits);
+    let tv_v1 = Arc::clone(&token_ver);
+    let pay_v1 = Arc::clone(&payload_shared);
+    let pay_v2 = Arc::clone(&payload_shared);
+
+    let app = Router::new()
+        .route(
+            "/download/file.iso",
+            get({
+                let tv = Arc::clone(&tv_redir);
+                move || {
+                    let tv = Arc::clone(&tv);
+                    async move {
+                        let ver = tv.load(Ordering::SeqCst);
+                        Response::builder()
+                            .status(StatusCode::FOUND)
+                            .header(header::LOCATION, format!("/cdn/file.iso?v={ver}"))
+                            .body(Body::empty())
+                            .unwrap()
+                    }
+                }
+            })
+            .head({
+                let tv = Arc::clone(&tv_redir);
+                move || {
+                    let tv = Arc::clone(&tv);
+                    async move {
+                        let ver = tv.load(Ordering::SeqCst);
+                        Response::builder()
+                            .status(StatusCode::FOUND)
+                            .header(header::LOCATION, format!("/cdn/file.iso?v={ver}"))
+                            .body(Body::empty())
+                            .unwrap()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/cdn/file.iso",
+            get(
+                move |axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>,
+                      headers: HeaderMap| {
+                    let hits = Arc::clone(&v1_hits_c);
+                    let tv = Arc::clone(&tv_v1);
+                    let d1 = Arc::clone(&pay_v1);
+                    let d2 = Arc::clone(&pay_v2);
+                    async move {
+                        if q.get("v").map(String::as_str) == Some("1") {
+                            let n = hits.fetch_add(1, Ordering::SeqCst);
+                            if n >= 1 {
+                                tv.store(2, Ordering::SeqCst);
+                                return StatusCode::FORBIDDEN.into_response();
+                            }
+                            return serve_bytes(&d1, &headers, "\"etag-cdn\"", "file.iso");
+                        }
+                        serve_bytes(&d2, &headers, "\"etag-cdn\"", "file.iso")
+                    }
+                },
+            )
+            .head({
+                let data = Arc::clone(&payload_shared);
+                move |headers: HeaderMap| {
+                    let data = Arc::clone(&data);
+                    async move { serve_bytes(&data, &headers, "\"etag-cdn\"", "file.iso") }
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo) = setup_engine(dir.path()).await;
+
+    let item = engine
+        .enqueue(DownloadRequest {
+            url: format!("http://127.0.0.1:{}/download/file.iso", addr.port()),
+            save_directory: dir.path().join("downloads").to_string_lossy().into_owned(),
+            max_connections: Some(2),
+            sequential_mode: true,
+            auto_start: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let status = wait_terminal(&repo, &item.id).await;
+    assert_eq!(
+        status,
+        DownloadStatus::Completed,
+        "expired redirected CDN URL must self-heal transparently from original_url"
+    );
+    let final_item = repo.get_by_id(&item.id).await.unwrap().unwrap();
+    let actual_sha = HashVerifier::compute(
+        std::path::Path::new(&final_item.final_path),
+        HashAlgorithmType::Sha256,
+    )
+    .await
+    .unwrap();
+    assert_eq!(actual_sha, expected_sha);
+}
+
+#[tokio::test]
+async fn test_failure_persists_chunks_and_resumes_from_exact_offset() {
+    let payload: Vec<u8> = (0..(3 * 1024 * 1024))
+        .map(|i| ((i * 61 + 17) % 256) as u8)
+        .collect();
+    let expected_sha = hex::encode(Sha256::digest(&payload));
+
+    let fail_after_first = Arc::new(AtomicBool::new(true));
+    let served_chunks = Arc::new(AtomicUsize::new(0));
+    let payload_shared = Arc::new(payload);
+
+    let fail_c = Arc::clone(&fail_after_first);
+    let served_c = Arc::clone(&served_chunks);
+    let pay_c = Arc::clone(&payload_shared);
+
+    let app = Router::new().route(
+        "/flaky.bin",
+        get(move |headers: HeaderMap| {
+            let fail = Arc::clone(&fail_c);
+            let served = Arc::clone(&served_c);
+            let data = Arc::clone(&pay_c);
+            async move {
+                let n = served.fetch_add(1, Ordering::SeqCst);
+                // Let first sequential chunk succeed, then fail subsequent chunks with 410 Gone.
+                if fail.load(Ordering::SeqCst) && n >= 1 {
+                    return StatusCode::GONE.into_response();
+                }
+                serve_bytes(&data, &headers, "\"etag-flaky\"", "flaky.bin")
+            }
+        })
+        .head({
+            let data = Arc::clone(&payload_shared);
+            move |headers: HeaderMap| {
+                let data = Arc::clone(&data);
+                async move { serve_bytes(&data, &headers, "\"etag-flaky\"", "flaky.bin") }
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo) = setup_engine(dir.path()).await;
+
+    let item = engine
+        .enqueue(DownloadRequest {
+            url: format!("http://127.0.0.1:{}/flaky.bin", addr.port()),
+            save_directory: dir.path().join("downloads").to_string_lossy().into_owned(),
+            max_connections: Some(2),
+            sequential_mode: true,
+            auto_start: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let failed_status = wait_terminal(&repo, &item.id).await;
+    assert_eq!(failed_status, DownloadStatus::Failed);
+    let failed_item = repo.get_by_id(&item.id).await.unwrap().unwrap();
+    assert!(
+        failed_item.downloaded_bytes > 0,
+        "failure handler must persist downloaded_bytes (> 0) for resume, got {}",
+        failed_item.downloaded_bytes
+    );
+    let saved_chunks = repo.get_chunks(&item.id).await.unwrap();
+    assert!(
+        saved_chunks
+            .iter()
+            .any(|c| c.state == jdi_core::models::ChunkState::Completed),
+        "failure handler must persist completed chunk progress in SQLite"
+    );
+
+    // Clear server fault and resume cleanly!
+    fail_after_first.store(false, Ordering::SeqCst);
+    engine.resume(&item.id).await.unwrap();
+    let resumed_status = wait_terminal(&repo, &item.id).await;
+    assert_eq!(resumed_status, DownloadStatus::Completed);
+    let final_item = repo.get_by_id(&item.id).await.unwrap().unwrap();
+    let actual_sha = HashVerifier::compute(
+        std::path::Path::new(&final_item.final_path),
+        HashAlgorithmType::Sha256,
+    )
+    .await
+    .unwrap();
+    assert_eq!(actual_sha, expected_sha);
+}
+
+#[test]
+fn test_host_resolver_parsers_gdrive_mediafire_gofile_archive() {
+    use jdi_core::protocols::host_resolvers::HostResolverService;
+
+    let gdrive_html = r##"
+        <html><body>
+            <span class="uc-name-size"><a href="#">HugeArchive_12GB.zip</a> (12G)</span>
+            <form id="download-form" action="https://drive.usercontent.google.com/download" method="get">
+                <input type="hidden" name="id" value="1AbCdEfGhIjKlMnOpQr">
+                <input type="hidden" name="export" value="download">
+                <input type="hidden" name="confirm" value="t">
+                <input type="hidden" name="uuid" value="9f8e7d6c-1234-5678-90ab">
+            </form>
+        </body></html>
+    "##;
+    let (gd_url, gd_name) =
+        HostResolverService::parse_google_drive_confirm_url(gdrive_html, "1AbCdEfGhIjKlMnOpQr");
+    let gd_url = gd_url.expect("gdrive confirm url");
+    assert!(gd_url.contains("uuid=9f8e7d6c"));
+    assert!(gd_url.contains("confirm=t"));
+    assert_eq!(gd_name.as_deref(), Some("HugeArchive_12GB.zip"));
+
+    use base64::Engine;
+    let direct_mf = "https://download1234.mediafire.com/xyz987/game_patch.7z";
+    let b64 = base64::engine::general_purpose::STANDARD.encode(direct_mf);
+    let mf_html = format!(r##"<a id="downloadButton" data-scrambled-url="{b64}" href="#">DL</a>"##);
+    assert_eq!(
+        HostResolverService::parse_mediafire_direct_url(&mf_html).as_deref(),
+        Some(direct_mf)
+    );
+
+    let gofile_json = r#"{
+        "status": "ok",
+        "data": {
+            "children": {
+                "abc": { "type": "file", "name": "video_4k.mkv", "link": "https://store1.gofile.io/download/web/abc/video_4k.mkv" }
+            }
+        }
+    }"#;
+    let gf = HostResolverService::parse_gofile_content_json(gofile_json, "tok_xyz").unwrap();
+    assert_eq!(gf.suggested_filename.as_deref(), Some("video_4k.mkv"));
+    assert_eq!(gf.cookies.as_deref(), Some("accountToken=tok_xyz"));
+
+    let archive_json = r#"{
+        "files": [
+            { "name": "item_meta.xml", "source": "original", "size": "999999999" },
+            { "name": "small.txt", "source": "original", "size": "1200" },
+            { "name": "iso/Linux Distro.iso", "source": "original", "size": "4294967296" },
+            { "name": "thumb.jpg", "source": "derivative", "size": "9000000000" }
+        ]
+    }"#;
+    let ar = HostResolverService::parse_archive_org_metadata_json(archive_json, "my-iso").unwrap();
+    assert!(ar
+        .resolved_url
+        .starts_with("https://archive.org/download/my-iso/"));
+    assert_eq!(ar.suggested_filename.as_deref(), Some("Linux Distro.iso"));
+}
+
+#[tokio::test]
+async fn test_public_url_ssrf_guard_blocks_internal_and_metadata_targets() {
+    use jdi_core::protocols::debrid::{is_safe_public_http_url, is_safe_public_http_url_async};
+
+    let blocked = [
+        "http://localhost/secret",
+        "http://sub.localhost:8080/a",
+        "http://service.local/api",
+        "http://app.internal/admin",
+        "http://metadata.google.internal/computeMetadata/v1/",
+        "http://instance-data/latest/meta-data/",
+        "http://127.0.0.1:17890/api/downloads",
+        "http://0.0.0.0/file.bin",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://10.0.0.1/file.bin",
+        "http://172.16.5.4/file.bin",
+        "http://192.168.1.1/router",
+        "http://100.64.0.1/cgnat",
+        "http://198.18.0.1/bench",
+        "http://[::1]:17890/",
+        "http://[fe80::1]/",
+        "http://[fc00::1]/",
+        "file:///etc/passwd",
+        "https://user:pass@1.1.1.1/file.bin",
+    ];
+    for raw in blocked {
+        assert!(
+            !is_safe_public_http_url(raw),
+            "expected SSRF guard to block '{raw}'"
+        );
+        if let Ok(parsed) = url::Url::parse(raw) {
+            assert!(
+                !is_safe_public_http_url_async(&parsed).await,
+                "expected async SSRF guard to block '{raw}'"
+            );
+        }
+    }
+
+    let ok_url = url::Url::parse("https://1.1.1.1/file.bin").unwrap();
+    assert!(is_safe_public_http_url(ok_url.as_str()));
+    assert!(is_safe_public_http_url_async(&ok_url).await);
+}
+
+#[test]
+fn test_curl_stdin_config_rejects_header_injection() {
+    use jdi_core::protocols::tls_impersonation::build_curl_stdin_config;
+    use std::path::Path;
+
+    let mut bad_colon = HashMap::new();
+    bad_colon.insert("X-Test:Evil".to_string(), "val".to_string());
+    assert!(build_curl_stdin_config(
+        "https://example.com/file.bin",
+        Path::new("out.tmp"),
+        &bad_colon,
+        None,
+        None,
+    )
+    .is_err());
+
+    let mut bad_ctrl = HashMap::new();
+    bad_ctrl.insert("X-Test".to_string(), "val\r\nX-Injected: 1".to_string());
+    assert!(build_curl_stdin_config(
+        "https://example.com/file.bin",
+        Path::new("out.tmp"),
+        &bad_ctrl,
+        None,
+        None,
+    )
+    .is_err());
+
+    let mut filtered = HashMap::new();
+    filtered.insert("Host".to_string(), "evil.example".to_string());
+    filtered.insert("Transfer-Encoding".to_string(), "chunked".to_string());
+    filtered.insert("X-Custom".to_string(), "safe".to_string());
+    let cfg = build_curl_stdin_config(
+        "https://example.com/file.bin",
+        Path::new("out.tmp"),
+        &filtered,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(!cfg.contains("evil.example"));
+    assert!(!cfg.contains("Transfer-Encoding"));
+    assert!(cfg.contains("header = \"X-Custom: safe\""));
+}

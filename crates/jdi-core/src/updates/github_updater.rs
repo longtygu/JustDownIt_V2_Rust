@@ -340,8 +340,28 @@ impl GitHubAppUpdater {
             {
                 if self.validate_release_url(&sums_asset.download_url).is_ok() {
                     if let Ok(sums_resp) = self.client.get(&sums_asset.download_url).send().await {
-                        if sums_resp.status().is_success() {
-                            if let Ok(text) = sums_resp.text().await {
+                        const MAX_SUMS_BYTES: usize = 1_048_576;
+                        if sums_resp.status().is_success()
+                            && !sums_resp
+                                .content_length()
+                                .is_some_and(|n| n > MAX_SUMS_BYTES as u64)
+                        {
+                            let mut buf = Vec::new();
+                            let mut stream = sums_resp.bytes_stream();
+                            let mut ok = true;
+                            while let Some(chunk) = stream.next().await {
+                                let Ok(data) = chunk else {
+                                    ok = false;
+                                    break;
+                                };
+                                if buf.len().saturating_add(data.len()) > MAX_SUMS_BYTES {
+                                    ok = false;
+                                    break;
+                                }
+                                buf.extend_from_slice(&data);
+                            }
+                            if ok {
+                                let text = String::from_utf8_lossy(&buf);
                                 let table = parse_sha256_sums(&text);
                                 expected_sha256 = table.get(&asset.name).cloned();
                             }
@@ -449,7 +469,13 @@ impl GitHubAppUpdater {
             });
         }
 
+        const MAX_UPDATE_ASSET_BYTES: u64 = 512 * 1024 * 1024;
         let total_bytes = resp.content_length().unwrap_or(info.asset_size_bytes);
+        if total_bytes > MAX_UPDATE_ASSET_BYTES {
+            return Err(CoreError::Security(
+                "update asset exceeds 512 MiB safety cap".into(),
+            ));
+        }
         on_progress(UpdateDownloadProgress {
             stage: UpdateTransferStage::Downloading,
             downloaded_bytes: 0,
@@ -477,8 +503,13 @@ impl GitHubAppUpdater {
                     status: None,
                     message: e.to_string(),
                 })?;
-                file.write_all(&data).await?;
                 downloaded_bytes = downloaded_bytes.saturating_add(data.len() as u64);
+                if downloaded_bytes > MAX_UPDATE_ASSET_BYTES {
+                    return Err(CoreError::Security(
+                        "update download exceeded 512 MiB safety cap".into(),
+                    ));
+                }
+                file.write_all(&data).await?;
 
                 let now = Instant::now();
                 let dt = now.duration_since(last_report).as_secs_f64();
@@ -620,12 +651,23 @@ pub fn extract_update_zip_safely(zip_path: &Path, destination_dir: &Path) -> Res
                 "zip-slip target escaped destination root: '{raw_name}'"
             )));
         }
+        if entry.is_symlink() {
+            return Err(CoreError::Security(format!(
+                "symlink entry blocked in update archive: '{raw_name}'"
+            )));
+        }
         if entry.is_dir() {
             std::fs::create_dir_all(&target_path)?;
             continue;
         }
         if let Some(parent) = target_path.parent() {
             std::fs::create_dir_all(parent)?;
+            let canon_parent = std::fs::canonicalize(parent)?;
+            if !canon_parent.starts_with(&canonical_root) {
+                return Err(CoreError::Security(format!(
+                    "zip-slip parent symlink escape blocked: '{raw_name}'"
+                )));
+            }
         }
         let mut out = std::fs::File::create(&target_path)?;
         let mut buf = [0u8; 64 * 1024];

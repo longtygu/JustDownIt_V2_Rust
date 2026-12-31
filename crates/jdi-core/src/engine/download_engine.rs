@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::{broadcast, Notify};
 use uuid::Uuid;
@@ -16,18 +16,21 @@ use crate::engine::backpressure::DiskBackpressureController;
 use crate::engine::bandwidth::TokenBucketBandwidthLimiter;
 use crate::engine::hash_verifier::HashVerifier;
 use crate::engine::segment_coordinator::{SegmentCoordinator, MIN_STEAL_THRESHOLD};
+use crate::engine::speed_tracker::SpeedTracker;
 use crate::engine::zero_merge_writer::ZeroMergeFileWriter;
-use crate::media::yt_dlp::YtDlpMediaEngine;
+use crate::media::yt_dlp::{is_direct_progressive_media_candidate, YtDlpMediaEngine};
 use crate::models::{
-    AuthType, ChunkState, DownloadChunk, DownloadItem, DownloadProgressSnapshot, DownloadProtocol,
-    DownloadRequest, DownloadStatus, EngineSnapshot, HashAlgorithmType, PortableSettings,
-    PowerSource, ProxyConfig,
+    AuthType, ChunkState, DownloadItem, DownloadPerformanceMode, DownloadProgressSnapshot,
+    DownloadProtocol, DownloadRequest, DownloadStatus, EngineSnapshot, HashAlgorithmType,
+    PortableSettings, PowerSource, ProxyConfig,
 };
 use crate::protocols::debrid::DebridService;
 use crate::protocols::ftp::FtpProtocolHandler;
 use crate::protocols::host_cap_tracker::HostCapTracker;
 use crate::protocols::host_resolvers::HostResolverService;
-use crate::protocols::http::HttpProtocolHandler;
+use crate::protocols::http::{
+    is_generic_or_extensionless_name, HttpProtocolHandler, LiveSource, SegmentedDownloadParams,
+};
 use crate::protocols::mirror_pool::{same_origin, MirrorPool};
 use crate::protocols::multi_ip_dns::MultiIpDnsResolver;
 use crate::protocols::sftp::SftpProtocolHandler;
@@ -43,11 +46,15 @@ struct ActiveTask {
     stream_downloaded: Arc<AtomicI64>,
     filename: Arc<RwLock<String>>,
     total_bytes: Arc<AtomicI64>,
+    status_live: Arc<RwLock<DownloadStatus>>,
+    speed_tracker: Arc<SpeedTracker>,
+    live_source: RwLock<Option<Arc<LiveSource>>>,
+    url_host: RwLock<String>,
+    is_segmented_http: AtomicBool,
     dynamic_max_conns: Arc<AtomicUsize>,
     requested_max_conns: usize,
     sequential_mode: bool,
-    started_at: Instant,
-    initial_downloaded: i64,
+    started_at_utc: DateTime<Utc>,
     handle: tokio::task::JoinHandle<()>,
 }
 
@@ -64,6 +71,8 @@ pub struct DownloadEngine {
     media_engine: RwLock<Option<Arc<YtDlpMediaEngine>>>,
     post_processor: RwLock<Option<Arc<PostProcessor>>>,
     active_tasks: Mutex<HashMap<String, ActiveTask>>,
+    deferred_retries: Mutex<HashMap<String, (Instant, u32)>>,
+    monitor_running: AtomicBool,
     snapshot_tx: broadcast::Sender<EngineSnapshot>,
     lead_boost_notify: Arc<Notify>,
 }
@@ -95,6 +104,8 @@ impl DownloadEngine {
             media_engine: RwLock::new(None),
             post_processor: RwLock::new(None),
             active_tasks: Mutex::new(HashMap::new()),
+            deferred_retries: Mutex::new(HashMap::new()),
+            monitor_running: AtomicBool::new(false),
             snapshot_tx,
             lead_boost_notify: Arc::new(Notify::new()),
         }
@@ -179,42 +190,12 @@ impl DownloadEngine {
         }
         *self.settings.write() = new_settings;
 
-        // Live-scale active downloads immediately when performance mode or connection cap changes!
-        let active_meta: Vec<(Arc<AtomicUsize>, usize, i64, bool)> = {
-            let tasks = self.active_tasks.lock();
-            tasks
-                .values()
-                .map(|t| {
-                    (
-                        Arc::clone(&t.dynamic_max_conns),
-                        t.requested_max_conns,
-                        t.total_bytes.load(Ordering::Acquire),
-                        t.sequential_mode,
-                    )
-                })
-                .collect()
-        };
-        let active_count = active_meta.len().max(1);
-        for (dyn_max, req_conns, total_bytes, seq) in active_meta {
-            if seq {
-                dyn_max.store(1, Ordering::Release);
-            } else {
-                let policy = self.effective_policy_for(req_conns, total_bytes, active_count);
-                let max_useful = if total_bytes > 0 {
-                    (total_bytes / MIN_STEAL_THRESHOLD).max(1) as usize
-                } else {
-                    policy.max_connections
-                };
-                dyn_max.store(
-                    policy.max_connections.min(max_useful).max(1),
-                    Ordering::Release,
-                );
-            }
-        }
+        self.rebalance_lead_file_workers();
     }
 
     pub async fn initialize(&self) -> Result<()> {
-        // Recover any tasks left in Downloading/Probing/Verifying state after an abrupt crash into Paused.
+        // Recover any tasks left in active states after an abrupt crash into Paused,
+        // and reset any ChunkState::Active segments back to Pending (V1 InitializeAsync parity).
         let items = self.repo.get_all().await?;
         for mut item in items {
             if matches!(
@@ -227,6 +208,19 @@ impl DownloadEngine {
                 item.status = DownloadStatus::Paused;
                 item.updated_at = Utc::now();
                 self.repo.upsert(&item).await?;
+
+                let mut chunks = self.repo.get_chunks(&item.id).await?;
+                let mut changed = false;
+                for c in &mut chunks {
+                    if c.state == ChunkState::Active {
+                        c.state = ChunkState::Pending;
+                        c.updated_at = Utc::now();
+                        changed = true;
+                    }
+                }
+                if changed {
+                    self.repo.save_chunks(&item.id, &chunks).await?;
+                }
             }
         }
         Ok(())
@@ -246,26 +240,19 @@ impl DownloadEngine {
                     .downloaded_bytes()
                     .max(t.stream_downloaded.load(Ordering::Acquire));
                 let total_bytes = t.total_bytes.load(Ordering::Acquire);
-                let elapsed = t.started_at.elapsed().as_secs_f64().max(0.05);
-                let delta = (downloaded - t.initial_downloaded).max(0) as f64;
-                let speed = delta / elapsed;
-                let eta = if total_bytes > 0 && speed > 1.0 && downloaded < total_bytes {
-                    Some(Duration::from_secs_f64(
-                        ((total_bytes - downloaded) as f64) / speed,
-                    ))
-                } else {
-                    None
-                };
+                let speed = t.speed_tracker.current_speed_bps();
+                let eta = t.speed_tracker.current_eta(total_bytes, downloaded);
                 let chunks = t.coordinator.chunk_snapshots();
                 let active_conns = chunks
                     .iter()
                     .filter(|c| c.state == ChunkState::Active)
                     .count();
+                let status = *t.status_live.read();
 
                 DownloadProgressSnapshot {
                     download_id: id.clone(),
                     filename: t.filename.read().clone(),
-                    status: DownloadStatus::Downloading,
+                    status,
                     total_bytes,
                     downloaded_bytes: downloaded,
                     speed_bytes_per_second: speed,
@@ -469,18 +456,18 @@ impl DownloadEngine {
             return Ok(());
         }
 
-        // Quick check to avoid redundant DB writes if already active.
+        self.deferred_retries.lock().remove(download_id);
+
         if self.active_tasks.lock().contains_key(download_id) {
             return Ok(());
         }
 
-        // Persist `Probing` status BEFORE registering/spawning ActiveTask so concurrent pause/cancel
-        // can never be overwritten back to `Probing` after removing the task.
         item.status = DownloadStatus::Probing;
         item.error_message = None;
         if item.started_at.is_none() {
             item.started_at = Some(Utc::now());
         }
+        let started_utc = item.started_at.unwrap_or_else(Utc::now);
         item.updated_at = Utc::now();
         self.repo.upsert(&item).await?;
         crate::ActivityLog::record(
@@ -491,9 +478,12 @@ impl DownloadEngine {
 
         let existing_chunks = self.repo.get_chunks(download_id).await?;
         let coordinator = Arc::new(SegmentCoordinator::new(existing_chunks));
+        coordinator.set_sequential_mode(item.sequential_mode);
         let stream_downloaded = Arc::new(AtomicI64::new(item.downloaded_bytes.max(0)));
         let total_bytes_live = Arc::new(AtomicI64::new(item.total_bytes));
         let filename_live = Arc::new(RwLock::new(item.filename.clone()));
+        let status_live = Arc::new(RwLock::new(DownloadStatus::Probing));
+        let speed_tracker = Arc::new(SpeedTracker::new());
         let requested_conns = item.max_connections.clamp(1, 48) as usize;
         let dynamic_max_conns = Arc::new(AtomicUsize::new(if item.sequential_mode {
             1
@@ -502,6 +492,10 @@ impl DownloadEngine {
         }));
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let start_gate = Arc::new(Notify::new());
+        let initial_host = url::Url::parse(&item.url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+            .unwrap_or_default();
 
         {
             let mut tasks = self.active_tasks.lock();
@@ -515,6 +509,8 @@ impl DownloadEngine {
             let stream_bg = Arc::clone(&stream_downloaded);
             let total_bg = Arc::clone(&total_bytes_live);
             let fname_bg = Arc::clone(&filename_live);
+            let status_bg = Arc::clone(&status_live);
+            let speed_bg = Arc::clone(&speed_tracker);
             let dyn_max_bg = Arc::clone(&dynamic_max_conns);
             let cancel_bg = Arc::clone(&cancel_flag);
             let gate_bg = Arc::clone(&start_gate);
@@ -528,23 +524,46 @@ impl DownloadEngine {
                         &stream_bg,
                         &total_bg,
                         &fname_bg,
+                        &status_bg,
+                        &speed_bg,
                         &dyn_max_bg,
                         &cancel_bg,
                     )
                     .await;
 
-                engine.active_tasks.lock().remove(&dl_id);
+                // Capture the active task's latest coordinator before removing it, because fresh
+                // segmented probes replace `t.coordinator` inside `active_tasks`.
+                let latest_coord = {
+                    let mut guard = engine.active_tasks.lock();
+                    guard
+                        .remove(&dl_id)
+                        .map(|t| t.coordinator)
+                        .unwrap_or_else(|| Arc::clone(&coord_bg))
+                };
                 engine.sync_eco_active_count();
                 engine.limiter.remove_download_limit(&dl_id);
+                engine.rebalance_lead_file_workers();
                 engine.lead_boost_notify.notify_waiters();
 
                 if let Err(err) = result {
                     if !matches!(err, CoreError::Canceled) {
+                        // Crash-safe failure persistence: always flush chunk state and latest
+                        // durable downloaded_bytes before marking Failed (V1 parity).
+                        latest_coord.requeue_active_as_pending();
+                        let snap_chunks = latest_coord.snapshot();
+                        if !snap_chunks.is_empty() {
+                            let _ = engine.repo.save_chunks(&dl_id, &snap_chunks).await;
+                        }
+                        let latest_bytes = latest_coord
+                            .downloaded_bytes()
+                            .max(stream_bg.load(Ordering::Acquire));
+
                         if let Ok(Some(mut failed)) = engine.repo.get_by_id(&dl_id).await {
                             if !matches!(
                                 failed.status,
                                 DownloadStatus::Canceled | DownloadStatus::Paused
                             ) {
+                                failed.downloaded_bytes = failed.downloaded_bytes.max(latest_bytes);
                                 failed.status = DownloadStatus::Failed;
                                 failed.error_message = Some(err.to_string());
                                 failed.retry_count += 1;
@@ -559,6 +578,23 @@ impl DownloadEngine {
                                     "Engine",
                                     &format!("Task {dl_id} failed: {err}"),
                                 );
+
+                                let cfg = engine.settings.read().clone();
+                                let host = url::Url::parse(&failed.url)
+                                    .ok()
+                                    .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+                                    .unwrap_or_default();
+                                let is_local = host.is_empty()
+                                    || host == "localhost"
+                                    || host == "127.0.0.1"
+                                    || host == "::1";
+                                if cfg.auto_reconnect_on_network_drop
+                                    && !is_local
+                                    && is_transient_network_error(&err)
+                                {
+                                    engine.schedule_deferred_marathon_retry(&dl_id);
+                                    engine.ensure_monitor_loop();
+                                }
                             }
                         }
                     }
@@ -574,29 +610,36 @@ impl DownloadEngine {
                     stream_downloaded,
                     filename: filename_live,
                     total_bytes: total_bytes_live,
+                    status_live,
+                    speed_tracker,
+                    live_source: RwLock::new(None),
+                    url_host: RwLock::new(initial_host),
+                    is_segmented_http: AtomicBool::new(false),
                     dynamic_max_conns,
                     requested_max_conns: requested_conns,
                     sequential_mode: item.sequential_mode,
-                    started_at: Instant::now(),
-                    initial_downloaded: item.downloaded_bytes,
+                    started_at_utc: started_utc,
                     handle,
                 },
             );
         }
 
         self.sync_eco_active_count();
+        self.rebalance_lead_file_workers();
         start_gate.notify_one();
+        self.ensure_monitor_loop();
         self.broadcast_snapshot();
         Ok(())
     }
 
     pub async fn pause(&self, download_id: &str) -> Result<()> {
+        self.deferred_retries.lock().remove(download_id);
         let task = self.active_tasks.lock().remove(download_id);
         self.sync_eco_active_count();
         if let Some(t) = task {
             t.cancel_flag.store(true, Ordering::Release);
             let mut handle = t.handle;
-            if tokio::time::timeout(Duration::from_secs(3), &mut handle)
+            if tokio::time::timeout(Duration::from_secs(4), &mut handle)
                 .await
                 .is_err()
             {
@@ -604,6 +647,7 @@ impl DownloadEngine {
                 let _ = handle.await;
             }
             self.limiter.remove_download_limit(download_id);
+            t.coordinator.requeue_active_as_pending();
             let chunks = t.coordinator.snapshot();
             let downloaded = t
                 .coordinator
@@ -615,6 +659,7 @@ impl DownloadEngine {
             self.repo
                 .update_progress(download_id, downloaded, DownloadStatus::Paused)
                 .await?;
+            self.rebalance_lead_file_workers();
         } else if let Some(mut item) = self.repo.get_by_id(download_id).await? {
             if matches!(
                 item.status,
@@ -630,6 +675,7 @@ impl DownloadEngine {
     }
 
     pub async fn pause_all(&self) -> Result<()> {
+        self.deferred_retries.lock().clear();
         let ids: Vec<String> = self.active_tasks.lock().keys().cloned().collect();
         for id in ids {
             let _ = self.pause(&id).await;
@@ -642,12 +688,13 @@ impl DownloadEngine {
     }
 
     pub async fn cancel(&self, download_id: &str, delete_files: bool) -> Result<()> {
+        self.deferred_retries.lock().remove(download_id);
         let task = self.active_tasks.lock().remove(download_id);
         self.sync_eco_active_count();
         if let Some(t) = task {
             t.cancel_flag.store(true, Ordering::Release);
             let mut handle = t.handle;
-            if tokio::time::timeout(Duration::from_secs(3), &mut handle)
+            if tokio::time::timeout(Duration::from_secs(4), &mut handle)
                 .await
                 .is_err()
             {
@@ -655,6 +702,7 @@ impl DownloadEngine {
                 let _ = handle.await;
             }
             self.limiter.remove_download_limit(download_id);
+            self.rebalance_lead_file_workers();
         }
 
         if let Some(mut item) = self.repo.get_by_id(download_id).await? {
@@ -687,12 +735,13 @@ impl DownloadEngine {
             .await?
             .ok_or_else(|| CoreError::NotFound(download_id.to_string()))?;
 
-        item.url = new_url.trim().to_string();
-        if let Some(h) = new_headers {
-            item.headers_json = Some(serde_json::to_string(&h)?);
+        let cleaned_url = new_url.trim().to_string();
+        item.url = cleaned_url.clone();
+        if let Some(h) = &new_headers {
+            item.headers_json = Some(serde_json::to_string(h)?);
         }
-        if let Some(c) = new_cookies {
-            item.cookies_json = Some(c);
+        if let Some(c) = &new_cookies {
+            item.cookies_json = Some(c.clone());
         }
         item.error_message = None;
         if item.status == DownloadStatus::Failed {
@@ -703,7 +752,228 @@ impl DownloadEngine {
         self.repo
             .append_log(download_id, "Info", "Refreshed download URL")
             .await?;
+
+        // Propagate refreshed URL immediately into any running download session (V1 parity).
+        let live_src = {
+            let tasks = self.active_tasks.lock();
+            tasks
+                .get(download_id)
+                .and_then(|t| t.live_source.read().clone())
+        };
+        if let Some(src) = live_src {
+            src.update_external(cleaned_url, new_headers, new_cookies);
+        }
+
         Ok(())
+    }
+
+    fn schedule_deferred_marathon_retry(&self, download_id: &str) {
+        let mut map = self.deferred_retries.lock();
+        let next_attempt = map.get(download_id).map(|(_, a)| a + 1).unwrap_or(1);
+        if next_attempt > 24 {
+            return;
+        }
+        let delay_secs = match next_attempt {
+            1 => 60,
+            2 => 180,
+            3 => 300,
+            _ => 900,
+        };
+        map.insert(
+            download_id.to_string(),
+            (
+                Instant::now() + Duration::from_secs(delay_secs),
+                next_attempt,
+            ),
+        );
+        crate::ActivityLog::record(
+            "INFO",
+            "Engine",
+            &format!(
+                "Scheduled Marathon auto-retry #{next_attempt} for {download_id} in {delay_secs}s"
+            ),
+        );
+    }
+
+    /// Zero-CPU-when-idle background monitor loop: emits live `EngineSnapshot` broadcasts,
+    /// rebalances Lead File Priority Boost connections, and executes due Marathon auto-retries.
+    /// Exits automatically as soon as both `active_tasks` and `deferred_retries` are empty.
+    fn ensure_monitor_loop(self: &Arc<Self>) {
+        if self
+            .monitor_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+
+        let engine = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                let (has_active, has_deferred) = {
+                    let a = !engine.active_tasks.lock().is_empty();
+                    let d = !engine.deferred_retries.lock().is_empty();
+                    (a, d)
+                };
+
+                if !has_active && !has_deferred {
+                    engine.monitor_running.store(false, Ordering::Release);
+                    // Double-check to prevent lost wakeup if a task started right before store(false).
+                    let recheck = !engine.active_tasks.lock().is_empty()
+                        || !engine.deferred_retries.lock().is_empty();
+                    if recheck
+                        && engine
+                            .monitor_running
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                    {
+                        continue;
+                    }
+                    break;
+                }
+
+                let tick_ms = engine
+                    .eco_power
+                    .read()
+                    .as_ref()
+                    .map(|e| e.current_policy().ui_refresh_interval_ms)
+                    .unwrap_or(300)
+                    .clamp(200, 1000);
+
+                tokio::time::sleep(Duration::from_millis(tick_ms)).await;
+
+                if has_active {
+                    engine.rebalance_lead_file_workers();
+                    engine.broadcast_snapshot();
+                }
+
+                if has_deferred {
+                    let now = Instant::now();
+                    let due_ids: Vec<String> = {
+                        let mut map = engine.deferred_retries.lock();
+                        let due: Vec<String> = map
+                            .iter()
+                            .filter(|(_, (when, _))| *when <= now)
+                            .map(|(id, _)| id.clone())
+                            .collect();
+                        for id in &due {
+                            map.remove(id);
+                        }
+                        due
+                    };
+                    for id in due_ids {
+                        if let Ok(Some(item)) = engine.repo.get_by_id(&id).await {
+                            if item.status == DownloadStatus::Failed {
+                                let _ = engine.start(&id).await;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /// Ported 1:1 from V1 `ComputeDynamicTargetWorkers` & `SelectLeadDownloadId`:
+    /// When multiple segmented HTTP tasks run concurrently, dedicate the full mode socket budget
+    /// to the Lead File (highest progress by >2% margin, tie-broken FIFO by `started_at`), while
+    /// keeping secondary files at 2–4 warm-standby sockets so they never starve the Lead File.
+    fn rebalance_lead_file_workers(&self) {
+        struct Candidate {
+            id: String,
+            dyn_max: Arc<AtomicUsize>,
+            requested: usize,
+            downloaded: i64,
+            total: i64,
+            sequential: bool,
+            segmented: bool,
+            host: String,
+            started_at: DateTime<Utc>,
+        }
+
+        let candidates: Vec<Candidate> = {
+            let tasks = self.active_tasks.lock();
+            tasks
+                .iter()
+                .map(|(id, t)| Candidate {
+                    id: id.clone(),
+                    dyn_max: Arc::clone(&t.dynamic_max_conns),
+                    requested: t.requested_max_conns,
+                    downloaded: t
+                        .coordinator
+                        .downloaded_bytes()
+                        .max(t.stream_downloaded.load(Ordering::Acquire)),
+                    total: t.total_bytes.load(Ordering::Acquire),
+                    sequential: t.sequential_mode,
+                    segmented: t.is_segmented_http.load(Ordering::Acquire),
+                    host: t.url_host.read().clone(),
+                    started_at: t.started_at_utc,
+                })
+                .collect()
+        };
+
+        if candidates.is_empty() {
+            return;
+        }
+
+        let segmented_candidates: Vec<&Candidate> = candidates
+            .iter()
+            .filter(|c| c.segmented && !c.sequential)
+            .collect();
+
+        // Select lead download ID (V1 SelectLeadDownloadId).
+        let mut lead_id: Option<&str> = None;
+        let mut best_progress = -1.0f64;
+        let mut best_time = DateTime::<Utc>::MAX_UTC;
+        for c in &segmented_candidates {
+            let progress = if c.total > 0 {
+                (c.downloaded as f64 / c.total as f64).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let clearly_ahead = progress > best_progress + 0.02;
+            let tied_and_earlier =
+                (progress - best_progress).abs() <= 0.02 && c.started_at < best_time;
+            if lead_id.is_none() || clearly_ahead || tied_and_earlier {
+                lead_id = Some(&c.id);
+                best_progress = progress;
+                best_time = c.started_at;
+            }
+        }
+
+        let lead_host = lead_id
+            .and_then(|lid| segmented_candidates.iter().find(|c| c.id == lid))
+            .map(|c| c.host.as_str())
+            .unwrap_or("");
+
+        for c in &candidates {
+            if c.sequential {
+                c.dyn_max.store(1, Ordering::Release);
+                continue;
+            }
+            let max_useful = if c.total > 0 {
+                (c.total / MIN_STEAL_THRESHOLD).max(1) as usize
+            } else {
+                48
+            };
+            let is_lead = segmented_candidates.len() <= 1 || lead_id == Some(c.id.as_str());
+            let policy = self.effective_policy_for(c.requested, c.total, 1);
+
+            let target = if is_lead {
+                policy.max_connections.min(max_useful).max(1)
+            } else {
+                let same_host = !lead_host.is_empty() && lead_host.eq_ignore_ascii_case(&c.host);
+                let secondary_cap = match policy.effective_mode {
+                    DownloadPerformanceMode::Eco => 2,
+                    _ if same_host => 2,
+                    _ => 4,
+                };
+                secondary_cap
+                    .min(policy.max_connections)
+                    .min(max_useful)
+                    .max(1)
+            };
+            c.dyn_max.store(target, Ordering::Release);
+        }
     }
 
     fn broadcast_snapshot(&self) {
@@ -725,6 +995,8 @@ impl DownloadEngine {
         stream_downloaded: &Arc<AtomicI64>,
         total_bytes_live: &Arc<AtomicI64>,
         filename_live: &Arc<RwLock<String>>,
+        status_live: &Arc<RwLock<DownloadStatus>>,
+        speed_tracker: &Arc<SpeedTracker>,
         dynamic_max_conns: &Arc<AtomicUsize>,
         cancel_flag: &Arc<AtomicBool>,
     ) -> Result<()> {
@@ -739,21 +1011,37 @@ impl DownloadEngine {
         match item.protocol {
             DownloadProtocol::Ftp | DownloadProtocol::Sftp => {
                 return self
-                    .execute_ftp_or_sftp_task(&mut item, &settings, stream_downloaded, cancel_flag)
+                    .execute_ftp_or_sftp_task(
+                        &mut item,
+                        &settings,
+                        stream_downloaded,
+                        status_live,
+                        cancel_flag,
+                    )
                     .await;
             }
             DownloadProtocol::Torrent => {
                 return self
-                    .execute_torrent_task(&mut item, stream_downloaded, cancel_flag)
+                    .execute_torrent_task(
+                        &mut item,
+                        stream_downloaded,
+                        status_live,
+                        speed_tracker,
+                        cancel_flag,
+                    )
                     .await;
             }
             DownloadProtocol::Media => {
                 return self
                     .execute_media_task(
                         &mut item,
+                        coordinator,
                         stream_downloaded,
                         total_bytes_live,
                         filename_live,
+                        status_live,
+                        speed_tracker,
+                        dynamic_max_conns,
                         cancel_flag,
                     )
                     .await;
@@ -761,13 +1049,44 @@ impl DownloadEngine {
             DownloadProtocol::Http => {}
         }
 
+        self.execute_http_task(
+            &mut item,
+            &settings,
+            coordinator,
+            stream_downloaded,
+            total_bytes_live,
+            filename_live,
+            status_live,
+            speed_tracker,
+            dynamic_max_conns,
+            cancel_flag,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_http_task(
+        self: &Arc<Self>,
+        item: &mut DownloadItem,
+        settings: &PortableSettings,
+        coordinator: &Arc<SegmentCoordinator>,
+        stream_downloaded: &Arc<AtomicI64>,
+        total_bytes_live: &Arc<AtomicI64>,
+        filename_live: &Arc<RwLock<String>>,
+        status_live: &Arc<RwLock<DownloadStatus>>,
+        speed_tracker: &Arc<SpeedTracker>,
+        dynamic_max_conns: &Arc<AtomicUsize>,
+        cancel_flag: &Arc<AtomicBool>,
+    ) -> Result<()> {
+        let download_id = item.id.clone();
+        *status_live.write() = DownloadStatus::Probing;
+
         let mut headers: HashMap<String, String> = item
             .headers_json
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok())
             .unwrap_or_default();
 
-        // Inject Authorization header for Basic / Bearer auth when not already supplied.
         if let Some(payload) = item
             .auth_payload
             .as_deref()
@@ -809,15 +1128,69 @@ impl DownloadEngine {
             Arc::clone(&self.dns),
             Arc::clone(&self.host_caps),
             proxy.as_ref(),
-            Duration::from_secs(pre_policy.read_timeout_secs.max(5)),
+            Duration::from_secs(pre_policy.read_timeout_secs.max(15)),
         )?);
 
         let original_url_parsed = url::Url::parse(&item.url).ok();
-        let mut effective_url = if settings.enable_host_resolvers {
-            HostResolverService::resolve_url(handler.client(), &item.url).await
-        } else {
-            item.url.clone()
-        };
+        let mut effective_url = item.url.clone();
+        let mut probe_headers = headers;
+        let mut probe_cookies = item.cookies_json.clone();
+
+        let is_resuming_pre = !coordinator.snapshot().is_empty()
+            && tokio::fs::try_exists(&item.temp_path)
+                .await
+                .unwrap_or(false);
+
+        if settings.enable_host_resolvers && HostResolverService::can_resolve(&effective_url) {
+            if let Some(resolved) = HostResolverService::resolve_detailed(
+                handler.client(),
+                &effective_url,
+                &probe_headers,
+                probe_cookies.as_deref(),
+            )
+            .await
+            {
+                effective_url = resolved.resolved_url;
+                for (k, v) in resolved.additional_headers {
+                    probe_headers.insert(k, v);
+                }
+                if resolved.cookies.is_some() {
+                    probe_cookies = resolved.cookies;
+                }
+                if !is_resuming_pre {
+                    if let Some(suggested) = resolved
+                        .suggested_filename
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|s| sanitize_filename(&s))
+                    {
+                        if is_generic_or_extensionless_name(&item.filename) {
+                            let (fp, tp, unique_name) = self
+                                .allocate_unique_paths(
+                                    &item.save_directory,
+                                    &suggested,
+                                    Some(&item.id),
+                                )
+                                .await;
+                            item.filename = unique_name.clone();
+                            item.final_path = fp.to_string_lossy().into_owned();
+                            item.temp_path = tp.to_string_lossy().into_owned();
+                            *filename_live.write() = unique_name;
+                        }
+                    }
+                }
+                let _ = self
+                    .repo
+                    .append_log(
+                        &download_id,
+                        "Info",
+                        &format!(
+                            "Host resolver ({}) resolved direct URL.",
+                            resolved.resolver_name
+                        ),
+                    )
+                    .await;
+            }
+        }
 
         if settings.enable_debrid && !settings.debrid_api_key.trim().is_empty() {
             let debrid = DebridService::new(settings.clone());
@@ -826,11 +1199,10 @@ impl DownloadEngine {
             }
         }
 
-        // Strip sensitive credentials if HostResolver or Debrid rewrote the URL to a different origin.
-        let mut probe_headers = headers;
-        let mut probe_cookies = item.cookies_json.clone();
         if let (Some(orig_u), Ok(eff_u)) = (&original_url_parsed, url::Url::parse(&effective_url)) {
-            if !same_origin(orig_u, &eff_u) {
+            if !same_origin(orig_u, &eff_u)
+                && !crate::protocols::mirror_pool::is_same_google_drive_family(orig_u, &eff_u)
+            {
                 strip_sensitive_headers(&mut probe_headers);
                 probe_cookies = None;
             }
@@ -911,9 +1283,11 @@ impl DownloadEngine {
                     if res.succeeded {
                         item.downloaded_bytes = res.bytes_downloaded as i64;
                         item.total_bytes = res.bytes_downloaded as i64;
-                        self.verify_expected_hash(&mut item).await?;
+                        self.verify_expected_hash(item).await?;
                         tokio::fs::rename(&item.temp_path, &item.final_path).await?;
-                        return self.finalize_completed_item(&mut item, &settings).await;
+                        return self
+                            .finalize_completed_item(item, settings, status_live)
+                            .await;
                     }
                 }
                 return Err(CoreError::Http {
@@ -925,8 +1299,6 @@ impl DownloadEngine {
             Err(e) => return Err(e),
         };
 
-        // Strip sensitive headers & cookies if probe followed a cross-origin redirect.
-        // Preserve cookies across Google Drive / Takeout hops (*.google.com <-> *.googleusercontent.com).
         let mut download_headers = probe_headers;
         let mut download_cookies = probe_cookies;
         if let (Ok(orig_u), Ok(final_u)) = (
@@ -953,7 +1325,6 @@ impl DownloadEngine {
             return Err(CoreError::Canceled);
         }
 
-        // Preserve existing partial file path when resuming; validate remote metadata consistency.
         let is_resuming = !coordinator.snapshot().is_empty()
             && tokio::fs::try_exists(&item.temp_path)
                 .await
@@ -991,30 +1362,36 @@ impl DownloadEngine {
                 }
             }
         } else if let Some(suggested) = probe.suggested_filename.filter(|s| !s.is_empty()) {
-            let generic_name = item.filename == "download.bin"
-                || item.filename.eq_ignore_ascii_case("watch")
-                || item.filename.eq_ignore_ascii_case("download")
+            let generic_name = is_generic_or_extensionless_name(&item.filename)
                 || (!item.filename.contains('.') && suggested.contains('.'));
             if generic_name {
                 let (fp, tp, unique_name) = self
                     .allocate_unique_paths(&item.save_directory, &suggested, Some(&item.id))
                     .await;
-                item.filename = unique_name;
+                item.filename = unique_name.clone();
                 item.final_path = fp.to_string_lossy().into_owned();
                 item.temp_path = tp.to_string_lossy().into_owned();
+                *filename_live.write() = unique_name;
             }
         }
 
         if let Some(total) = probe.total_bytes {
             item.total_bytes = total;
+            total_bytes_live.store(total, Ordering::Release);
             let min_reserve = (settings.minimum_free_disk_space_mb.max(0) as u64) * 1024 * 1024;
             if let Ok(avail) = self
                 .platform
                 .fs()
                 .free_disk_space_bytes(Path::new(&item.save_directory))
             {
-                let needed = (total.max(0) as u64).saturating_add(min_reserve);
-                if !is_resuming && avail < needed {
+                let already_have = if is_resuming {
+                    coordinator.downloaded_bytes().max(0) as u64
+                } else {
+                    0
+                };
+                let remaining_needed = (total.max(0) as u64).saturating_sub(already_have);
+                let needed = remaining_needed.saturating_add(min_reserve);
+                if avail < needed {
                     return Err(CoreError::InsufficientDiskSpace {
                         required: needed,
                         available: avail,
@@ -1024,16 +1401,17 @@ impl DownloadEngine {
         }
 
         item.supports_ranges = probe.supports_ranges;
-        item.etag = probe.etag.or(item.etag);
-        item.last_modified = probe.last_modified.or(item.last_modified);
-        item.mime_type = probe.mime_type.or(item.mime_type);
+        item.etag = probe.etag.or_else(|| item.etag.clone());
+        item.last_modified = probe.last_modified.or_else(|| item.last_modified.clone());
+        item.mime_type = probe.mime_type.or_else(|| item.mime_type.clone());
         item.status = DownloadStatus::Downloading;
+        *status_live.write() = DownloadStatus::Downloading;
         item.updated_at = Utc::now();
-        self.repo.upsert(&item).await?;
+        self.repo.upsert(item).await?;
 
         if item.speed_limit_bps > 0 {
             self.limiter
-                .set_download_limit(download_id, item.speed_limit_bps as u64);
+                .set_download_limit(&download_id, item.speed_limit_bps as u64);
         }
 
         let queued_count = self
@@ -1070,6 +1448,25 @@ impl DownloadEngine {
             flush_size,
         )?);
 
+        let live_source = Arc::new(LiveSource::new(
+            item.original_url.clone(),
+            probe.final_url.clone(),
+            download_headers.clone(),
+            download_cookies.clone(),
+            item.total_bytes,
+            item.etag.clone(),
+            item.last_modified.clone(),
+        )?);
+
+        // Attach LiveSource & final host to ActiveTask for live refresh_url and Lead-File Boost.
+        {
+            let tasks = self.active_tasks.lock();
+            if let Some(t) = tasks.get(&download_id) {
+                *t.live_source.write() = Some(Arc::clone(&live_source));
+                *t.url_host.write() = live_source.current_host();
+            }
+        }
+
         if item.supports_ranges && item.total_bytes > 0 {
             let max_useful = (item.total_bytes / MIN_STEAL_THRESHOLD).max(1) as usize;
             let effective_max_conns = if item.sequential_mode {
@@ -1084,10 +1481,18 @@ impl DownloadEngine {
             };
             dynamic_max_conns.store(effective_max_conns, Ordering::Release);
 
+            {
+                let tasks = self.active_tasks.lock();
+                if let Some(t) = tasks.get(&download_id) {
+                    t.is_segmented_http.store(true, Ordering::Release);
+                }
+            }
+            self.rebalance_lead_file_workers();
+
             let _ = self
                 .repo
                 .append_log(
-                    download_id,
+                    &download_id,
                     "Info",
                     &format!(
                         "Segmented HTTP | Mode: {:?} (configured: {:?}) | Connections: {} (initial {}) | Buffer: {} KB | Retries: {}",
@@ -1116,68 +1521,70 @@ impl DownloadEngine {
             let active_coord = if is_resuming {
                 Arc::clone(coordinator)
             } else {
-                // Pre-split the file into `initial_workers` contiguous sub-ranges so every worker
-                // requests a genuine partial range (guaranteed HTTP 206) and opens independent
-                // parallel TCP connections immediately instead of waiting on serial slow-start.
-                let chunk_count = initial_workers.max(1);
-                let base_len = item.total_bytes / (chunk_count as i64);
-                let mut init_chunks = Vec::with_capacity(chunk_count);
-                let now = Utc::now();
-                for idx in 0..chunk_count {
-                    let start = (idx as i64) * base_len;
-                    let end = if idx + 1 == chunk_count {
-                        item.total_bytes - 1
-                    } else {
-                        ((idx as i64) + 1) * base_len - 1
-                    };
-                    if start <= end {
-                        init_chunks.push(DownloadChunk {
-                            download_id: download_id.to_string(),
-                            chunk_index: idx as i32,
-                            start_offset: start,
-                            end_offset: end,
-                            current_offset: start,
-                            state: ChunkState::Pending,
-                            updated_at: now,
-                        });
-                    }
-                }
-                self.repo.save_chunks(download_id, &init_chunks).await?;
+                let chunk_seed_count = if item.sequential_mode {
+                    mode_policy.max_connections.max(2)
+                } else {
+                    initial_workers
+                };
+                let init_chunks = SegmentCoordinator::create_initial_chunks(
+                    &download_id,
+                    item.total_bytes,
+                    chunk_seed_count,
+                    true,
+                    item.sequential_mode,
+                );
+                self.repo.save_chunks(&download_id, &init_chunks).await?;
                 let fresh = Arc::new(SegmentCoordinator::new(init_chunks));
-                if let Some(t) = self.active_tasks.lock().get_mut(download_id) {
+                fresh.set_sequential_mode(item.sequential_mode);
+                if let Some(t) = self.active_tasks.lock().get_mut(&download_id) {
                     t.coordinator = Arc::clone(&fresh);
                 }
                 total_bytes_live.store(item.total_bytes, Ordering::Release);
                 fresh
             };
 
-            let checkpoint_notify = Arc::new(Notify::new());
-            let ck_interval = Duration::from_millis(
-                settings.chunk_checkpoint_interval_ms.clamp(50, 10_000) as u64,
-            );
+            // Debounced periodic SQLite checkpointer (eliminates per-256KB write storms!).
+            let configured_ck_ms = settings.chunk_checkpoint_interval_ms.max(100) as u64;
+            let active_count = self.active_tasks.lock().len().max(1);
+            let effective_ck_ms = if configured_ck_ms < 500 {
+                // Honor small test intervals explicitly configured by integration tests.
+                configured_ck_ms
+            } else {
+                match mode_policy.effective_mode {
+                    DownloadPerformanceMode::Heavy24x7 => configured_ck_ms.max(5000),
+                    DownloadPerformanceMode::Eco => configured_ck_ms.max(4000),
+                    _ if active_count > 1 => configured_ck_ms.max(3000),
+                    _ => configured_ck_ms.max(1500),
+                }
+            };
+            let ck_interval = Duration::from_millis(effective_ck_ms);
             let ck_repo = Arc::clone(&self.repo);
             let ck_coord = Arc::clone(&active_coord);
             let ck_cancel = Arc::clone(cancel_flag);
-            let ck_notify = Arc::clone(&checkpoint_notify);
-            let ck_id = download_id.to_string();
+            let ck_id = download_id.clone();
             let ck_done = Arc::new(AtomicBool::new(false));
             let ck_done_bg = Arc::clone(&ck_done);
 
             let checkpointer = tokio::spawn(async move {
+                let mut last_saved_bytes: i64 = -1;
+                let mut last_saved_chunks: usize = 0;
                 while !ck_done_bg.load(Ordering::Acquire) && !ck_cancel.load(Ordering::Acquire) {
-                    tokio::select! {
-                        _ = ck_notify.notified() => {}
-                        _ = tokio::time::sleep(ck_interval) => {}
-                    }
+                    tokio::time::sleep(ck_interval).await;
                     if ck_done_bg.load(Ordering::Acquire) || ck_cancel.load(Ordering::Acquire) {
                         break;
                     }
-                    let chunks = ck_coord.snapshot();
                     let downloaded = ck_coord.downloaded_bytes();
-                    let _ = ck_repo.save_chunks(&ck_id, &chunks).await;
-                    let _ = ck_repo
-                        .update_progress(&ck_id, downloaded, DownloadStatus::Downloading)
-                        .await;
+                    let chunks = ck_coord.snapshot();
+                    if downloaded == last_saved_bytes && chunks.len() == last_saved_chunks {
+                        continue;
+                    }
+                    if ck_repo.save_chunks(&ck_id, &chunks).await.is_ok() {
+                        let _ = ck_repo
+                            .update_progress(&ck_id, downloaded, DownloadStatus::Downloading)
+                            .await;
+                        last_saved_bytes = downloaded;
+                        last_saved_chunks = chunks.len();
+                    }
                 }
             });
 
@@ -1203,36 +1610,39 @@ impl DownloadEngine {
             };
 
             let dl_res = handler
-                .download_segmented_with_options(
-                    download_id.to_string(),
-                    probe.final_url.clone(),
-                    download_headers,
-                    download_cookies,
-                    mirror_pool,
-                    Arc::clone(dynamic_max_conns),
+                .execute_segmented(SegmentedDownloadParams {
+                    download_id: download_id.clone(),
+                    live_source: Arc::clone(&live_source),
+                    mirrors: mirror_pool,
+                    dynamic_max_conns: Arc::clone(dynamic_max_conns),
                     initial_workers,
-                    mode_policy.max_retries,
-                    settings.enable_resume_overlap_verification,
-                    Arc::clone(&active_coord),
-                    Arc::clone(&writer),
-                    Arc::clone(&self.limiter),
-                    Arc::clone(cancel_flag),
-                    Arc::clone(&checkpoint_notify),
-                )
+                    max_retries: mode_policy.max_retries,
+                    base_retry_delay_ms: settings.base_retry_delay_ms.clamp(100, 5000) as u64,
+                    read_stall_timeout: Duration::from_secs(mode_policy.read_timeout_secs.max(15)),
+                    auto_reconnect: mode_policy.auto_reconnect,
+                    heavy_marathon_mode: mode_policy.effective_mode
+                        == DownloadPerformanceMode::Heavy24x7,
+                    enable_host_resolvers: settings.enable_host_resolvers,
+                    enable_overlap_verify: settings.enable_resume_overlap_verification,
+                    coordinator: Arc::clone(&active_coord),
+                    writer: Arc::clone(&writer),
+                    limiter: Arc::clone(&self.limiter),
+                    speed_tracker: Arc::clone(speed_tracker),
+                    cancel_flag: Arc::clone(cancel_flag),
+                })
                 .await;
 
             ck_done.store(true, Ordering::Release);
-            checkpoint_notify.notify_one();
             let _ = tokio::time::timeout(Duration::from_millis(500), checkpointer).await;
             dl_res?;
 
             let final_chunks = active_coord.snapshot();
-            self.repo.save_chunks(download_id, &final_chunks).await?;
+            self.repo.save_chunks(&download_id, &final_chunks).await?;
             item.downloaded_bytes = item.total_bytes;
         } else {
             let outcome = handler
-                .download_single_stream_detailed(
-                    download_id,
+                .download_single_stream_with_telemetry(
+                    &download_id,
                     &probe.final_url,
                     &download_headers,
                     download_cookies.as_deref(),
@@ -1241,6 +1651,8 @@ impl DownloadEngine {
                     cancel_flag,
                     Some(stream_downloaded),
                     Some(total_bytes_live),
+                    Duration::from_secs(mode_policy.read_timeout_secs.max(15)),
+                    Some(speed_tracker),
                 )
                 .await?;
             stream_downloaded.store(outcome.bytes_written, Ordering::Release);
@@ -1256,9 +1668,7 @@ impl DownloadEngine {
                 item.mime_type = outcome.mime_type;
             }
             if let Some(suggested) = outcome.suggested_filename.filter(|s| !s.is_empty()) {
-                let generic_name = item.filename == "download.bin"
-                    || item.filename.eq_ignore_ascii_case("watch")
-                    || item.filename.eq_ignore_ascii_case("download")
+                let generic_name = is_generic_or_extensionless_name(&item.filename)
                     || (!item.filename.contains('.') && suggested.contains('.'));
                 if generic_name {
                     let (fp, _tp, unique_name) = self
@@ -1271,13 +1681,13 @@ impl DownloadEngine {
             }
         }
 
-        // Flush and verify expected hash BEFORE moving `.jdi.part` to `final_path`
-        // so corrupt downloads never appear at the destination path.
+        *status_live.write() = DownloadStatus::Verifying;
         writer.flush_all().await?;
-        self.verify_expected_hash(&mut item).await?;
+        self.verify_expected_hash(item).await?;
 
         writer.finalize(Path::new(&item.final_path)).await?;
-        self.finalize_completed_item(&mut item, &settings).await
+        self.finalize_completed_item(item, settings, status_live)
+            .await
     }
 
     async fn execute_ftp_or_sftp_task(
@@ -1285,6 +1695,7 @@ impl DownloadEngine {
         item: &mut DownloadItem,
         settings: &PortableSettings,
         stream_downloaded: &Arc<AtomicI64>,
+        status_live: &Arc<RwLock<DownloadStatus>>,
         cancel_flag: &Arc<AtomicBool>,
     ) -> Result<()> {
         let ftp_creds = (item.auth_type == AuthType::FtpCredentials)
@@ -1342,6 +1753,7 @@ impl DownloadEngine {
         }
         item.supports_ranges = probe.supports_ranges;
         item.status = DownloadStatus::Downloading;
+        *status_live.write() = DownloadStatus::Downloading;
         item.updated_at = Utc::now();
         self.repo.upsert(item).await?;
 
@@ -1350,8 +1762,6 @@ impl DownloadEngine {
                 .set_download_limit(&item.id, item.speed_limit_bps as u64);
         }
 
-        // Use persisted `item.downloaded_bytes` (never sparse-preallocated `metadata().len()`)
-        // so paused FTP/SFTP transfers resume from the exact last written byte!
         let part_exists = tokio::fs::try_exists(&item.temp_path)
             .await
             .unwrap_or(false);
@@ -1366,7 +1776,6 @@ impl DownloadEngine {
         };
         stream_downloaded.store(resume_offset as i64, Ordering::Release);
 
-        // Do NOT sparse-preallocate sequential FTP/SFTP `.jdi.part` files.
         let writer = Arc::new(ZeroMergeFileWriter::open(
             PathBuf::from(&item.temp_path),
             None,
@@ -1414,13 +1823,16 @@ impl DownloadEngine {
         if item.total_bytes < 0 {
             item.total_bytes = written;
         }
-        self.finalize_completed_item(item, settings).await
+        self.finalize_completed_item(item, settings, status_live)
+            .await
     }
 
     async fn execute_torrent_task(
         &self,
         item: &mut DownloadItem,
         stream_downloaded: &Arc<AtomicI64>,
+        status_live: &Arc<RwLock<DownloadStatus>>,
+        speed_tracker: &Arc<SpeedTracker>,
         cancel_flag: &Arc<AtomicBool>,
     ) -> Result<()> {
         let torrent_engine = self.torrent_engine.read().clone().ok_or_else(|| {
@@ -1443,15 +1855,26 @@ impl DownloadEngine {
 
         item.torrent_info_hash = Some(handle.info_hash().as_string());
         item.status = DownloadStatus::Downloading;
+        *status_live.write() = DownloadStatus::Downloading;
         item.updated_at = Utc::now();
         self.repo.upsert(item).await?;
 
+        let mut last_bytes: u64 = 0;
+        let mut last_tick = Instant::now();
         loop {
             if cancel_flag.load(Ordering::Acquire) {
                 let _ = torrent_engine.pause(&handle).await;
                 return Err(CoreError::Canceled);
             }
             let st = handle.stats();
+            let dt = last_tick.elapsed().as_secs_f64();
+            if dt >= 0.4 {
+                let delta = st.progress_bytes.saturating_sub(last_bytes);
+                let speed = (delta as f64) / dt;
+                speed_tracker.set_external_telemetry(speed, None);
+                last_bytes = st.progress_bytes;
+                last_tick = Instant::now();
+            }
             stream_downloaded.store(st.progress_bytes as i64, Ordering::Release);
             if st.total_bytes > 0 {
                 item.total_bytes = st.total_bytes as i64;
@@ -1462,6 +1885,7 @@ impl DownloadEngine {
             if st.finished {
                 item.downloaded_bytes = st.progress_bytes as i64;
                 item.status = DownloadStatus::Completed;
+                *status_live.write() = DownloadStatus::Completed;
                 item.completed_at = Some(Utc::now());
                 item.updated_at = Utc::now();
                 self.repo.upsert(item).await?;
@@ -1479,14 +1903,91 @@ impl DownloadEngine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_media_task(
-        &self,
+        self: &Arc<Self>,
         item: &mut DownloadItem,
+        coordinator: &Arc<SegmentCoordinator>,
         stream_downloaded: &Arc<AtomicI64>,
         total_bytes_live: &Arc<AtomicI64>,
         filename_live: &Arc<RwLock<String>>,
+        status_live: &Arc<RwLock<DownloadStatus>>,
+        speed_tracker: &Arc<SpeedTracker>,
+        dynamic_max_conns: &Arc<AtomicUsize>,
         cancel_flag: &Arc<AtomicBool>,
     ) -> Result<()> {
+        let settings = self.settings.read().clone();
+        let raw_format_id = item.media_format_id.as_deref().unwrap_or("").to_string();
+
+        // Hybrid Direct-Media Offload: direct progressive .mp4/.mkv/.mp3/etc. URLs bypass
+        // single-process yt-dlp and run on the multi-segment Rust HTTP engine (up to 48 connections)!
+        if is_direct_progressive_media_candidate(&item.url, &raw_format_id) {
+            let proxy: Option<ProxyConfig> = item
+                .proxy_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok());
+            if let Ok(probe_handler) = HttpProtocolHandler::new(
+                Arc::clone(&self.dns),
+                Arc::clone(&self.host_caps),
+                proxy.as_ref(),
+                Duration::from_secs(15),
+            ) {
+                let hdrs: HashMap<String, String> = item
+                    .headers_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or_default();
+                if let Ok(probe) = probe_handler
+                    .probe(&item.url, &hdrs, item.cookies_json.as_deref())
+                    .await
+                {
+                    let mime_lower = probe
+                        .mime_type
+                        .as_deref()
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    let is_binary_media = !mime_lower.contains("text/html")
+                        && !mime_lower.contains("mpegurl")
+                        && !mime_lower.contains("dash+xml");
+                    if is_binary_media {
+                        crate::ActivityLog::record(
+                            "INFO",
+                            "Media",
+                            &format!(
+                                "Direct progressive media detected for {}; offloading to Rust multi-segment HTTP engine",
+                                item.id
+                            ),
+                        );
+                        let _ = self
+                            .repo
+                            .append_log(
+                                &item.id,
+                                "Info",
+                                "Direct progressive media detected; offloading to multi-segment Rust HTTP engine.",
+                            )
+                            .await;
+                        item.protocol = DownloadProtocol::Http;
+                        item.updated_at = Utc::now();
+                        let _ = self.repo.upsert(item).await;
+                        return self
+                            .execute_http_task(
+                                item,
+                                &settings,
+                                coordinator,
+                                stream_downloaded,
+                                total_bytes_live,
+                                filename_live,
+                                status_live,
+                                speed_tracker,
+                                dynamic_max_conns,
+                                cancel_flag,
+                            )
+                            .await;
+                    }
+                }
+            }
+        }
+
         let media_engine = self.media_engine.read().clone().ok_or_else(|| {
             CoreError::Platform("YtDlpMediaEngine is not attached to DownloadEngine".into())
         })?;
@@ -1494,6 +1995,7 @@ impl DownloadEngine {
         tokio::fs::create_dir_all(&item.save_directory).await?;
 
         item.status = DownloadStatus::Downloading;
+        *status_live.write() = DownloadStatus::Downloading;
         item.updated_at = Utc::now();
         self.repo.upsert(item).await?;
 
@@ -1511,26 +2013,42 @@ impl DownloadEngine {
             .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
             .map(|(_, v)| v.as_str());
 
-        let raw_format_id = item.media_format_id.as_deref().unwrap_or("");
-        let format_id = crate::media::yt_dlp::normalize_yt_dlp_format_id(raw_format_id, false);
+        let policy = self.effective_policy_for(item.max_connections.clamp(1, 48) as usize, -1, 1);
+        let concurrent_fragments: u8 = match policy.effective_mode {
+            DownloadPerformanceMode::Eco => 2,
+            DownloadPerformanceMode::Heavy24x7 => 6,
+            DownloadPerformanceMode::Turbo => 16,
+            DownloadPerformanceMode::Balance | DownloadPerformanceMode::Auto => 8,
+        };
+
         crate::ActivityLog::record(
             "INFO",
             "Media",
             &format!(
-                "yt-dlp start {} format='{format_id}' url={}",
-                item.id, item.url
+                "yt-dlp start {} mode={:?} fragments={} format='{}' url={}",
+                item.id, policy.effective_mode, concurrent_fragments, raw_format_id, item.url
             ),
         );
 
-        // Use yt-dlp's `%(title)s.%(ext)s` template when the queued filename is a generic URL
-        // segment (e.g. `watch`, `download.bin`, or extensionless YouTube ID `pvg-81ybSx4`),
-        // matching V1's YtDlpMediaEngine so files get real titles & extensions on disk!
+        let generic_name = is_generic_or_extensionless_name(&item.filename);
         let has_real_ext = Path::new(&item.filename)
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| !e.is_empty() && !e.eq_ignore_ascii_case("bin"));
-        let output_template = if has_real_ext {
+        let output_template = if has_real_ext && !generic_name {
             item.final_path.clone()
+        } else if !item.filename.trim().is_empty()
+            && !generic_name
+            && !item.filename.eq_ignore_ascii_case("Media Stream")
+        {
+            let stem = Path::new(&item.filename)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&item.filename);
+            Path::new(&item.save_directory)
+                .join(format!("{}.%(ext)s", sanitize_filename(stem)))
+                .to_string_lossy()
+                .into_owned()
         } else {
             Path::new(&item.save_directory)
                 .join("%(title)s.%(ext)s")
@@ -1538,27 +2056,77 @@ impl DownloadEngine {
                 .into_owned()
         };
 
+        // Monotonic multi-stream progress tracking (so DASH video + audio streams never jump
+        // backwards from 100% -> 0% when yt-dlp starts downloading the second stream).
+        let completed_streams_bytes = Arc::new(AtomicI64::new(0));
+        let current_stream_max = Arc::new(AtomicI64::new(0));
+        let last_db_persist = Arc::new(Mutex::new(Instant::now()));
+
         let dl_counter = Arc::clone(stream_downloaded);
         let tot_counter = Arc::clone(total_bytes_live);
+        let speed_ref = Arc::clone(speed_tracker);
+        let comp_prog = Arc::clone(&completed_streams_bytes);
+        let cur_max_prog = Arc::clone(&current_stream_max);
+        let persist_guard = Arc::clone(&last_db_persist);
+        let repo_prog = Arc::clone(&self.repo);
+        let id_prog = item.id.clone();
+
+        let comp_dest = Arc::clone(&completed_streams_bytes);
+        let cur_max_dest = Arc::clone(&current_stream_max);
         let fname_updater = Arc::clone(filename_live);
 
         let outcome = media_engine
-            .download_media_detailed(
+            .download_media_detailed_with_fragments(
                 &item.url,
-                &format_id,
+                &raw_format_id,
                 &output_template,
                 item.cookies_json.as_deref(),
                 referer,
                 user_agent,
+                Some(concurrent_fragments),
                 Some(Arc::clone(cancel_flag)),
                 move |upd| {
+                    speed_ref.set_external_telemetry(upd.speed_bps, upd.eta);
                     if upd.total_bytes > 0 {
-                        tot_counter.store(upd.total_bytes, Ordering::Release);
-                        let done = ((upd.percent / 100.0) * (upd.total_bytes as f64)) as i64;
-                        dl_counter.store(done, Ordering::Release);
+                        let base = comp_prog.load(Ordering::Acquire);
+                        let current_done =
+                            ((upd.percent / 100.0) * (upd.total_bytes as f64)).round() as i64;
+                        cur_max_prog.fetch_max(upd.total_bytes, Ordering::AcqRel);
+                        let total_monotonic = base.saturating_add(upd.total_bytes);
+                        let done_monotonic = base.saturating_add(current_done);
+                        tot_counter.fetch_max(total_monotonic, Ordering::AcqRel);
+                        dl_counter.fetch_max(done_monotonic, Ordering::AcqRel);
+
+                        let should_persist = {
+                            let mut last = persist_guard.lock();
+                            if last.elapsed() >= Duration::from_millis(1500) || upd.percent >= 99.9
+                            {
+                                *last = Instant::now();
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if should_persist {
+                            let repo_c = Arc::clone(&repo_prog);
+                            let id_c = id_prog.clone();
+                            tokio::spawn(async move {
+                                let _ = repo_c
+                                    .update_progress(
+                                        &id_c,
+                                        done_monotonic,
+                                        DownloadStatus::Downloading,
+                                    )
+                                    .await;
+                            });
+                        }
                     }
                 },
                 move |dest_path| {
+                    let prev_stream = cur_max_dest.swap(0, Ordering::AcqRel);
+                    if prev_stream > 0 {
+                        comp_dest.fetch_add(prev_stream, Ordering::AcqRel);
+                    }
                     if let Some(leaf) = dest_path.file_name().and_then(|s| s.to_str()) {
                         if !leaf.is_empty() {
                             *fname_updater.write() = leaf.to_string();
@@ -1572,14 +2140,12 @@ impl DownloadEngine {
             return Err(CoreError::Canceled);
         }
 
-        // Resolve the real output file on disk (yt-dlp may append `.mkv`/`.webm`/`.mp4`/`.mp3`).
         let mut resolved_file: Option<PathBuf> = outcome.final_path.filter(|p| p.is_file());
         if resolved_file.is_none() {
             let direct = PathBuf::from(&item.final_path);
             if direct.is_file() {
                 resolved_file = Some(direct);
             } else {
-                // Fallback: look for `<stem>.<ext>` matching `item.filename` in `save_directory`.
                 let stem_lower = Path::new(&item.filename)
                     .file_stem()
                     .and_then(|s| s.to_str())
@@ -1622,8 +2188,8 @@ impl DownloadEngine {
         item.downloaded_bytes = final_len;
         item.total_bytes = final_len.max(item.total_bytes);
         total_bytes_live.store(item.total_bytes, Ordering::Release);
-        let settings = self.settings.read().clone();
-        self.finalize_completed_item(item, &settings).await
+        self.finalize_completed_item(item, &settings, status_live)
+            .await
     }
 
     async fn verify_expected_hash(&self, item: &mut DownloadItem) -> Result<()> {
@@ -1659,9 +2225,8 @@ impl DownloadEngine {
         &self,
         item: &mut DownloadItem,
         settings: &PortableSettings,
+        status_live: &Arc<RwLock<DownloadStatus>>,
     ) -> Result<()> {
-        // Tag downloaded file(s) with Windows Mark-of-the-Web (`:Zone.Identifier` ADS) before
-        // post-processing or user execution so SmartScreen / Protected View stay active.
         if !item.final_path.trim().is_empty() {
             let referer = item
                 .headers_json
@@ -1688,6 +2253,7 @@ impl DownloadEngine {
                 || !settings.custom_post_process_rules.is_empty();
             if needs_pp {
                 item.status = DownloadStatus::PostProcessing;
+                *status_live.write() = DownloadStatus::PostProcessing;
                 item.updated_at = Utc::now();
                 let _ = self.repo.upsert(item).await;
                 let opts = PostProcessOptions {
@@ -1713,6 +2279,7 @@ impl DownloadEngine {
         }
 
         item.status = DownloadStatus::Completed;
+        *status_live.write() = DownloadStatus::Completed;
         item.completed_at = Some(Utc::now());
         item.updated_at = Utc::now();
         self.repo.upsert(item).await?;
@@ -1725,6 +2292,17 @@ impl DownloadEngine {
             &format!("Completed {} ({} bytes)", item.id, item.downloaded_bytes),
         );
         Ok(())
+    }
+}
+
+fn is_transient_network_error(err: &CoreError) -> bool {
+    match err {
+        CoreError::Io(_) => true,
+        CoreError::Http { status: None, .. } => true,
+        CoreError::Http {
+            status: Some(code), ..
+        } => matches!(code, 429 | 502 | 503 | 504 | 509),
+        _ => false,
     }
 }
 

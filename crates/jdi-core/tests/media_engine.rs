@@ -110,3 +110,256 @@ fn test_media_tool_updater_resolves_all_3_os_feeds_and_status() {
     let status = updater.yt_dlp_status();
     assert!(!status.is_installed);
 }
+
+#[test]
+fn test_yt_dlp_parser_hls_space_after_tilde_and_unknown_speed() {
+    let hls_line = "[download]  18.4% of ~ 1.42GiB at  8.50MiB/s ETA 02:15";
+    let p1 = YtDlpParser::parse_progress_line(hls_line).expect("HLS line with space after ~");
+    assert!((p1.percent - 18.4).abs() < 0.01);
+    assert!(p1.total_bytes > 1_400_000_000);
+    assert!(p1.speed_bps > 8_000_000.0);
+    assert_eq!(p1.eta, Some(Duration::from_secs(135)));
+
+    let unknown_speed_line = "[download]   0.5% of ~ 520.00MiB at Unknown B/s ETA Unknown";
+    let p2 = YtDlpParser::parse_progress_line(unknown_speed_line).expect("line with Unknown B/s");
+    assert!((p2.percent - 0.5).abs() < 0.01);
+    assert!(p2.total_bytes > 500_000_000);
+    assert_eq!(p2.speed_bps, 0.0);
+    assert_eq!(p2.eta, None);
+}
+
+#[test]
+fn test_resolve_yt_dlp_format_selector_presets_audio_and_no_ffmpeg_fallback() {
+    use jdi_core::media::yt_dlp::{
+        canonicalize_media_url, resolve_default_referer, resolve_yt_dlp_format_selector,
+    };
+
+    // 1080p with FFmpeg merges separate streams; without FFmpeg degrades to progressive MP4.
+    assert_eq!(
+        resolve_yt_dlp_format_selector("1080p", false, true, "https://www.youtube.com/watch?v=1"),
+        "bestvideo*[height<=1080]+bestaudio/best[height<=1080]/best"
+    );
+    assert_eq!(
+        resolve_yt_dlp_format_selector("1080p", false, false, "https://www.youtube.com/watch?v=1"),
+        "best[height<=1080][ext=mp4]/best[height<=1080]/best"
+    );
+
+    // Single video-only DASH format ID auto-attaches +bestaudio when FFmpeg is present.
+    assert_eq!(
+        resolve_yt_dlp_format_selector("137", false, true, "https://www.youtube.com/watch?v=1"),
+        "137+bestaudio/137/best"
+    );
+
+    // Embedded fallback ID never passes literal "embedded-0" to yt-dlp.
+    assert_eq!(
+        resolve_yt_dlp_format_selector("embedded-0", false, true, "https://movies.example/watch"),
+        "bestvideo*+bestaudio/best"
+    );
+
+    // Audio platform (SoundCloud / ZingMP3) always selects audio-only without video merge.
+    let sc_fmt = resolve_yt_dlp_format_selector(
+        "best",
+        false,
+        true,
+        "https://soundcloud.com/artist/track-name",
+    );
+    assert!(sc_fmt.contains("bestaudio") && !sc_fmt.contains("bestvideo"));
+
+    // URL canonicalization and default Referer map.
+    assert_eq!(
+        canonicalize_media_url("https://www.bilibili.com/video/BV1xx411c7mD?spm_id_from=333&p=2"),
+        "https://www.bilibili.com/video/BV1xx411c7mD?p=2"
+    );
+    assert_eq!(
+        canonicalize_media_url("https://www.douyin.com/discover?modal_id=7321456789012345678"),
+        "https://www.douyin.com/video/7321456789012345678"
+    );
+    assert_eq!(
+        resolve_default_referer("https://www.bilibili.com/video/BV1xx411c7mD"),
+        Some("https://www.bilibili.com/")
+    );
+    assert_eq!(
+        resolve_default_referer("https://zingmp3.vn/bai-hat/demo.html"),
+        Some("https://zingmp3.vn/")
+    );
+}
+
+#[tokio::test]
+async fn test_hybrid_direct_media_offload_to_multi_segment_http_engine() {
+    use axum::body::Body;
+    use axum::http::{header, HeaderMap, StatusCode};
+    use axum::response::Response;
+    use axum::routing::get;
+    use axum::Router;
+    use jdi_core::engine::download_engine::DownloadEngine;
+    use jdi_core::engine::hash_verifier::HashVerifier;
+    use jdi_core::models::{
+        DownloadProtocol, DownloadRequest, DownloadStatus, HashAlgorithmType, PortableSettings,
+    };
+    use jdi_core::traits::DownloadRepository;
+    use jdi_data::{SqliteDatabase, SqliteDownloadRepository};
+    use jdi_platform::OsPlatformServices;
+    use sha2::{Digest, Sha256};
+    use std::sync::Arc;
+
+    let payload: Vec<u8> = (0..(2 * 1024 * 1024))
+        .map(|i| ((i * 23 + 5) % 256) as u8)
+        .collect();
+    let expected_sha = hex::encode(Sha256::digest(&payload));
+    let pay_shared = Arc::new(payload);
+
+    let serve = move |headers: HeaderMap, data: Arc<Vec<u8>>| {
+        let total = data.len();
+        if let Some(raw) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+            if let Some(spec) = raw.strip_prefix("bytes=") {
+                if let Some((s, e)) = spec.split_once('-') {
+                    if let Ok(start) = s.parse::<usize>() {
+                        let end = e.parse::<usize>().unwrap_or(total - 1).min(total - 1);
+                        let slice = data[start..=end].to_vec();
+                        return Response::builder()
+                            .status(StatusCode::PARTIAL_CONTENT)
+                            .header(header::CONTENT_TYPE, "video/mp4")
+                            .header(header::ACCEPT_RANGES, "bytes")
+                            .header(header::CONTENT_LENGTH, slice.len())
+                            .header(
+                                header::CONTENT_RANGE,
+                                format!("bytes {start}-{end}/{total}"),
+                            )
+                            .body(Body::from(slice))
+                            .unwrap();
+                    }
+                }
+            }
+        }
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "video/mp4")
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::CONTENT_LENGTH, total)
+            .body(Body::from(data.as_ref().clone()))
+            .unwrap()
+    };
+
+    let d1 = Arc::clone(&pay_shared);
+    let d2 = Arc::clone(&pay_shared);
+    let app = Router::new().route(
+        "/clip.mp4",
+        get(move |h: HeaderMap| {
+            let d = Arc::clone(&d1);
+            async move { serve(h, d) }
+        })
+        .head(move |h: HeaderMap| {
+            let d = Arc::clone(&d2);
+            async move { serve(h, d) }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = SqliteDatabase::open(&dir.path().join("jdi.db")).unwrap();
+    db.migrate().await.unwrap();
+    let repo = Arc::new(SqliteDownloadRepository::new(db));
+    let platform = Arc::new(OsPlatformServices::new(dir.path().to_path_buf()));
+    let settings = PortableSettings {
+        default_download_directory: dir.path().join("dl").to_string_lossy().into_owned(),
+        default_max_connections: 4,
+        ..Default::default()
+    };
+    // Intentionally attach NO yt-dlp media engine: direct .mp4 MUST offload to Rust HTTP engine!
+    let engine = Arc::new(DownloadEngine::new(repo.clone(), platform, settings));
+    engine.initialize().await.unwrap();
+
+    let mut item = engine
+        .enqueue(DownloadRequest {
+            url: format!("http://127.0.0.1:{}/clip.mp4", addr.port()),
+            save_directory: dir.path().join("dl").to_string_lossy().into_owned(),
+            max_connections: Some(4),
+            auto_start: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    item.protocol = DownloadProtocol::Media;
+    item.media_format_id = Some("best".to_string());
+    repo.upsert(&item).await.unwrap();
+
+    engine.resume(&item.id).await.unwrap();
+
+    let mut final_status = DownloadStatus::Queued;
+    for _ in 0..100 {
+        let cur = repo.get_by_id(&item.id).await.unwrap().unwrap();
+        if matches!(
+            cur.status,
+            DownloadStatus::Completed | DownloadStatus::Failed
+        ) {
+            final_status = cur.status;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(final_status, DownloadStatus::Completed);
+    let final_item = repo.get_by_id(&item.id).await.unwrap().unwrap();
+    assert_eq!(final_item.protocol, DownloadProtocol::Http);
+    let actual_sha = HashVerifier::compute(
+        std::path::Path::new(&final_item.final_path),
+        HashAlgorithmType::Sha256,
+    )
+    .await
+    .unwrap();
+    assert_eq!(actual_sha, expected_sha);
+}
+
+#[test]
+fn test_validate_media_http_url_rejects_unsafe_inputs_and_canonicalizes() {
+    use jdi_core::media::yt_dlp::validate_media_http_url;
+
+    for bad in [
+        "",
+        "   ",
+        "-o/tmp/pwn",
+        "--exec=calc.exe",
+        "file:///C:/Windows/win.ini",
+        "javascript:alert(1)",
+        "https://example.com/watch\n--exec=whoami",
+        "ftp://example.com/video.mp4",
+    ] {
+        assert!(
+            validate_media_http_url(bad).is_err(),
+            "expected validate_media_http_url to reject '{bad}'"
+        );
+    }
+
+    let bili = validate_media_http_url(
+        "https://www.bilibili.com/video/BV1xx411c7mD/?spm_id_from=333.999&p=2#reply",
+    )
+    .unwrap();
+    assert_eq!(bili, "https://www.bilibili.com/video/BV1xx411c7mD/?p=2");
+
+    let douyin =
+        validate_media_http_url("https://www.douyin.com/discover?modal_id=7123456789012345678")
+            .unwrap();
+    assert_eq!(douyin, "https://www.douyin.com/video/7123456789012345678");
+}
+
+#[tokio::test]
+async fn test_embedded_resolver_blocks_local_and_metadata_ssrf() {
+    use jdi_core::media::embedded_resolver::EmbeddedMediaStreamResolver;
+
+    for target in [
+        "http://127.0.0.1:17890/watch",
+        "http://localhost:8080/embed",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://192.168.1.1/player",
+    ] {
+        let res = EmbeddedMediaStreamResolver::resolve(target, None, None, None).await;
+        assert!(
+            res.is_none(),
+            "expected embedded resolver to reject internal target '{target}'"
+        );
+    }
+}

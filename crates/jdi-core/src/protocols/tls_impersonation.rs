@@ -105,13 +105,26 @@ pub fn build_curl_stdin_config_with_options(
     ));
 
     for (k, v) in headers {
-        if !k.trim().is_empty() {
-            let line = format!("{}: {}", k.trim(), v.trim());
-            out.push_str(&format!(
-                "header = \"{}\"\n",
-                escape_curl_config_value(&line)?
+        let kt = k.trim();
+        if kt.is_empty() {
+            continue;
+        }
+        if !kt.bytes().all(|b| (0x21..=0x7E).contains(&b) && b != b':') {
+            return Err(CoreError::Security(
+                "curl header name contains invalid characters".into(),
             ));
         }
+        if matches!(
+            kt.to_ascii_lowercase().as_str(),
+            "host" | "content-length" | "transfer-encoding"
+        ) {
+            continue;
+        }
+        let line = format!("{kt}: {}", v.trim());
+        out.push_str(&format!(
+            "header = \"{}\"\n",
+            escape_curl_config_value(&line)?
+        ));
     }
 
     if let Some(c) = cookies.filter(|s| !s.trim().is_empty()) {
@@ -172,6 +185,19 @@ impl TlsImpersonationService {
             }
         }
 
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                for sub in [dir.join("bin"), dir.to_path_buf()] {
+                    for name in CANDIDATE_BINARIES {
+                        let candidate = sub.join(name);
+                        if candidate.is_file() {
+                            return Some(candidate);
+                        }
+                    }
+                }
+            }
+        }
+
         if let Some(path_var) = std::env::var_os("PATH") {
             for dir in std::env::split_paths(&path_var) {
                 for name in CANDIDATE_BINARIES {
@@ -212,13 +238,18 @@ impl TlsImpersonationService {
             false,
         )?;
 
-        let mut child = Command::new(&binary)
-            .args(["--config", "-"])
+        let mut cmd = Command::new(&binary);
+        cmd.args(["--config", "-"])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = cmd.spawn()?;
 
         if let Some(mut stdin) = child.stdin.take() {
             let write_res = stdin.write_all(config_payload.as_bytes()).await;
@@ -230,7 +261,12 @@ impl TlsImpersonationService {
             write_res?;
         }
 
-        let output = child.wait_with_output().await?;
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(600),
+            child.wait_with_output(),
+        )
+        .await
+        .map_err(|_| CoreError::Internal("curl-impersonate timed out after 600s".into()))??;
         let bytes = tokio::fs::metadata(dest_temp_path)
             .await
             .map(|m| m.len())
