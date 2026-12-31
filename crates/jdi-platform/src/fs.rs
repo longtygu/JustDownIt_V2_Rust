@@ -9,15 +9,15 @@ pub struct OsPlatformFs;
 
 impl PlatformFs for OsPlatformFs {
     fn preallocate_sparse(&self, file: &File, total_bytes: u64) -> Result<()> {
-        const SPARSE_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
-        const NON_SPARSE_MAX_PREALLOC_BYTES: u64 = 64 * 1024 * 1024;
-
         if total_bytes == 0 {
             return Ok(());
         }
 
         #[cfg(windows)]
         {
+            const SPARSE_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
+            const NON_SPARSE_MAX_PREALLOC_BYTES: u64 = 64 * 1024 * 1024;
+
             use std::os::windows::io::AsRawHandle;
             use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
             use windows_sys::Win32::System::IO::DeviceIoControl;
