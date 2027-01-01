@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use iced::{window, Element, Size, Subscription, Task, Theme};
 use jdi_core::automation::batch_expander::BatchUrlExpander;
@@ -35,6 +35,7 @@ use jdi_platform::browser_installer::{
     DEFAULT_DETERMINISTIC_EXTENSION_ID,
 };
 use jdi_platform::paths::AppPaths;
+use jdi_platform::telemetry::{AppResourceSnapshot, AppTelemetrySampler, SystemHardwareInfo};
 use jdi_web::ipc_contracts::{BrowserDownloadInterceptedEvent, BrowserMediaDownloadRequestedEvent};
 use tokio::sync::broadcast;
 
@@ -47,9 +48,51 @@ use crate::theme::{
 };
 use crate::tray::{TrayAction, TrayController};
 use crate::views;
+use crate::widgets::speed_graph::ChartStyle;
 
 const MAX_SPEED_SAMPLES: usize = 60;
 pub const LEGAL_NOTICE_VERSION: &str = "1.0";
+
+// Lock-free cursor & wheel scroll tracking inside `event::listen_with` so moving the mouse or
+// scrolling the wheel NEVER dispatches per-pixel Iced messages or triggers full-window CPU repaints.
+static LAST_CURSOR_BITS: AtomicU64 = AtomicU64::new(0);
+static HAS_CURSOR_POS: AtomicBool = AtomicBool::new(false);
+static LAST_WHEEL_EPOCH_MS: AtomicU64 = AtomicU64::new(0);
+
+fn monotonic_epoch() -> &'static Instant {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    EPOCH.get_or_init(Instant::now)
+}
+
+pub fn record_cursor_position(pos: iced::Point) {
+    let packed = ((pos.x.to_bits() as u64) << 32) | (pos.y.to_bits() as u64);
+    LAST_CURSOR_BITS.store(packed, Ordering::Relaxed);
+    HAS_CURSOR_POS.store(true, Ordering::Relaxed);
+}
+
+pub fn last_cursor_position() -> Option<iced::Point> {
+    if !HAS_CURSOR_POS.load(Ordering::Relaxed) {
+        return None;
+    }
+    let packed = LAST_CURSOR_BITS.load(Ordering::Relaxed);
+    let x = f32::from_bits((packed >> 32) as u32);
+    let y = f32::from_bits((packed & 0xFFFF_FFFF) as u32);
+    Some(iced::Point::new(x, y))
+}
+
+pub fn record_wheel_scroll() {
+    let ms = monotonic_epoch().elapsed().as_millis().max(1) as u64;
+    LAST_WHEEL_EPOCH_MS.store(ms, Ordering::Relaxed);
+}
+
+pub fn is_wheel_scrolling_recently(window_ms: u64) -> bool {
+    let last = LAST_WHEEL_EPOCH_MS.load(Ordering::Relaxed);
+    if last == 0 {
+        return false;
+    }
+    let now = monotonic_epoch().elapsed().as_millis() as u64;
+    now.saturating_sub(last) < window_ms
+}
 
 #[derive(Debug, Clone)]
 pub struct ModeToastState {
@@ -307,6 +350,12 @@ pub enum SettingsTab {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiagnosticsSubTab {
+    Performance,
+    StorageLogs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemeCategoryFilter {
     All,
     OsSkin,
@@ -371,6 +420,8 @@ pub struct MediaDownloadForm {
     pub format_id: String,
     pub audio_only: bool,
     pub audio_extract_format: String,
+    pub audio_bitrate_text: String,
+    pub max_detected_audio_bitrate_kbps: Option<u32>,
     pub sponsorblock_mode: SponsorBlockMode,
     pub cookies: String,
     pub referer: String,
@@ -641,9 +692,11 @@ pub enum Message {
     // Media Download Dialog
     MediaUrlChanged(String),
     MediaSaveDirChanged(String),
+    MediaBrowseDir,
     MediaFormatChanged(String),
     MediaAudioOnlyToggled(bool),
     MediaAudioFormatChanged(String),
+    MediaAudioBitrateChanged(String),
     MediaSponsorBlockChanged(SponsorBlockMode),
     MediaMinimizeToMain,
     MediaProbe,
@@ -733,6 +786,8 @@ pub enum Message {
 
     // Settings Window (8 tabs)
     SetSettingsTab(SettingsTab),
+    SetDiagnosticsSubTab(DiagnosticsSubTab),
+    TelemetrySampled(AppResourceSnapshot),
     SetThemeCategoryFilter(ThemeCategoryFilter),
     SettingsSelectLanguage(Language),
     SettingsSelectThemePreset(String),
@@ -742,6 +797,7 @@ pub enum Message {
     SettingsCardColorChanged(String),
     SettingsProgressColorChanged(String),
     SettingsClearCustomColor(u8),
+    SettingsSelectChartStyle(ChartStyle),
     SettingsSelectFont(String),
     SettingsCustomFontChanged(String),
     SettingsBaseFontSizeChanged(f32),
@@ -1036,6 +1092,15 @@ pub struct JustDownItApp {
 
     // Dialog & Secondary Window states
     pub settings_tab: SettingsTab,
+    pub diagnostics_sub_tab: DiagnosticsSubTab,
+    pub hardware_info: SystemHardwareInfo,
+    pub perf_telemetry_sampler: Arc<Mutex<AppTelemetrySampler>>,
+    pub perf_sample_in_flight: bool,
+    pub latest_resource_snap: AppResourceSnapshot,
+    pub perf_cpu_history: VecDeque<f64>,
+    pub perf_ram_mb_history: VecDeque<f64>,
+    pub perf_disk_io_history: VecDeque<f64>,
+    pub windows_transparency_enabled: bool,
     pub theme_category_filter: ThemeCategoryFilter,
     pub add_form: AddDownloadForm,
     pub batch_form: BatchDownloadForm,
@@ -1190,6 +1255,16 @@ impl JustDownItApp {
             pp_rule_draft_overwrite: false,
             pp_rule_draft_enabled: true,
             settings_tab: SettingsTab::General,
+            diagnostics_sub_tab: DiagnosticsSubTab::Performance,
+            hardware_info: SystemHardwareInfo::collect(),
+            perf_telemetry_sampler: Arc::new(Mutex::new(AppTelemetrySampler::new())),
+            perf_sample_in_flight: false,
+            latest_resource_snap: AppResourceSnapshot::default(),
+            perf_cpu_history: VecDeque::from(vec![0.0; MAX_SPEED_SAMPLES]),
+            perf_ram_mb_history: VecDeque::from(vec![0.0; MAX_SPEED_SAMPLES]),
+            perf_disk_io_history: VecDeque::from(vec![0.0; MAX_SPEED_SAMPLES]),
+            windows_transparency_enabled:
+                jdi_platform::os_integration::is_windows_transparency_enabled(),
             theme_category_filter: ThemeCategoryFilter::All,
             add_form: AddDownloadForm {
                 save_dir: settings.default_download_directory.clone(),
@@ -1208,6 +1283,7 @@ impl JustDownItApp {
                 save_dir: settings.default_download_directory.clone(),
                 format_id: "bestvideo+bestaudio/best".to_string(),
                 audio_extract_format: "mp3".to_string(),
+                audio_bitrate_text: "192".to_string(),
                 ..Default::default()
             },
             converter_form: MediaConverterForm::default(),
@@ -1408,11 +1484,21 @@ impl JustDownItApp {
             pp_rule_draft_overwrite: false,
             pp_rule_draft_enabled: true,
             settings_tab: SettingsTab::General,
+            diagnostics_sub_tab: DiagnosticsSubTab::Performance,
+            hardware_info: SystemHardwareInfo::collect(),
+            perf_telemetry_sampler: Arc::new(Mutex::new(AppTelemetrySampler::new())),
+            perf_sample_in_flight: false,
+            latest_resource_snap: AppResourceSnapshot::default(),
+            perf_cpu_history: VecDeque::from(vec![0.0; MAX_SPEED_SAMPLES]),
+            perf_ram_mb_history: VecDeque::from(vec![0.0; MAX_SPEED_SAMPLES]),
+            perf_disk_io_history: VecDeque::from(vec![0.0; MAX_SPEED_SAMPLES]),
+            windows_transparency_enabled: true,
             theme_category_filter: ThemeCategoryFilter::All,
             add_form: AddDownloadForm::default(),
             batch_form: BatchDownloadForm::default(),
             media_form: MediaDownloadForm {
                 audio_extract_format: "mp3".to_string(),
+                audio_bitrate_text: "192".to_string(),
                 ..Default::default()
             },
             converter_form: MediaConverterForm::default(),
@@ -1549,9 +1635,7 @@ impl JustDownItApp {
             Some(WindowKind::Settings) => self.loc.tr("Settings_Title").to_string(),
             Some(WindowKind::AppUpdate) => self.loc.tr("Dialog_AppUpdate_Title").to_string(),
             Some(WindowKind::Donate) => self.loc.tr("Dialog_Donate_Title").to_string(),
-            Some(WindowKind::LegalNotice) => {
-                "JustDownIt V2 — Legal Notice & Apache-2.0 License".to_string()
-            }
+            Some(WindowKind::LegalNotice) => self.loc.tr("Dialog_Legal_Title").to_string(),
             Some(WindowKind::PowerCountdown) => self.loc.tr("Dialog_Power_Title").to_string(),
             Some(WindowKind::MiniWidget) => self.loc.tr("Widget_Mini_Title").to_string(),
             Some(WindowKind::DropZone) => self.loc.tr("Widget_DropZone_Title").to_string(),
@@ -1570,7 +1654,39 @@ impl JustDownItApp {
         }
     }
 
-    pub fn has_active_animation(&self) -> bool {
+    pub fn active_chart_style(&self) -> ChartStyle {
+        if self.windows.values().any(|k| *k == WindowKind::Settings) {
+            ChartStyle::from_id(&self.draft_settings.chart_style)
+        } else {
+            ChartStyle::from_id(&self.settings.chart_style)
+        }
+    }
+
+    fn is_perf_monitor_visible(&self) -> bool {
+        self.settings_tab == SettingsTab::Diagnostics
+            && self.diagnostics_sub_tab == DiagnosticsSubTab::Performance
+            && self.windows.values().any(|k| *k == WindowKind::Settings)
+    }
+
+    fn spawn_perf_sample_task(&mut self) -> Task<Message> {
+        if self.perf_sample_in_flight {
+            return Task::none();
+        }
+        self.perf_sample_in_flight = true;
+        let sampler = Arc::clone(&self.perf_telemetry_sampler);
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    sampler.lock().map(|mut s| s.sample()).unwrap_or_default()
+                })
+                .await
+                .unwrap_or_default()
+            },
+            Message::TelemetrySampled,
+        )
+    }
+
+    fn has_smooth_glide_animation(&self) -> bool {
         if self.quitting {
             return false;
         }
@@ -1592,7 +1708,13 @@ impl JustDownItApp {
             || self
                 .mode_anim_start
                 .is_some_and(|t| t.elapsed() < Duration::from_millis(320));
-        let update_neon_active = self.settings_tab == SettingsTab::Updates
+        insp_moving || cat_moving || seg_moving || tool_drawer_moving || mode_moving
+    }
+
+    fn has_update_neon_pulse(&self) -> bool {
+        !self.quitting
+            && self.settings.enable_animations
+            && self.settings_tab == SettingsTab::Updates
             && self.windows.values().any(|k| *k == WindowKind::Settings)
             && (self
                 .update_info
@@ -1601,16 +1723,11 @@ impl JustDownItApp {
                 || matches!(
                     self.app_update_ui.stage,
                     UpdateTransferStage::Downloading | UpdateTransferStage::VerifyingSha256
-                ));
-        insp_moving
-            || cat_moving
-            || seg_moving
-            || tool_drawer_moving
-            || mode_moving
-            || update_neon_active
-            || self.sidebar_view_anim_t < 0.99
-            || self.tab_transition_t < 0.99
-            || self.window_open_anim_t < 0.99
+                ))
+    }
+
+    pub fn has_active_animation(&self) -> bool {
+        self.has_smooth_glide_animation() || self.has_update_neon_pulse()
     }
 
     fn needs_fast_telemetry_tick(&self) -> bool {
@@ -1656,12 +1773,14 @@ impl JustDownItApp {
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
-        // Adaptive telemetry tick: 250ms while transfers/updates are active, 600ms when idle
-        // so tiny-skia CPU rendering never burns cycles or starves click events at rest.
+        // Adaptive telemetry tick: 250ms while transfers/updates are active, 500ms while Task
+        // Manager performance monitor is visible, 750ms when completely idle.
         let tick_ms = if self.needs_fast_telemetry_tick() {
             250
+        } else if self.is_perf_monitor_visible() {
+            500
         } else {
-            600
+            750
         };
         let mut subs = vec![
             iced::time::every(Duration::from_millis(tick_ms)).map(|_| Message::Tick),
@@ -1675,7 +1794,16 @@ impl JustDownItApp {
                     Some(Message::MainWindowResized(id, size))
                 }
                 iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
-                    Some(Message::CursorMoved(id, position))
+                    // Record cursor coordinates lock-free WITHOUT emitting a Message so moving
+                    // the mouse never forces full-window CPU repaints.
+                    record_cursor_position(position);
+                    None
+                }
+                iced::Event::Mouse(iced::mouse::Event::WheelScrolled { .. }) => {
+                    // Track active wheel scrolling lock-free so Tick defers DB reloads without
+                    // bouncing every wheel notch through update()/view().
+                    record_wheel_scroll();
+                    None
                 }
                 iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
                     key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
@@ -1684,15 +1812,17 @@ impl JustDownItApp {
                 _ => None,
             }),
         ];
-        if self.has_active_animation() {
-            // Smooth 50-60 FPS cadence exclusively during short (~250ms) active drawer/mode glides;
-            // automatically unsubscribes as soon as animations settle so idle CPU stays 0%.
+        if self.has_smooth_glide_animation() {
+            // Smooth 60 FPS on GPU or 30 FPS on CPU software renderer strictly during short glides.
             let anim_ms = if self.settings.enable_gpu_acceleration {
                 16
             } else {
-                20
+                33
             };
             subs.push(iced::time::every(Duration::from_millis(anim_ms)).map(|_| Message::AnimTick));
+        } else if self.has_update_neon_pulse() {
+            // Gentle 10 FPS cadence for the neon update banner glow so CPU stays near 0%.
+            subs.push(iced::time::every(Duration::from_millis(100)).map(|_| Message::AnimTick));
         }
         Subscription::batch(subs)
     }
@@ -1708,7 +1838,6 @@ impl JustDownItApp {
 
     fn open_or_focus_window(&mut self, kind: WindowKind) -> Task<Message> {
         if let Some((&existing_id, _)) = self.windows.iter().find(|(_, k)| **k == kind) {
-            jdi_platform::os_integration::bring_process_windows_to_front();
             return Task::batch([
                 window::minimize(existing_id, false),
                 window::gain_focus(existing_id),
@@ -1720,7 +1849,7 @@ impl JustDownItApp {
             WindowKind::Settings => (Size::new(1080.0, 740.0), window::Level::Normal, true),
             WindowKind::AddDownload => (Size::new(660.0, 580.0), window::Level::Normal, true),
             WindowKind::BatchDownload => (Size::new(680.0, 540.0), window::Level::Normal, true),
-            WindowKind::MediaDownload => (Size::new(700.0, 580.0), window::Level::Normal, true),
+            WindowKind::MediaDownload => (Size::new(780.0, 660.0), window::Level::Normal, true),
             WindowKind::MediaConverter => (Size::new(720.0, 540.0), window::Level::Normal, true),
             WindowKind::TorrentSelection => (Size::new(740.0, 600.0), window::Level::Normal, true),
             WindowKind::BrowserDownloadPopup => {
@@ -1748,11 +1877,6 @@ impl JustDownItApp {
             WindowKind::Settings => Some(Size::new(940.0, 640.0)),
             _ => None,
         };
-
-        if self.settings.enable_animations {
-            self.window_open_anim_t = 0.0;
-            self.last_anim_tick = Some(std::time::Instant::now());
-        }
 
         let (id, open_task) = window::open(window::Settings {
             size,
@@ -2042,9 +2166,10 @@ impl JustDownItApp {
                     let rev = b.engine.data_revision();
                     let rev_changed = rev != self.last_seen_engine_rev;
                     let safety_refresh = self.tick_counter.is_multiple_of(60);
-                    let actively_scrolling = self
-                        .last_list_scroll_at
-                        .is_some_and(|t| t.elapsed() < Duration::from_millis(320));
+                    let actively_scrolling = is_wheel_scrolling_recently(320)
+                        || self
+                            .last_list_scroll_at
+                            .is_some_and(|t| t.elapsed() < Duration::from_millis(320));
                     if (rev_changed || safety_refresh)
                         && !self.downloads_reload_in_flight
                         && !actively_scrolling
@@ -2096,12 +2221,28 @@ impl JustDownItApp {
                     }
                 }
 
-                // 1d. Periodically refresh Diagnostics live activity log when visible
-                if self.tick_counter.is_multiple_of(4)
-                    && self.settings_tab == SettingsTab::Diagnostics
-                    && self.windows.values().any(|k| *k == WindowKind::Settings)
-                {
-                    self.activity_log_preview = ActivityLog::snapshot(240);
+                // 1d. Periodically refresh Diagnostics live activity log or Task Manager telemetry
+                let settings_open = self.windows.values().any(|k| *k == WindowKind::Settings);
+                if settings_open && self.settings_tab == SettingsTab::Diagnostics {
+                    match self.diagnostics_sub_tab {
+                        DiagnosticsSubTab::Performance => {
+                            let cadence = if self.needs_fast_telemetry_tick() {
+                                4
+                            } else {
+                                2
+                            };
+                            if self.tick_counter.is_multiple_of(cadence) {
+                                tasks.push(self.spawn_perf_sample_task());
+                            }
+                        }
+                        DiagnosticsSubTab::StorageLogs => {
+                            if self.tick_counter.is_multiple_of(4)
+                                && !is_wheel_scrolling_recently(350)
+                            {
+                                self.activity_log_preview = ActivityLog::snapshot(240);
+                            }
+                        }
+                    }
                 }
 
                 // 2. Poll System Tray actions
@@ -2109,6 +2250,7 @@ impl JustDownItApp {
                     for action in tray.poll_actions() {
                         match action {
                             TrayAction::ShowMain => {
+                                jdi_platform::os_integration::bring_process_windows_to_front();
                                 tasks.push(self.open_or_focus_window(WindowKind::Main));
                             }
                             TrayAction::AddDownload => {
@@ -2220,6 +2362,7 @@ impl JustDownItApp {
                     }
                 }
                 if should_show_main {
+                    jdi_platform::os_integration::bring_process_windows_to_front();
                     tasks.push(self.open_or_focus_window(WindowKind::Main));
                     if !self.has_accepted_legal_notice() {
                         tasks.push(self.open_or_focus_window(WindowKind::LegalNotice));
@@ -2400,6 +2543,16 @@ impl JustDownItApp {
                 if kind == WindowKind::Settings {
                     self.draft_settings = self.settings.clone();
                     self.sync_draft_text_fields();
+                    self.windows_transparency_enabled =
+                        jdi_platform::os_integration::is_windows_transparency_enabled();
+                    let open_task = self.open_or_focus_window(kind);
+                    if self.settings_tab == SettingsTab::Diagnostics
+                        && self.diagnostics_sub_tab == DiagnosticsSubTab::Performance
+                    {
+                        let sample_task = self.spawn_perf_sample_task();
+                        return Task::batch([open_task, sample_task]);
+                    }
+                    return open_task;
                 } else if let WindowKind::RefreshAddress(ref id) = kind {
                     self.refresh_form.download_id = id.clone();
                     if let Some(dl) = self.downloads.iter().find(|d| d.id == *id) {
@@ -2521,7 +2674,8 @@ impl JustDownItApp {
                         || (self.draft_settings.window_opacity - self.settings.window_opacity)
                             .abs()
                             > 0.001
-                        || self.draft_settings.font_family_name != self.settings.font_family_name;
+                        || self.draft_settings.font_family_name != self.settings.font_family_name
+                        || self.draft_settings.chart_style != self.settings.chart_style;
                     self.draft_settings = self.settings.clone();
                     self.sync_draft_text_fields();
                     if needs_revert {
@@ -2674,10 +2828,6 @@ impl JustDownItApp {
                 if self.sidebar_filter != f {
                     self.sidebar_filter = f;
                     self.visible_rows_limit = 100;
-                    if self.settings.enable_animations {
-                        self.sidebar_view_anim_t = 0.0;
-                        self.last_anim_tick = Some(std::time::Instant::now());
-                    }
                 }
                 Task::none()
             }
@@ -2694,10 +2844,6 @@ impl JustDownItApp {
                 if self.queue_filter_id != qid {
                     self.queue_filter_id = qid;
                     self.visible_rows_limit = 100;
-                    if self.settings.enable_animations {
-                        self.sidebar_view_anim_t = 0.0;
-                        self.last_anim_tick = Some(std::time::Instant::now());
-                    }
                 }
                 Task::none()
             }
@@ -2721,10 +2867,6 @@ impl JustDownItApp {
                     self.bulk_mode = bulk;
                     if !bulk {
                         self.checked_ids.clear();
-                    }
-                    if self.settings.enable_animations {
-                        self.sidebar_view_anim_t = 0.0;
-                        self.last_anim_tick = Some(std::time::Instant::now());
                     }
                 }
                 Task::none()
@@ -3100,10 +3242,6 @@ impl JustDownItApp {
             }
             Message::SetInspectorTab(tab) => {
                 self.inspector_tab = tab;
-                if self.settings.enable_animations {
-                    self.tab_transition_t = 0.0;
-                    self.last_anim_tick = Some(std::time::Instant::now());
-                }
                 if tab == InspectorTab::Logs {
                     if let (Some(b), Some(id)) =
                         (self.backend.clone(), self.selected_download_id.clone())
@@ -3186,6 +3324,7 @@ impl JustDownItApp {
             Message::CursorMoved(win_id, pos) => {
                 if self.windows.get(&win_id) == Some(&WindowKind::Main) {
                     self.cursor_position = pos;
+                    record_cursor_position(pos);
                 }
                 Task::none()
             }
@@ -3213,9 +3352,11 @@ impl JustDownItApp {
                 Task::none()
             }
             Message::OpenRowContextMenu(id) => {
+                let pos = last_cursor_position().unwrap_or(self.cursor_position);
+                self.cursor_position = pos;
                 self.context_menu = Some(DownloadContextMenu {
                     download_id: id.clone(),
-                    position: self.cursor_position,
+                    position: pos,
                     opened_at: std::time::Instant::now(),
                 });
                 // Highlight the right-clicked record cleanly without triggering scroll dismissal
@@ -3567,6 +3708,24 @@ impl JustDownItApp {
                 self.media_form.save_dir = v;
                 Task::none()
             }
+            Message::MediaBrowseDir => {
+                let cur = self.media_form.save_dir.clone();
+                Task::perform(
+                    async move {
+                        let mut dlg = rfd::AsyncFileDialog::new();
+                        if !cur.trim().is_empty() {
+                            dlg = dlg.set_directory(&cur);
+                        }
+                        dlg.pick_folder()
+                            .await
+                            .map(|h| h.path().to_string_lossy().into_owned())
+                    },
+                    |opt| match opt {
+                        Some(path) => Message::MediaSaveDirChanged(path),
+                        None => Message::Noop,
+                    },
+                )
+            }
             Message::MediaFormatChanged(v) => {
                 self.media_form.format_id = v;
                 Task::none()
@@ -3578,13 +3737,28 @@ impl JustDownItApp {
                 } else {
                     "bestvideo+bestaudio/best".to_string()
                 };
-                if v && self.media_form.audio_extract_format.trim().is_empty() {
-                    self.media_form.audio_extract_format = "mp3".to_string();
+                if v {
+                    if self.media_form.audio_extract_format.trim().is_empty() {
+                        self.media_form.audio_extract_format = "mp3".to_string();
+                    }
+                    if self.media_form.audio_bitrate_text.trim().is_empty() {
+                        let def_abr = self
+                            .media_form
+                            .max_detected_audio_bitrate_kbps
+                            .unwrap_or(192);
+                        self.media_form.audio_bitrate_text = def_abr.to_string();
+                    }
                 }
                 Task::none()
             }
             Message::MediaAudioFormatChanged(fmt) => {
                 self.media_form.audio_extract_format = fmt;
+                Task::none()
+            }
+            Message::MediaAudioBitrateChanged(v) => {
+                // Keep numeric digits cleanly (max 4 digits, e.g. up to 1411 kbps)
+                let cleaned: String = v.chars().filter(|c| c.is_ascii_digit()).take(4).collect();
+                self.media_form.audio_bitrate_text = cleaned;
                 Task::none()
             }
             Message::MediaSponsorBlockChanged(mode) => {
@@ -3628,6 +3802,9 @@ impl JustDownItApp {
                 self.media_form.probing = false;
                 match res {
                     Ok(info) => {
+                        let max_abr = info.max_detected_audio_bitrate_kbps();
+                        self.media_form.max_detected_audio_bitrate_kbps = max_abr;
+                        self.media_form.audio_bitrate_text = max_abr.unwrap_or(192).to_string();
                         if let Some(first) = info.formats.first() {
                             let cur_still_valid = info
                                 .formats
@@ -3693,8 +3870,15 @@ impl JustDownItApp {
                     );
                 }
 
-                // Pack v0.3.1 audio extraction + SponsorBlock directives cleanly for YtDlpMediaEngine.
+                // Pack v0.3.1+ audio extraction, bitrate & SponsorBlock directives cleanly for YtDlpMediaEngine.
                 let mut format_directive = self.media_form.format_id.trim().to_string();
+                let parsed_abr = self
+                    .media_form
+                    .audio_bitrate_text
+                    .trim()
+                    .parse::<u32>()
+                    .ok()
+                    .map(|v| v.clamp(32, 1411));
                 if selected_is_audio_only {
                     let af = if self.media_form.audio_extract_format.trim().is_empty() {
                         "mp3"
@@ -3702,6 +3886,9 @@ impl JustDownItApp {
                         self.media_form.audio_extract_format.trim()
                     };
                     format_directive.push_str(&format!("|audio={af}"));
+                    if let Some(kbps) = parsed_abr {
+                        format_directive.push_str(&format!("|abr={kbps}"));
+                    }
                 }
                 match self.media_form.sponsorblock_mode {
                     SponsorBlockMode::MarkChapters => format_directive.push_str("|sb=mark"),
@@ -3722,13 +3909,21 @@ impl JustDownItApp {
                     .map(jdi_core::text::sanitize_filename);
 
                 // Only bypass yt-dlp/FFmpeg via direct HTTP when the user isn't requesting
-                // SponsorBlock OR transcoding a direct audio track to a different format (e.g. WAV -> MP3).
+                // SponsorBlock OR transcoding a direct audio track to a different format/bitrate.
                 let target_audio_ext = self.media_form.audio_extract_format.trim();
+                let bitrate_override = self.media_form.audio_only
+                    && parsed_abr.is_some()
+                    && parsed_abr != self.media_form.max_detected_audio_bitrate_kbps
+                    && !matches!(
+                        target_audio_ext.to_ascii_lowercase().as_str(),
+                        "flac" | "wav"
+                    );
                 let needs_audio_transcode = self.media_form.audio_only
-                    && !target_audio_ext.is_empty()
-                    && selected_direct_ext
-                        .as_deref()
-                        .is_some_and(|src| !src.eq_ignore_ascii_case(target_audio_ext));
+                    && (bitrate_override
+                        || (!target_audio_ext.is_empty()
+                            && selected_direct_ext
+                                .as_deref()
+                                .is_some_and(|src| !src.eq_ignore_ascii_case(target_audio_ext))));
                 let use_direct_http = selected_direct_url.is_some()
                     && self.media_form.sponsorblock_mode == SponsorBlockMode::Off
                     && !needs_audio_transcode
@@ -4253,10 +4448,6 @@ impl JustDownItApp {
                         p.speed_samples = VecDeque::from(vec![0.0; 42]);
                     }
                     self.selected_download_id = Some(id);
-                    if self.settings.enable_animations {
-                        self.tab_transition_t = 0.0;
-                        self.last_anim_tick = Some(std::time::Instant::now());
-                    }
                     self.status_banner = Some(format!("Downloading {filename}"));
                     self.reload_downloads_task()
                 }
@@ -4578,10 +4769,6 @@ impl JustDownItApp {
             // Settings Window (8 tabs)
             Message::SetSettingsTab(t) => {
                 self.settings_tab = t;
-                if self.settings.enable_animations {
-                    self.tab_transition_t = 0.0;
-                    self.last_anim_tick = Some(std::time::Instant::now());
-                }
                 if t == SettingsTab::Updates {
                     return self.update(Message::SettingsScanTools);
                 }
@@ -4589,8 +4776,38 @@ impl JustDownItApp {
                     return self.update(Message::SettingsScanBrowsers);
                 }
                 if t == SettingsTab::Diagnostics {
+                    if self.diagnostics_sub_tab == DiagnosticsSubTab::Performance {
+                        return self.spawn_perf_sample_task();
+                    }
                     self.activity_log_preview = ActivityLog::snapshot(240);
                 }
+                Task::none()
+            }
+            Message::SetDiagnosticsSubTab(sub) => {
+                self.diagnostics_sub_tab = sub;
+                match sub {
+                    DiagnosticsSubTab::Performance => self.spawn_perf_sample_task(),
+                    DiagnosticsSubTab::StorageLogs => {
+                        self.activity_log_preview = ActivityLog::snapshot(240);
+                        Task::none()
+                    }
+                }
+            }
+            Message::TelemetrySampled(snap) => {
+                self.perf_sample_in_flight = false;
+                let ram_mb = snap.app_ram_bytes as f64 / (1024.0 * 1024.0);
+                let disk_io_bps = snap.disk_read_bps + snap.disk_write_bps;
+                self.perf_cpu_history.pop_front();
+                self.perf_cpu_history.push_back(f64::from(snap.app_cpu_pct));
+                self.perf_ram_mb_history.pop_front();
+                self.perf_ram_mb_history.push_back(ram_mb);
+                self.perf_disk_io_history.pop_front();
+                self.perf_disk_io_history.push_back(disk_io_bps);
+                self.latest_resource_snap = snap;
+                Task::none()
+            }
+            Message::SettingsSelectChartStyle(style) => {
+                self.draft_settings.chart_style = style.id().to_string();
                 Task::none()
             }
             Message::SetThemeCategoryFilter(f) => {
@@ -4717,6 +4934,8 @@ impl JustDownItApp {
                 self.draft_settings.backdrop_blur_strength = blur;
                 self.draft_settings.card_corner_radius = card_r;
                 self.draft_settings.button_corner_radius = btn_r;
+                self.windows_transparency_enabled =
+                    jdi_platform::os_integration::is_windows_transparency_enabled();
                 self.apply_draft_appearance_preview();
                 Task::none()
             }
@@ -5563,6 +5782,7 @@ impl JustDownItApp {
                 self.draft_settings.tab_padding_x = def.tab_padding_x;
                 self.draft_settings.card_padding = def.card_padding;
                 self.draft_settings.card_corner_radius = def.card_corner_radius;
+                self.draft_settings.chart_style = def.chart_style;
                 self.draft_settings.button_corner_radius = def.button_corner_radius;
                 self.draft_settings.window_backdrop = def.window_backdrop;
                 self.draft_settings.window_opacity = def.window_opacity;

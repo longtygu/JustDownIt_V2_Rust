@@ -131,6 +131,8 @@ pub struct YtDlpDownloadRequest {
     pub user_agent: Option<String>,
     /// Native audio extraction format (`mp3`, `flac`, `m4a`, `opus`, `ogg`, `wav`).
     pub audio_extract_format: Option<String>,
+    /// Target audio bitrate in kbps when extracting lossy audio (e.g. `128`, `192`, `320`).
+    pub audio_bitrate_kbps: Option<u32>,
     pub is_audio_only: bool,
     pub embed_subtitles: bool,
     pub subtitle_languages: Option<String>,
@@ -214,6 +216,7 @@ pub fn is_direct_playlist_url(url: &str) -> bool {
 pub fn is_direct_progressive_media_candidate(url: &str, format_directive: &str) -> bool {
     let lower_dir = format_directive.to_ascii_lowercase();
     if lower_dir.contains("|audio=")
+        || lower_dir.contains("|abr=")
         || lower_dir.contains("|sb=mark")
         || lower_dir.contains("|sb=remove")
         || lower_dir.contains("|subs=")
@@ -826,19 +829,31 @@ pub fn build_yt_dlp_args(req: &YtDlpDownloadRequest) -> Vec<String> {
     {
         let fmt_lower = audio_fmt.to_ascii_lowercase();
         if ALLOWED_AUDIO_FORMATS.contains(&fmt_lower.as_str()) {
+            let quality_arg = match req.audio_bitrate_kbps {
+                Some(kbps) if !matches!(fmt_lower.as_str(), "flac" | "wav") => {
+                    format!("{}K", kbps.clamp(32, 1411))
+                }
+                _ => "0".to_string(),
+            };
             args.push("-x".to_string());
             args.push("--audio-format".to_string());
             args.push(fmt_lower);
             args.push("--audio-quality".to_string());
-            args.push("0".to_string());
+            args.push(quality_arg);
         }
     } else if is_audio && has_ffmpeg {
         let target_ext = try_resolve_native_audio_extension(&req.format_id).unwrap_or("mp3");
+        let quality_arg = match req.audio_bitrate_kbps {
+            Some(kbps) if !matches!(target_ext, "flac" | "wav") => {
+                format!("{}K", kbps.clamp(32, 1411))
+            }
+            _ => "0".to_string(),
+        };
         args.push("-x".to_string());
         args.push("--audio-format".to_string());
         args.push(target_ext.to_string());
         args.push("--audio-quality".to_string());
-        args.push("0".to_string());
+        args.push(quality_arg);
     }
 
     if req.embed_subtitles {
@@ -1335,8 +1350,12 @@ impl YtDlpMediaEngine {
                                 leaf
                             ),
                             direct_url: Some(c.stream_url.clone()),
+                            audio_bitrate_kbps: None,
                         });
                     }
+                    let extractor = Url::parse(&validated_url)
+                        .ok()
+                        .and_then(|u| u.host_str().map(str::to_string));
                     return Ok(MediaInfo {
                         source_url: validated_url,
                         title: resolved
@@ -1350,6 +1369,7 @@ impl YtDlpMediaEngine {
                         subtitles: Vec::new(),
                         resolved_stream_url: direct_tracks.first().map(|c| c.stream_url.clone()),
                         resolved_referer: direct_tracks.first().map(|c| c.referer.clone()),
+                        extractor,
                     });
                 }
 
@@ -1451,8 +1471,12 @@ impl YtDlpMediaEngine {
                                     leaf
                                 ),
                                 direct_url: Some(c.stream_url.clone()),
+                                audio_bitrate_kbps: None,
                             });
                         }
+                        let extractor = Url::parse(&validated_url)
+                            .ok()
+                            .and_then(|u| u.host_str().map(str::to_string));
                         return Ok(MediaInfo {
                             source_url: validated_url,
                             title: resolved
@@ -1466,6 +1490,7 @@ impl YtDlpMediaEngine {
                             subtitles: Vec::new(),
                             resolved_stream_url: Some(cand.stream_url.clone()),
                             resolved_referer: Some(cand.referer.clone()),
+                            extractor,
                         });
                     }
                 }
@@ -1587,6 +1612,7 @@ impl YtDlpMediaEngine {
         D: FnMut(PathBuf),
     {
         let mut audio_extract_format = None;
+        let mut audio_bitrate_kbps = None;
         let mut is_audio_only = false;
         let mut clean_format = format_id.trim().to_string();
         let mut sponsorblock_mode = SponsorBlockMode::Off;
@@ -1601,6 +1627,10 @@ impl YtDlpMediaEngine {
                     if !af.trim().is_empty() {
                         audio_extract_format = Some(af.trim().to_string());
                         is_audio_only = true;
+                    }
+                } else if let Some(abr) = opt.strip_prefix("abr=") {
+                    if let Ok(kbps) = abr.trim().parse::<u32>() {
+                        audio_bitrate_kbps = Some(kbps.clamp(32, 1411));
                     }
                 } else if let Some(sb) = opt.strip_prefix("sb=") {
                     sponsorblock_mode = match sb.trim() {
@@ -1629,6 +1659,7 @@ impl YtDlpMediaEngine {
             referer: referer.map(ToOwned::to_owned),
             user_agent: user_agent.map(ToOwned::to_owned),
             audio_extract_format,
+            audio_bitrate_kbps,
             is_audio_only,
             embed_subtitles,
             subtitle_languages,
@@ -2249,6 +2280,10 @@ async fn try_probe_direct_audio_url(
         .unwrap_or(&leaf)
         .to_string();
 
+    let host = Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string));
+
     Some(MediaInfo {
         source_url: url.to_string(),
         title: if title.is_empty() {
@@ -2256,9 +2291,7 @@ async fn try_probe_direct_audio_url(
         } else {
             title
         },
-        uploader: Url::parse(url)
-            .ok()
-            .and_then(|u| u.host_str().map(str::to_string)),
+        uploader: host.clone(),
         duration: None,
         thumbnail_url: None,
         formats: vec![MediaFormatOption {
@@ -2273,9 +2306,11 @@ async fn try_probe_direct_audio_url(
             filesize_bytes: filesize,
             display_label: format!("[AUDIO] {} · {}", ext.to_ascii_uppercase(), leaf),
             direct_url: Some(url.to_string()),
+            audio_bitrate_kbps: None,
         }],
         subtitles: Vec::new(),
         resolved_stream_url: Some(url.to_string()),
         resolved_referer: referer.map(str::to_string),
+        extractor: host,
     })
 }

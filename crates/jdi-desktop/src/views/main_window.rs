@@ -13,13 +13,13 @@ use crate::format::{
 };
 use crate::state::{CategoryKind, InspectorTab, JustDownItApp, Message, SidebarFilter, WindowKind};
 use crate::theme::{
-    ease_out_expo, ease_out_quint, mix, mode_signature_color, mono_font, ui_bold, ui_medium,
-    ui_regular, ui_semibold, ui_shaping, ui_text as text, with_alpha, AppearancePalette, FONT_MD,
-    FONT_SM, FONT_SUBTITLE, FONT_XS,
+    ease_out_expo, mix, mode_signature_color, mono_font, ui_bold, ui_medium, ui_regular,
+    ui_semibold, ui_shaping, ui_text as text, with_alpha, AppearancePalette, FONT_MD, FONT_SM,
+    FONT_SUBTITLE, FONT_XS,
 };
 use crate::widgets::icons::{icon, IconKind};
 use crate::widgets::segments_bar::compact_segments_bar;
-use crate::widgets::speed_graph::grid_speed_graph;
+use crate::widgets::speed_graph::telemetry_chart;
 use crate::widgets::titlebar::themed_titlebar;
 use crate::widgets::toggle::themed_toggle;
 
@@ -85,7 +85,11 @@ pub fn view(app: &JustDownItApp, window_id: window::Id) -> Element<'_, Message> 
         .filter(|u| u.is_update_available)
         .map(|u| {
             (
-                format!("Update v{}", u.latest_version),
+                format!(
+                    "{} v{}",
+                    app.loc.tr("Titlebar_UpdatePrefix"),
+                    u.latest_version
+                ),
                 Message::SettingsOpenUpdateDialog,
             )
         });
@@ -1832,7 +1836,7 @@ fn build_workspace(app: &JustDownItApp) -> Element<'_, Message> {
                         .padding([5, 14])
                         .style(move |_, st| p.secondary_button(false, st))
                         .on_press(Message::LoadMoreDownloads),
-                    button(text("All").font(ui_semibold()).size(FONT_SM))
+                    button(text(loc.tr("Filter_All")).font(ui_semibold()).size(FONT_SM))
                         .padding([5, 14])
                         .style(move |_, st| p.secondary_button(false, st))
                         .on_press(Message::ShowAllDownloads),
@@ -1847,10 +1851,11 @@ fn build_workspace(app: &JustDownItApp) -> Element<'_, Message> {
             list = list.push(more_bar);
         }
 
-        // Stable scrollable ID + deferring non-critical DB reloads while scrolling keeps
-        // wheel/trackpad scrolling buttery smooth with zero mid-scroll layout jump.
+        // Stable scrollable ID + ONLY attaching `.on_scroll` while a right-click context menu
+        // is actually open keeps normal wheel/trackpad scrolling 100% native with ZERO
+        // per-wheel-notch `update()`/`view()` round-trips!
         let scroll_id = scrollable::Id::new("jdi_main_download_list");
-        let list_scroll = scrollable(list)
+        let mut list_scroll = scrollable(list)
             .id(scroll_id)
             .direction(scrollable::Direction::Vertical(
                 scrollable::Scrollbar::new()
@@ -1858,10 +1863,13 @@ fn build_workspace(app: &JustDownItApp) -> Element<'_, Message> {
                     .margin(2)
                     .scroller_width(6),
             ))
-            .on_scroll(|vp| Message::DownloadListScrolled(vp.absolute_offset().y))
             .height(Length::Fill)
             .width(Length::Fill)
             .style(move |_, st| p.scrollable_style(st));
+        if app.context_menu.is_some() {
+            list_scroll =
+                list_scroll.on_scroll(|vp| Message::DownloadListScrolled(vp.absolute_offset().y));
+        }
 
         column![header, h_divider(p), list_scroll]
             .height(Length::Fill)
@@ -1960,7 +1968,6 @@ fn build_inspector(app: &JustDownItApp) -> Element<'_, Message> {
 
     let animated_h = app.inspector_anim_height.clamp(0.0, 152.0);
     let insp_ratio = (animated_h / 152.0).clamp(0.0, 1.0);
-    let tab_slide_pad = ((1.0 - ease_out_quint(app.tab_transition_t)) * 6.0).max(0.0);
 
     let body: Element<'_, Message> = if is_logs_tab {
         let mut log_col = Column::new().spacing(3);
@@ -2013,9 +2020,11 @@ fn build_inspector(app: &JustDownItApp) -> Element<'_, Message> {
                 ]
                 .spacing(6)
                 .align_y(Vertical::Center),
-                grid_speed_graph(
+                telemetry_chart(
                     &samples,
+                    None,
                     98.0,
+                    app.active_chart_style(),
                     p.progress_fill,
                     with_alpha(p.card_border, 0.55),
                     p.graph_bg,
@@ -2222,15 +2231,8 @@ fn build_inspector(app: &JustDownItApp) -> Element<'_, Message> {
             .into()
     };
 
-    let body_wrapped = container(body).padding(Padding {
-        top: tab_slide_pad,
-        right: 0.0,
-        bottom: 0.0,
-        left: 0.0,
-    });
-
     let drawer_total_h = (198.0 * insp_ratio).max(1.0);
-    let drawer_content = container(column![tab_strip, body_wrapped].spacing(6))
+    let drawer_content = container(column![tab_strip, body].spacing(6))
         .padding(Padding {
             top: 2.0,
             right: 12.0,

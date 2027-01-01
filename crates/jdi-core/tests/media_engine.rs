@@ -363,3 +363,58 @@ async fn test_embedded_resolver_blocks_local_and_metadata_ssrf() {
         );
     }
 }
+
+#[test]
+fn test_v107_media_audio_bitrate_extractor_and_yt_dlp_quality_args() {
+    let json = r#"{
+        "title": "High-Res Synthwave Track",
+        "uploader": "Synth Artist",
+        "extractor_key": "YouTube",
+        "duration": 215,
+        "formats": [
+            {"format_id": "137", "ext": "mp4", "height": 1080, "fps": 60, "vcodec": "avc1", "acodec": "none", "filesize": 45000000},
+            {"format_id": "140", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2", "abr": 128.0, "filesize": 3500000},
+            {"format_id": "251", "ext": "webm", "vcodec": "none", "acodec": "opus", "abr": 160.4, "filesize": 4200000}
+        ]
+    }"#;
+
+    let info =
+        YtDlpParser::parse_info_json(json, "https://www.youtube.com/watch?v=test107").unwrap();
+    assert_eq!(info.extractor.as_deref(), Some("YouTube"));
+    assert_eq!(info.max_detected_audio_bitrate_kbps(), Some(160));
+    let fmt_251 = info.formats.iter().find(|f| f.format_id == "251").unwrap();
+    assert_eq!(fmt_251.audio_bitrate_kbps, Some(160));
+    assert!(fmt_251.quality_label().contains("160 kbps"));
+
+    // Lossy MP3 extraction respects explicit bitrate (`--audio-quality 320K`)
+    let mp3_args = build_yt_dlp_args(&YtDlpDownloadRequest {
+        url: "https://www.youtube.com/watch?v=test107".into(),
+        format_id: "bestaudio/best".into(),
+        output_template: "/tmp/out.%(ext)s".into(),
+        audio_extract_format: Some("mp3".into()),
+        audio_bitrate_kbps: Some(320),
+        is_audio_only: true,
+        ..Default::default()
+    });
+    let q_idx = mp3_args
+        .iter()
+        .position(|a| a == "--audio-quality")
+        .unwrap();
+    assert_eq!(mp3_args[q_idx + 1], "320K");
+
+    // Lossless FLAC keeps `--audio-quality 0` regardless of custom kbps
+    let flac_args = build_yt_dlp_args(&YtDlpDownloadRequest {
+        url: "https://www.youtube.com/watch?v=test107".into(),
+        format_id: "bestaudio/best".into(),
+        output_template: "/tmp/out.%(ext)s".into(),
+        audio_extract_format: Some("flac".into()),
+        audio_bitrate_kbps: Some(320),
+        is_audio_only: true,
+        ..Default::default()
+    });
+    let fq_idx = flac_args
+        .iter()
+        .position(|a| a == "--audio-quality")
+        .unwrap();
+    assert_eq!(flac_args[fq_idx + 1], "0");
+}

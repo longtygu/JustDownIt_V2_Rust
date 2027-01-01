@@ -87,6 +87,35 @@ pub fn format_eta(seconds: Option<f64>) -> String {
     }
 }
 
+pub fn format_duration_opt(duration: Option<std::time::Duration>) -> String {
+    let Some(d) = duration else {
+        return "—".to_string();
+    };
+    let total = d.as_secs();
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
+pub fn format_uptime(secs: u64) -> String {
+    let d = secs / 86_400;
+    let h = (secs % 86_400) / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if d > 0 {
+        format!("{d}d {h:02}:{m:02}:{s:02}")
+    } else if h > 0 {
+        format!("{h:02}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
 pub fn status_label(loc: &Localization, status: DownloadStatus) -> &'static str {
     let key = match status {
         DownloadStatus::Queued => "Status_Queued",

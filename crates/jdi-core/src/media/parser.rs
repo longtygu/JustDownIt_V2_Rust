@@ -23,9 +23,45 @@ pub struct MediaFormatOption {
     /// Optional direct resolved media/audio URL when multiple tracks are scanned on a single page.
     #[serde(default)]
     pub direct_url: Option<String>,
+    /// Detected audio bitrate in kbps (`abr` or fallback `tbr` for audio-only streams).
+    #[serde(default)]
+    pub audio_bitrate_kbps: Option<u32>,
 }
 
 impl MediaFormatOption {
+    pub fn quality_label(&self) -> String {
+        if let Some(h) = self.height.filter(|&h| h > 0) {
+            let mut parts = vec![format!("{h}p")];
+            if let Some(fps) = self.fps.filter(|&v| v >= 48.0) {
+                parts.push(format!("{}fps", fps.round() as i64));
+            }
+            if let Some(hdr) = self
+                .dynamic_range
+                .as_deref()
+                .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("SDR"))
+            {
+                parts.push(hdr.to_string());
+            }
+            return parts.join(" · ");
+        }
+        let codec_clean = self
+            .acodec
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"));
+        if let Some(kbps) = self.audio_bitrate_kbps.filter(|&b| b > 0) {
+            if let Some(ac) = codec_clean {
+                return format!("{kbps} kbps · {ac}");
+            }
+            return format!("{kbps} kbps");
+        }
+        if let Some(ac) = codec_clean {
+            format!("Audio · {ac}")
+        } else {
+            "Audio".to_string()
+        }
+    }
+
     pub fn is_audio_only(&self) -> bool {
         let no_video = self.height.is_none_or(|h| h <= 0)
             && self
@@ -69,6 +105,30 @@ pub struct MediaInfo {
     pub resolved_stream_url: Option<String>,
     #[serde(default)]
     pub resolved_referer: Option<String>,
+    /// Source platform / extractor name (e.g. "YouTube", "SoundCloud", or hostname).
+    #[serde(default)]
+    pub extractor: Option<String>,
+}
+
+impl MediaInfo {
+    /// Returns the highest detected audio bitrate (in kbps) across formats, prioritizing
+    /// dedicated audio-only streams first and falling back to muxed streams if none exist.
+    pub fn max_detected_audio_bitrate_kbps(&self) -> Option<u32> {
+        let audio_only_max = self
+            .formats
+            .iter()
+            .filter(|f| f.is_audio_only())
+            .filter_map(|f| f.audio_bitrate_kbps)
+            .filter(|&b| b > 0)
+            .max();
+        audio_only_max.or_else(|| {
+            self.formats
+                .iter()
+                .filter_map(|f| f.audio_bitrate_kbps)
+                .filter(|&b| b > 0)
+                .max()
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -99,6 +159,13 @@ impl YtDlpParser {
         let root: Value = serde_json::from_str(json)?;
         let title = get_string(&root, "title").unwrap_or_else(|| "Untitled Media".to_string());
         let uploader = get_string(&root, "uploader").or_else(|| get_string(&root, "channel"));
+        let extractor = get_string(&root, "extractor_key")
+            .or_else(|| get_string(&root, "extractor"))
+            .or_else(|| {
+                url::Url::parse(source_url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_string))
+            });
         let duration_secs = get_f64(&root, "duration").filter(|&d| d >= 0.0 && d.is_finite());
         let duration = duration_secs.map(Duration::from_secs_f64);
         let thumbnail_url = get_string(&root, "thumbnail");
@@ -124,11 +191,27 @@ impl YtDlpParser {
                 let mut vcodec = get_string(f, "vcodec");
                 let acodec = get_string(f, "acodec");
                 let hdr = get_string(f, "dynamic_range");
+                let abr = get_f64(f, "abr");
+                let tbr = get_f64(f, "tbr");
+                let has_no_video = height.is_none_or(|h| h <= 0)
+                    && vcodec
+                        .as_deref()
+                        .is_none_or(|v| v.trim().is_empty() || v.eq_ignore_ascii_case("none"));
+                let audio_bitrate_kbps = abr
+                    .filter(|&v| v > 0.0)
+                    .map(|v| v.round() as u32)
+                    .or_else(|| {
+                        if has_no_video {
+                            tbr.filter(|&v| v > 0.0).map(|v| v.round() as u32)
+                        } else {
+                            None
+                        }
+                    });
                 let mut filesize = get_i64(f, "filesize").or_else(|| get_i64(f, "filesize_approx"));
                 if filesize.is_none_or(|s| s <= 0) {
-                    if let (Some(dur), Some(tbr)) = (duration_secs, get_f64(f, "tbr")) {
-                        if dur > 0.0 && tbr > 0.0 {
-                            filesize = Some((tbr * 1000.0 / 8.0 * dur).round() as i64);
+                    if let (Some(dur), Some(tbr_val)) = (duration_secs, tbr) {
+                        if dur > 0.0 && tbr_val > 0.0 {
+                            filesize = Some((tbr_val * 1000.0 / 8.0 * dur).round() as i64);
                         }
                     }
                 }
@@ -190,6 +273,7 @@ impl YtDlpParser {
                     filesize_bytes: filesize,
                     display_label: parts.join(" · "),
                     direct_url: None,
+                    audio_bitrate_kbps,
                 });
             }
         }
@@ -211,6 +295,7 @@ impl YtDlpParser {
             subtitles,
             resolved_stream_url: None,
             resolved_referer: None,
+            extractor,
         })
     }
 

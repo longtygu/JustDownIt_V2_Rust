@@ -16,17 +16,17 @@ use jdi_core::torrent::engine::{filter_torrent_files, TorrentFileFilter};
 use jdi_core::updates::github_updater::UpdateTransferStage;
 
 use crate::format::{
-    extract_url_host, file_type_badge, format_bytes, format_eta, format_size_pair, format_speed,
-    status_color, status_label, truncate_filename,
+    extract_url_host, file_type_badge, format_bytes, format_duration_opt, format_eta,
+    format_size_pair, format_speed, status_color, status_label, truncate_filename,
 };
 use crate::state::{JustDownItApp, LegalDocTab, Message, WindowKind};
 use crate::theme::{
-    ease_out_quint, mode_signature_color, mono_font, ui_bold, ui_medium, ui_regular, ui_semibold,
-    ui_text as text, with_alpha, FONT_MD, FONT_SM, FONT_SUBTITLE, FONT_XS,
+    mode_signature_color, mono_font, ui_bold, ui_medium, ui_regular, ui_semibold, ui_text as text,
+    with_alpha, FONT_MD, FONT_SM, FONT_SUBTITLE, FONT_XS,
 };
 use crate::widgets::brand::{app_icon_handle, donate_qr_handle};
 use crate::widgets::icons::{icon, IconKind};
-use crate::widgets::speed_graph::{continuous_grid_speed_graph, grid_speed_graph, speed_graph};
+use crate::widgets::speed_graph::telemetry_chart;
 use crate::widgets::titlebar::themed_titlebar;
 use crate::widgets::toggle::themed_toggle_label;
 
@@ -86,23 +86,10 @@ pub fn view<'a>(
         Message::WindowCloseRequested(window_id),
     );
 
-    // Keep Donate window rock-solid (zero top-padding slide jump when interacting with tiers/copy)
-    let open_slide = if matches!(kind, WindowKind::Donate) {
-        0.0
-    } else {
-        ((1.0 - ease_out_quint(app.window_open_anim_t)) * 14.0).max(0.0)
-    };
     container(column![
         titlebar,
         Rule::horizontal(1).style(move |_| p.divider_rule()),
-        container(body)
-            .padding(Padding {
-                top: 16.0 + open_slide,
-                right: 16.0,
-                bottom: 16.0,
-                left: 16.0,
-            })
-            .height(Length::Fill),
+        container(body).padding(16).height(Length::Fill),
     ])
     .width(Length::Fill)
     .height(Length::Fill)
@@ -112,10 +99,11 @@ pub fn view<'a>(
 
 fn view_add_download(app: &JustDownItApp, window_id: window::Id) -> Element<'_, Message> {
     let p = app.palette;
+    let loc = &app.loc;
     let f = &app.add_form;
 
     let mut form = column![
-        text("Download URL (HTTP / HTTPS / FTP / SFTP / Magnet)")
+        text(loc.tr("Add_UrlLabel"))
             .size(12)
             .color(p.text_secondary),
         text_input("https://example.com/file.zip", &f.url)
@@ -124,10 +112,10 @@ fn view_add_download(app: &JustDownItApp, window_id: window::Id) -> Element<'_, 
             .style(move |_, st| p.text_input_style(st)),
         row![
             column![
-                text("Filename (optional)")
+                text(loc.tr("Add_FilenameLabel"))
                     .size(11.5)
                     .color(p.text_secondary),
-                text_input("Auto-detect from server", &f.filename)
+                text_input(loc.tr("Add_FilenamePlaceholder"), &f.filename)
                     .on_input(Message::AddFilenameChanged)
                     .padding([6, 8])
                     .style(move |_, st| p.text_input_style(st)),
@@ -135,7 +123,7 @@ fn view_add_download(app: &JustDownItApp, window_id: window::Id) -> Element<'_, 
             .spacing(4)
             .width(Length::FillPortion(2)),
             column![
-                text("Connections (1-32)")
+                text(loc.tr("Add_ConnsLabel"))
                     .size(11.5)
                     .color(p.text_secondary),
                 text_input("16", &f.max_connections)
@@ -147,25 +135,34 @@ fn view_add_download(app: &JustDownItApp, window_id: window::Id) -> Element<'_, 
             .width(Length::FillPortion(1)),
         ]
         .spacing(10),
-        text("Save Directory").size(11.5).color(p.text_secondary),
+        text(loc.tr("Add_SaveDirLabel"))
+            .size(11.5)
+            .color(p.text_secondary),
         row![
-            text_input("Directory", &f.save_dir)
+            text_input(loc.tr("Add_SaveDirPlaceholder"), &f.save_dir)
                 .on_input(Message::AddSaveDirChanged)
                 .padding([6, 8])
                 .width(Length::Fill)
                 .style(move |_, st| p.text_input_style(st)),
-            button(text("Browse...").size(12))
-                .padding([6, 12])
-                .style(move |_, st| p.secondary_button(false, st))
-                .on_press(Message::AddBrowseDir),
+            button(
+                row![
+                    icon(IconKind::Folder, 12.5, Color::from_rgb8(0xFB, 0xBF, 0x24)),
+                    text(loc.tr("Common_Browse")).size(12),
+                ]
+                .spacing(5)
+                .align_y(Vertical::Center)
+            )
+            .padding([6, 12])
+            .style(move |_, st| p.secondary_button(false, st))
+            .on_press(Message::AddBrowseDir),
         ]
         .spacing(8),
         row![
             column![
-                text("Expected SHA-256 (optional)")
+                text(loc.tr("Add_ShaLabel"))
                     .size(11.5)
                     .color(p.text_secondary),
-                text_input("64-char hex digest", &f.expected_hash)
+                text_input(loc.tr("Add_ShaPlaceholder"), &f.expected_hash)
                     .on_input(Message::AddHashChanged)
                     .padding([6, 8])
                     .style(move |_, st| p.text_input_style(st)),
@@ -173,7 +170,9 @@ fn view_add_download(app: &JustDownItApp, window_id: window::Id) -> Element<'_, 
             .spacing(4)
             .width(Length::Fill),
             column![
-                text("Queue ID").size(11.5).color(p.text_secondary),
+                text(loc.tr("Add_QueueLabel"))
+                    .size(11.5)
+                    .color(p.text_secondary),
                 text_input("main", &f.queue_id)
                     .on_input(Message::AddQueueChanged)
                     .padding([6, 8])
@@ -184,12 +183,12 @@ fn view_add_download(app: &JustDownItApp, window_id: window::Id) -> Element<'_, 
         ]
         .spacing(10),
         row![
-            text_input("Referer (optional)", &f.referer)
+            text_input(loc.tr("Add_RefererPlaceholder"), &f.referer)
                 .on_input(Message::AddRefererChanged)
                 .padding([6, 8])
                 .width(Length::Fill)
                 .style(move |_, st| p.text_input_style(st)),
-            text_input("Cookie header (optional)", &f.cookies)
+            text_input(loc.tr("Add_CookiePlaceholder"), &f.cookies)
                 .on_input(Message::AddCookiesChanged)
                 .padding([6, 8])
                 .width(Length::Fill)
@@ -197,46 +196,43 @@ fn view_add_download(app: &JustDownItApp, window_id: window::Id) -> Element<'_, 
         ]
         .spacing(8),
         row![
-            text_input("Auth User", &f.auth_user)
+            text_input(loc.tr("Add_AuthUser"), &f.auth_user)
                 .on_input(Message::AddAuthUserChanged)
                 .padding([6, 8])
                 .width(Length::Fill)
                 .style(move |_, st| p.text_input_style(st)),
-            text_input("Auth Password", &f.auth_pass)
+            text_input(loc.tr("Add_AuthPass"), &f.auth_pass)
                 .secure(true)
                 .on_input(Message::AddAuthPassChanged)
                 .padding([6, 8])
                 .width(Length::Fill)
                 .style(move |_, st| p.text_input_style(st)),
-            text_input("Proxy Host", &f.proxy_host)
+            text_input(loc.tr("Add_ProxyHost"), &f.proxy_host)
                 .on_input(Message::AddProxyHostChanged)
                 .padding([6, 8])
                 .width(Length::Fill)
                 .style(move |_, st| p.text_input_style(st)),
-            text_input("Port", &f.proxy_port)
+            text_input(loc.tr("Add_ProxyPort"), &f.proxy_port)
                 .on_input(Message::AddProxyPortChanged)
                 .padding([6, 8])
                 .width(Length::Fixed(72.0))
                 .style(move |_, st| p.text_input_style(st)),
         ]
         .spacing(6),
-        text_input(
-            "Mirror URLs (optional, newline/space separated)",
-            &f.mirror_urls
-        )
-        .on_input(Message::AddMirrorsChanged)
-        .padding([6, 8])
-        .style(move |_, st| p.text_input_style(st)),
+        text_input(loc.tr("Add_MirrorsPlaceholder"), &f.mirror_urls)
+            .on_input(Message::AddMirrorsChanged)
+            .padding([6, 8])
+            .style(move |_, st| p.text_input_style(st)),
         row![
             themed_toggle_label(
                 p,
-                "Sequential mode (media preview)",
+                loc.tr("Add_SequentialToggle"),
                 f.sequential_mode,
                 Message::AddToggleSequential,
             ),
             themed_toggle_label(
                 p,
-                "TLS Impersonation (curl-impersonate)",
+                loc.tr("Add_TlsToggle"),
                 f.use_tls_impersonation,
                 Message::AddToggleTlsImpersonation,
             ),
@@ -252,7 +248,7 @@ fn view_add_download(app: &JustDownItApp, window_id: window::Id) -> Element<'_, 
     let footer = row![
         horizontal_space(),
         button(
-            text(app.loc.tr("Common_Cancel"))
+            text(loc.tr("Common_Cancel"))
                 .font(ui_medium())
                 .size(FONT_SM)
         )
@@ -260,7 +256,7 @@ fn view_add_download(app: &JustDownItApp, window_id: window::Id) -> Element<'_, 
         .style(move |_, st| p.secondary_button(false, st))
         .on_press(Message::WindowCloseRequested(window_id)),
         button(
-            text(app.loc.tr("Common_AddPaused"))
+            text(loc.tr("Common_AddPaused"))
                 .font(ui_medium())
                 .size(FONT_SM)
         )
@@ -268,7 +264,7 @@ fn view_add_download(app: &JustDownItApp, window_id: window::Id) -> Element<'_, 
         .style(move |_, st| p.secondary_button(false, st))
         .on_press(Message::AddSubmit(false)),
         button(
-            text(app.loc.tr("Common_DownloadNow"))
+            text(loc.tr("Common_DownloadNow"))
                 .font(ui_semibold())
                 .size(FONT_MD)
         )
@@ -290,6 +286,7 @@ fn view_add_download(app: &JustDownItApp, window_id: window::Id) -> Element<'_, 
 
 fn view_batch_download(app: &JustDownItApp, window_id: window::Id) -> Element<'_, Message> {
     let p = app.palette;
+    let loc = &app.loc;
     let f = &app.batch_form;
 
     let mut preview = Column::new().spacing(2);
@@ -298,7 +295,7 @@ fn view_batch_download(app: &JustDownItApp, window_id: window::Id) -> Element<'_
     }
 
     column![
-        text("Wildcard Template (e.g. https://cdn.example.com/ep_[01-12].mp4 or [a-z])")
+        text(loc.tr("Batch_TemplateLabel"))
             .size(12)
             .color(p.text_secondary),
         text_input("https://example.com/img_[001-020].jpg", &f.template)
@@ -306,20 +303,31 @@ fn view_batch_download(app: &JustDownItApp, window_id: window::Id) -> Element<'_
             .padding([7, 10])
             .style(move |_, st| p.text_input_style(st)),
         row![
-            text_input("Save directory", &f.save_dir)
+            text_input(loc.tr("Add_SaveDirPlaceholder"), &f.save_dir)
                 .on_input(Message::BatchSaveDirChanged)
                 .padding([6, 8])
                 .width(Length::Fill)
                 .style(move |_, st| p.text_input_style(st)),
-            button(text("Browse...").size(12))
-                .padding([6, 12])
-                .style(move |_, st| p.secondary_button(false, st))
-                .on_press(Message::BatchBrowseDir),
+            button(
+                row![
+                    icon(IconKind::Folder, 12.5, Color::from_rgb8(0xFB, 0xBF, 0x24)),
+                    text(loc.tr("Common_Browse")).size(12),
+                ]
+                .spacing(5)
+                .align_y(Vertical::Center)
+            )
+            .padding([6, 12])
+            .style(move |_, st| p.secondary_button(false, st))
+            .on_press(Message::BatchBrowseDir),
         ]
         .spacing(8),
-        text(format!("Expanded preview ({} URLs):", f.preview_urls.len()))
-            .size(12)
-            .color(p.text_primary),
+        text(format!(
+            "{} ({} URL):",
+            loc.tr("Batch_PreviewLabel"),
+            f.preview_urls.len()
+        ))
+        .size(12)
+        .color(p.text_primary),
         container(
             scrollable(preview)
                 .height(Length::Fill)
@@ -331,14 +339,21 @@ fn view_batch_download(app: &JustDownItApp, window_id: window::Id) -> Element<'_
         .style(move |_| p.card_container()),
         row![
             horizontal_space(),
-            button(text("Cancel").size(12))
+            button(text(loc.tr("Common_Cancel")).size(12))
                 .padding([7, 14])
                 .style(move |_, st| p.secondary_button(false, st))
                 .on_press(Message::WindowCloseRequested(window_id)),
-            button(text(format!("Enqueue {} Downloads", f.preview_urls.len())).size(12.5))
-                .padding([7, 16])
-                .style(move |_, st| p.primary_button(st))
-                .on_press(Message::BatchSubmit),
+            button(
+                text(format!(
+                    "{} ({})",
+                    loc.tr("Batch_EnqueueBtn"),
+                    f.preview_urls.len()
+                ))
+                .size(12.5)
+            )
+            .padding([7, 16])
+            .style(move |_, st| p.primary_button(st))
+            .on_press(Message::BatchSubmit),
         ]
         .spacing(8),
     ]
@@ -348,130 +363,369 @@ fn view_batch_download(app: &JustDownItApp, window_id: window::Id) -> Element<'_
 
 fn view_media_download(app: &JustDownItApp, window_id: window::Id) -> Element<'_, Message> {
     let p = app.palette;
+    let loc = &app.loc;
     let f = &app.media_form;
 
-    let mut info_col = Column::new().spacing(4);
-    if let Some(info) = &f.info {
-        info_col = info_col
-            .push(text(&info.title).size(13.5).color(p.text_primary))
-            .push(
-                text(format!(
-                    "Uploader: {}   |   Formats: {}",
-                    info.uploader.as_deref().unwrap_or("Unknown"),
-                    info.formats.len()
-                ))
-                .size(11.5)
-                .color(p.text_secondary),
-            );
-        for fmt in info.formats.iter().take(25) {
-            let fid = fmt.format_id.clone();
-            let active = f.format_id == fid;
-            let is_aud = fmt.is_audio_only();
-            let tag_prefix = if is_aud { "[AUDIO] " } else { "" };
-            info_col = info_col.push(
-                button(
-                    text(format!(
-                        "{tag_prefix}[{}] {} ({})",
-                        fmt.format_id,
-                        fmt.display_label,
-                        fmt.filesize_bytes
-                            .map(format_bytes)
-                            .unwrap_or_else(|| "?".into())
-                    ))
-                    .size(11.5),
-                )
-                .width(Length::Fill)
-                .padding([5, 8])
-                .style(move |_, st| p.sidebar_item_button(active, st))
-                .on_press(Message::MediaFormatChanged(fid)),
-            );
-        }
-    } else if let Some(err) = &f.error {
-        info_col = info_col.push(text(err).size(12).color(p.danger));
-    } else {
-        info_col = info_col.push(
-            text(
-                "Paste a Video/Audio URL (YouTube, SoundCloud, Bandcamp, ZingMP3, Podcast, direct .mp3/.flac/.wav/.m4a, HLS/DASH, or any webpage) and click Inspect.",
-            )
-            .size(12)
-            .color(p.text_muted),
-        );
-    }
+    let entered_abr = f.audio_bitrate_text.trim().parse::<u32>().ok();
+    let bitrate_unverified = match (entered_abr, f.max_detected_audio_bitrate_kbps) {
+        (Some(val), Some(max_src)) => val > max_src,
+        (Some(val), None) => val > 320,
+        _ => false,
+    };
 
     let mut controls_col = column![row![
-        text_input("Format ID (e.g. bestvideo+bestaudio/best)", &f.format_id)
+        text_input(loc.tr("Media_FormatPlaceholder"), &f.format_id)
             .on_input(Message::MediaFormatChanged)
-            .padding([6, 8])
+            .padding([6, 9])
             .width(Length::Fill)
             .style(move |_, st| p.text_input_style(st)),
         themed_toggle_label(
             p,
-            "Audio Only",
+            loc.tr("Media_AudioOnly"),
             f.audio_only,
             Message::MediaAudioOnlyToggled,
         ),
     ]
     .spacing(10)
     .align_y(Vertical::Center),]
-    .spacing(6);
+    .spacing(7);
 
     if f.audio_only {
-        let mut af_row = row![text("Audio Format:").size(11.5).color(p.text_secondary)]
-            .spacing(5)
-            .align_y(Vertical::Center);
+        let mut af_row = row![text(loc.tr("Media_AudioFormatLabel"))
+            .font(ui_medium())
+            .size(11.5)
+            .color(p.text_secondary)]
+        .spacing(5)
+        .align_y(Vertical::Center);
         for af in ["mp3", "m4a", "flac", "opus", "ogg", "wav"] {
             let active = f.audio_extract_format.eq_ignore_ascii_case(af);
             af_row = af_row.push(
-                button(text(af.to_uppercase()).size(10.5))
+                button(text(af.to_uppercase()).font(ui_semibold()).size(10.5))
                     .padding([3, 8])
                     .style(move |_, st| p.secondary_button(active, st))
                     .on_press(Message::MediaAudioFormatChanged(af.to_string())),
             );
         }
         controls_col = controls_col.push(af_row);
+
+        let mut abr_row = row![
+            text(loc.tr("Media_AudioBitrateLabel"))
+                .font(ui_medium())
+                .size(11.5)
+                .color(p.text_secondary),
+            text_input("192", &f.audio_bitrate_text)
+                .on_input(Message::MediaAudioBitrateChanged)
+                .font(mono_font(Weight::Semibold))
+                .padding([4, 8])
+                .width(Length::Fixed(66.0))
+                .size(11.5)
+                .style(move |_, st| p.text_input_style(st)),
+            text("kbps").size(11.0).color(p.text_muted),
+        ]
+        .spacing(6)
+        .align_y(Vertical::Center);
+
+        for preset_kbps in ["128", "192", "256", "320"] {
+            let active = f.audio_bitrate_text.trim() == preset_kbps;
+            abr_row = abr_row.push(
+                button(text(preset_kbps).font(mono_font(Weight::Normal)).size(10.5))
+                    .padding([3, 7])
+                    .style(move |_, st| p.secondary_button(active, st))
+                    .on_press(Message::MediaAudioBitrateChanged(preset_kbps.to_string())),
+            );
+        }
+
+        if let Some(max_src) = f.max_detected_audio_bitrate_kbps {
+            abr_row = abr_row.push(
+                text(format!(
+                    "({}: {max_src} kbps)",
+                    loc.tr("Media_SourceMaxBitrate")
+                ))
+                .size(10.5)
+                .color(p.text_muted),
+            );
+        }
+
+        if bitrate_unverified {
+            abr_row = abr_row.push(
+                container(
+                    row![
+                        icon(IconKind::AlertCircle, 12.0, p.warning),
+                        text(loc.tr("Media_BitrateNotGuaranteed"))
+                            .font(ui_semibold())
+                            .size(10.8)
+                            .color(p.warning)
+                            .wrapping(iced::widget::text::Wrapping::None),
+                    ]
+                    .spacing(4)
+                    .align_y(Vertical::Center),
+                )
+                .padding([3, 8])
+                .style(move |_| p.badge_container(with_alpha(p.warning, 0.16), p.warning)),
+            );
+        }
+
+        controls_col = controls_col.push(abr_row);
     }
 
     let sb_row = row![
-            text("SponsorBlock:").size(11.5).color(p.text_secondary),
-            button(text(SponsorBlockMode::Off.label()).size(10.5))
-                .padding([3, 8])
-                .style(move |_, st| p
-                    .secondary_button(f.sponsorblock_mode == SponsorBlockMode::Off, st))
-                .on_press(Message::MediaSponsorBlockChanged(SponsorBlockMode::Off)),
-            button(text(SponsorBlockMode::MarkChapters.label()).size(10.5))
-                .padding([3, 8])
-                .style(move |_, st| {
-                    p.secondary_button(f.sponsorblock_mode == SponsorBlockMode::MarkChapters, st)
-                })
-                .on_press(Message::MediaSponsorBlockChanged(
-                    SponsorBlockMode::MarkChapters,
-                )),
-            button(text(SponsorBlockMode::Remove.label()).size(10.5))
-                .padding([3, 8])
-                .style(move |_, st| {
-                    p.secondary_button(f.sponsorblock_mode == SponsorBlockMode::Remove, st)
-                })
-                .on_press(Message::MediaSponsorBlockChanged(SponsorBlockMode::Remove)),
-        ]
+        text(loc.tr("Media_SponsorBlockLabel"))
+            .font(ui_medium())
+            .size(11.5)
+            .color(p.text_secondary),
+        button(text(loc.tr("Media_SB_Off")).size(10.5))
+            .padding([3, 9])
+            .style(move |_, st| {
+                p.secondary_button(f.sponsorblock_mode == SponsorBlockMode::Off, st)
+            })
+            .on_press(Message::MediaSponsorBlockChanged(SponsorBlockMode::Off)),
+        button(text(loc.tr("Media_SB_Mark")).size(10.5))
+            .padding([3, 9])
+            .style(move |_, st| {
+                p.secondary_button(f.sponsorblock_mode == SponsorBlockMode::MarkChapters, st)
+            })
+            .on_press(Message::MediaSponsorBlockChanged(
+                SponsorBlockMode::MarkChapters,
+            )),
+        button(text(loc.tr("Media_SB_Remove")).size(10.5))
+            .padding([3, 9])
+            .style(move |_, st| {
+                p.secondary_button(f.sponsorblock_mode == SponsorBlockMode::Remove, st)
+            })
+            .on_press(Message::MediaSponsorBlockChanged(SponsorBlockMode::Remove)),
+    ]
     .spacing(6)
     .align_y(Vertical::Center);
     controls_col = controls_col.push(sb_row);
 
+    // Save directory row with right-hand folder-icon "Vị trí lưu" button
+    let save_dir_row = row![
+        text_input(loc.tr("Media_SaveDirPlaceholder"), &f.save_dir)
+            .on_input(Message::MediaSaveDirChanged)
+            .padding([6, 9])
+            .width(Length::Fill)
+            .style(move |_, st| p.text_input_style(st)),
+        button(
+            row![
+                icon(IconKind::Folder, 13.0, Color::from_rgb8(0xFB, 0xBF, 0x24)),
+                text(loc.tr("Media_SaveLocationBtn"))
+                    .font(ui_semibold())
+                    .size(11.5)
+                    .wrapping(iced::widget::text::Wrapping::None),
+            ]
+            .spacing(6)
+            .align_y(Vertical::Center)
+        )
+        .padding([6, 12])
+        .style(move |_, st| p.secondary_button(false, st))
+        .on_press(Message::MediaBrowseDir),
+    ]
+    .spacing(8)
+    .align_y(Vertical::Center);
+
+    // 2-SECTION FORMAT DISPLAY:
+    // Section 1 (Top): Full media title + Line 2 (Author | Source | Duration | Formats found)
+    // Section 2 (Bottom): Structured table (ID | Quality | Format | Size)
+    let formats_section: Element<'_, Message> = if let Some(info) = &f.info {
+        let author = info
+            .uploader
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(loc.tr("Common_Unknown"));
+        let source = info
+            .extractor
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| extract_url_host(&info.source_url));
+        let duration_txt = format_duration_opt(info.duration);
+        let fmt_count_txt = format!(
+            "{} {}",
+            info.formats.len(),
+            loc.tr("Media_FormatsFoundSuffix")
+        );
+
+        let top_meta_card = container(
+            column![
+                text(&info.title)
+                    .font(ui_bold())
+                    .size(14.0)
+                    .color(p.text_primary),
+                text(format!(
+                    "{author}  |  {source}  |  {duration_txt}  |  {fmt_count_txt}"
+                ))
+                .font(ui_medium())
+                .size(11.5)
+                .color(p.accent_vivid),
+            ]
+            .spacing(4),
+        )
+        .padding([10, 12])
+        .width(Length::Fill)
+        .style(move |_| p.inner_card_container());
+
+        const W_ID: f32 = 112.0;
+        const W_EXT: f32 = 90.0;
+        const W_SIZE: f32 = 96.0;
+
+        let table_header = container(
+            row![
+                text(loc.tr("Media_Col_Id"))
+                    .font(ui_semibold())
+                    .size(10.5)
+                    .color(p.text_muted)
+                    .width(Length::Fixed(W_ID)),
+                text(loc.tr("Media_Col_Quality"))
+                    .font(ui_semibold())
+                    .size(10.5)
+                    .color(p.text_muted)
+                    .width(Length::Fill),
+                text(loc.tr("Media_Col_Format"))
+                    .font(ui_semibold())
+                    .size(10.5)
+                    .color(p.text_muted)
+                    .width(Length::Fixed(W_EXT)),
+                text(loc.tr("Media_Col_Size"))
+                    .font(ui_semibold())
+                    .size(10.5)
+                    .color(p.text_muted)
+                    .width(Length::Fixed(W_SIZE)),
+            ]
+            .spacing(8)
+            .align_y(Vertical::Center),
+        )
+        .padding([6, 10])
+        .width(Length::Fill)
+        .style(move |_| p.flat_panel(p.sidebar_bg));
+
+        let mut rows_col = Column::new().spacing(3);
+        for fmt in info.formats.iter().take(40) {
+            let fid = fmt.format_id.clone();
+            let active = f.format_id == fid;
+            let is_aud = fmt.is_audio_only();
+            let qual = if is_aud {
+                format!("[AUDIO] {}", fmt.quality_label())
+            } else {
+                fmt.quality_label()
+            };
+            let ext_upper = fmt.ext.to_ascii_uppercase();
+            let size_txt = fmt
+                .filesize_bytes
+                .filter(|&s| s > 0)
+                .map(format_bytes)
+                .unwrap_or_else(|| "—".to_string());
+            let ext_color = if is_aud {
+                Color::from_rgb8(0xC0, 0x84, 0xFC)
+            } else {
+                p.accent_vivid
+            };
+
+            rows_col = rows_col.push(
+                button(
+                    row![
+                        text(&fmt.format_id)
+                            .font(mono_font(Weight::Semibold))
+                            .size(11.0)
+                            .width(Length::Fixed(W_ID))
+                            .wrapping(iced::widget::text::Wrapping::None),
+                        text(qual)
+                            .font(if active { ui_semibold() } else { ui_regular() })
+                            .size(11.5)
+                            .width(Length::Fill),
+                        container(
+                            text(ext_upper)
+                                .font(mono_font(Weight::Bold))
+                                .size(10.0)
+                                .color(if active { Color::WHITE } else { ext_color })
+                        )
+                        .padding([2, 7])
+                        .width(Length::Fixed(W_EXT))
+                        .center_x(Length::Fixed(W_EXT))
+                        .style(move |_| p.badge_container(
+                            with_alpha(ext_color, if active { 0.35 } else { 0.14 }),
+                            ext_color
+                        )),
+                        text(size_txt)
+                            .font(mono_font(Weight::Normal))
+                            .size(11.0)
+                            .width(Length::Fixed(W_SIZE)),
+                    ]
+                    .spacing(8)
+                    .align_y(Vertical::Center),
+                )
+                .width(Length::Fill)
+                .padding([5, 10])
+                .style(move |_, st| p.sidebar_item_button(active, st))
+                .on_press(Message::MediaFormatChanged(fid)),
+            );
+        }
+
+        let bottom_table_card = container(
+            column![
+                table_header,
+                Rule::horizontal(1).style(move |_| p.divider_rule()),
+                scrollable(container(rows_col).padding([6, 6]))
+                    .height(Length::Fill)
+                    .width(Length::Fill)
+                    .style(move |_, st| p.scrollable_style(st)),
+            ]
+            .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(move |_| p.card_container());
+
+        column![top_meta_card, bottom_table_card]
+            .spacing(8)
+            .height(Length::Fill)
+            .into()
+    } else if let Some(err) = &f.error {
+        container(text(err).size(12).color(p.danger))
+            .padding(12)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(move |_| p.card_container())
+            .into()
+    } else {
+        container(text(loc.tr("Media_EmptyHint")).size(12).color(p.text_muted))
+            .padding(14)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(move |_| p.card_container())
+            .into()
+    };
+
+    // Windows 10 Task Manager-styled continuous Live Media Speed chart (respects ChartStyle)
     let speed_samples: Vec<f64> = app.speed_history.iter().copied().collect();
     let live_speed_card = container(
         column![
             row![
-                text("Live Media Speed").size(11).color(p.text_secondary),
+                icon(IconKind::Activity, 12.5, p.accent_vivid),
+                text(loc.tr("Media_LiveSpeed"))
+                    .font(ui_semibold())
+                    .size(11.5)
+                    .color(p.text_secondary),
                 horizontal_space(),
                 text(format_speed(app.aggregate_speed_bps))
-                    .size(11.5)
-                    .color(p.accent),
-            ],
-            speed_graph(&speed_samples, 42.0, p.accent, p.card_border, p.card_inner),
+                    .font(mono_font(Weight::Bold))
+                    .size(12.0)
+                    .color(p.accent_vivid),
+            ]
+            .spacing(6)
+            .align_y(Vertical::Center),
+            telemetry_chart(
+                &speed_samples,
+                None,
+                68.0,
+                app.active_chart_style(),
+                p.accent,
+                with_alpha(p.card_border, 0.55),
+                p.graph_bg,
+            ),
         ]
-        .spacing(4),
+        .spacing(5),
     )
-    .padding(8)
+    .padding([8, 10])
     .width(Length::Fill)
     .style(move |_| p.inner_card_container());
 
@@ -482,44 +736,62 @@ fn view_media_download(app: &JustDownItApp, window_id: window::Id) -> Element<'_
                 .padding([7, 10])
                 .width(Length::Fill)
                 .style(move |_, st| p.text_input_style(st)),
-            button(text(if f.probing { "Probing..." } else { "Inspect" }).size(12))
-                .padding([7, 14])
-                .style(move |_, st| p.secondary_button(false, st))
-                .on_press(Message::MediaProbe),
+            button(
+                row![
+                    icon(IconKind::Search, 12.5, p.text_primary),
+                    text(if f.probing {
+                        loc.tr("Media_BtnProbing")
+                    } else {
+                        loc.tr("Media_BtnInspect")
+                    })
+                    .font(ui_semibold())
+                    .size(12),
+                ]
+                .spacing(6)
+                .align_y(Vertical::Center)
+            )
+            .padding([7, 14])
+            .style(move |_, st| p.secondary_button(false, st))
+            .on_press(Message::MediaProbe),
         ]
         .spacing(8),
-        controls_col,
-        text_input("Save Directory", &f.save_dir)
-            .on_input(Message::MediaSaveDirChanged)
-            .padding([6, 8])
-            .style(move |_, st| p.text_input_style(st)),
-        container(
-            scrollable(info_col)
-                .height(Length::Fill)
-                .style(move |_, st| p.scrollable_style(st))
-        )
-        .padding(10)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(move |_| p.card_container()),
+        container(controls_col)
+            .padding([9, 11])
+            .width(Length::Fill)
+            .style(move |_| p.inner_card_container()),
+        save_dir_row,
+        formats_section,
         live_speed_card,
-        text("Legal Notice: Only download media you own or have permission to access (no DRM circumvention).")
+        text(loc.tr("Media_LegalNotice"))
             .size(10.5)
             .color(p.text_muted),
         row![
-            button(text("Minimize to Main").size(11.5))
-                .padding([7, 12])
-                .style(move |_, st| p.secondary_button(false, st))
-                .on_press(Message::MediaMinimizeToMain),
+            button(
+                text(loc.tr("Media_MinimizeToMain"))
+                    .font(ui_medium())
+                    .size(11.5)
+            )
+            .padding([7, 12])
+            .style(move |_, st| p.secondary_button(false, st))
+            .on_press(Message::MediaMinimizeToMain),
             horizontal_space(),
-            button(text("Cancel").size(12))
+            button(text(loc.tr("Common_Cancel")).size(12))
                 .padding([7, 14])
                 .style(move |_, st| p.secondary_button(false, st))
                 .on_press(Message::WindowCloseRequested(window_id)),
-            button(text("Download Media").size(12.5))
-                .padding([7, 16])
-                .style(move |_, st| p.primary_button(st))
-                .on_press(Message::MediaSubmit),
+            button(
+                row![
+                    icon(IconKind::Download, 12.5, p.primary_button_fg()),
+                    text(loc.tr("Media_DownloadBtn"))
+                        .font(ui_semibold())
+                        .size(12.5),
+                ]
+                .spacing(6)
+                .align_y(Vertical::Center)
+            )
+            .padding([7, 16])
+            .style(move |_, st| p.primary_button(st))
+            .on_press(Message::MediaSubmit),
         ]
         .spacing(8),
     ]
@@ -529,6 +801,7 @@ fn view_media_download(app: &JustDownItApp, window_id: window::Id) -> Element<'_
 
 fn view_media_converter(app: &JustDownItApp, window_id: window::Id) -> Element<'_, Message> {
     let p = app.palette;
+    let loc = &app.loc;
     let f = &app.converter_form;
 
     let mut list = Column::new().spacing(4);
@@ -540,7 +813,7 @@ fn view_media_converter(app: &JustDownItApp, window_id: window::Id) -> Element<'
         container(
             row![
                 button(
-                    text("Convert Format (FFmpeg)")
+                    text(loc.tr("Conv_ModeConvert"))
                         .font(ui_semibold())
                         .size(11.5)
                 )
@@ -548,7 +821,7 @@ fn view_media_converter(app: &JustDownItApp, window_id: window::Id) -> Element<'
                 .style(move |_, st| p.segmented_pill_button(!f.mode_shrink, p.accent, 6.0, st))
                 .on_press(Message::ConverterToggleShrinkMode(false)),
                 button(
-                    text("Shrink to Target Size (2-Pass)")
+                    text(loc.tr("Conv_ModeShrink"))
                         .font(ui_semibold())
                         .size(11.5)
                 )
@@ -561,7 +834,7 @@ fn view_media_converter(app: &JustDownItApp, window_id: window::Id) -> Element<'
         .padding(2)
         .style(move |_| p.segmented_track_container(8.0)),
         horizontal_space(),
-        button(text("Clear").font(ui_medium()).size(FONT_XS))
+        button(text(loc.tr("Common_Clear")).font(ui_medium()).size(FONT_XS))
             .padding([5, 11])
             .style(move |_, st| p.secondary_button(false, st))
             .on_press(Message::ConverterClearFiles),
@@ -572,7 +845,8 @@ fn view_media_converter(app: &JustDownItApp, window_id: window::Id) -> Element<'
     let probe_banner: Element<'_, Message> = if let Some(pr) = &f.probe_summary {
         container(
             text(format!(
-                "Probe: {} · {} · Video: {} {} · Audio: {} {}kbps",
+                "{}: {} · {} · Video: {} {} · Audio: {} {}kbps",
+                loc.tr("Conv_ProbePrefix"),
                 format_bytes(pr.file_size_bytes as i64),
                 pr.duration_secs
                     .map(|d| format!("{d:.1}s"))
@@ -590,7 +864,7 @@ fn view_media_converter(app: &JustDownItApp, window_id: window::Id) -> Element<'
         .style(move |_| p.inner_card_container())
         .into()
     } else {
-        text("Pick video/audio files to inspect metadata and convert or shrink.")
+        text(loc.tr("Conv_EmptyHint"))
             .size(11)
             .color(p.text_muted)
             .into()
@@ -598,7 +872,9 @@ fn view_media_converter(app: &JustDownItApp, window_id: window::Id) -> Element<'
 
     let mode_controls: Element<'_, Message> = if f.mode_shrink {
         let preset_row = row![
-            text("Limit:").size(11.5).color(p.text_secondary),
+            text(loc.tr("Conv_LimitLabel"))
+                .size(11.5)
+                .color(p.text_secondary),
             button(text("10 MB").size(11))
                 .padding([4, 9])
                 .style(move |_, st| {
@@ -623,7 +899,9 @@ fn view_media_converter(app: &JustDownItApp, window_id: window::Id) -> Element<'
                 .on_press(Message::ConverterShrinkPresetChanged(
                     ShrinkPreset::Email25Mb,
                 )),
-            text("Custom MB:").size(11.5).color(p.text_secondary),
+            text(loc.tr("Conv_CustomMb"))
+                .size(11.5)
+                .color(p.text_secondary),
             text_input("10", &f.shrink_custom_mb_text)
                 .on_input(Message::ConverterShrinkCustomMbChanged)
                 .width(Length::Fixed(64.0))
@@ -636,10 +914,8 @@ fn view_media_converter(app: &JustDownItApp, window_id: window::Id) -> Element<'
         let plan_text = f
             .shrink_plan
             .as_ref()
-            .map(|pl| format!("Shrink Plan: {}", pl.summary))
-            .unwrap_or_else(|| {
-                "Select a file to compute 2-pass target bitrate & quality grade.".into()
-            });
+            .map(|pl| format!("{}: {}", loc.tr("Conv_ShrinkPlanPrefix"), pl.summary))
+            .unwrap_or_else(|| loc.tr("Conv_ShrinkEmptyHint").into());
         column![preset_row, text(plan_text).size(11.5).color(p.accent),]
             .spacing(6)
             .into()
@@ -647,9 +923,11 @@ fn view_media_converter(app: &JustDownItApp, window_id: window::Id) -> Element<'
         let fmts = [
             "mp4", "mkv", "webm", "gif", "mp3", "m4a", "flac", "opus", "wav",
         ];
-        let mut fmt_row = row![text("Format:").size(11.5).color(p.text_secondary)]
-            .spacing(5)
-            .align_y(Vertical::Center);
+        let mut fmt_row = row![text(loc.tr("Conv_FormatLabel"))
+            .size(11.5)
+            .color(p.text_secondary)]
+        .spacing(5)
+        .align_y(Vertical::Center);
         for fmt in fmts {
             let active = f.target_format.eq_ignore_ascii_case(fmt);
             fmt_row = fmt_row.push(
@@ -661,7 +939,9 @@ fn view_media_converter(app: &JustDownItApp, window_id: window::Id) -> Element<'
         }
 
         let adv_row = row![
-            text("Codec:").size(11).color(p.text_secondary),
+            text(loc.tr("Conv_CodecLabel"))
+                .size(11)
+                .color(p.text_secondary),
             text_input("auto/copy/libx264", &f.video_codec)
                 .on_input(Message::ConverterVideoCodecChanged)
                 .width(Length::Fixed(100.0))
@@ -673,13 +953,17 @@ fn view_media_converter(app: &JustDownItApp, window_id: window::Id) -> Element<'
                 .width(Length::Fixed(44.0))
                 .padding([4, 6])
                 .style(move |_, st| p.text_input_style(st)),
-            text("Max H:").size(11).color(p.text_secondary),
+            text(loc.tr("Conv_MaxHLabel"))
+                .size(11)
+                .color(p.text_secondary),
             text_input("1080", &f.max_height_text)
                 .on_input(Message::ConverterMaxHeightChanged)
                 .width(Length::Fixed(56.0))
                 .padding([4, 6])
                 .style(move |_, st| p.text_input_style(st)),
-            text("Audio kbps:").size(11).color(p.text_secondary),
+            text(loc.tr("Conv_AudioKbpsLabel"))
+                .size(11)
+                .color(p.text_secondary),
             text_input("192", &f.audio_bitrate_text)
                 .on_input(Message::ConverterAudioBitrateChanged)
                 .width(Length::Fixed(50.0))
@@ -690,13 +974,17 @@ fn view_media_converter(app: &JustDownItApp, window_id: window::Id) -> Element<'
         .align_y(Vertical::Center);
 
         let trim_row = row![
-            text("Trim Start:").size(11).color(p.text_secondary),
+            text(loc.tr("Conv_TrimStart"))
+                .size(11)
+                .color(p.text_secondary),
             text_input("00:00:00", &f.trim_start)
                 .on_input(Message::ConverterTrimStartChanged)
                 .width(Length::Fixed(90.0))
                 .padding([4, 6])
                 .style(move |_, st| p.text_input_style(st)),
-            text("Trim End:").size(11).color(p.text_secondary),
+            text(loc.tr("Conv_TrimEnd"))
+                .size(11)
+                .color(p.text_secondary),
             text_input("00:01:30", &f.trim_end)
                 .on_input(Message::ConverterTrimEndChanged)
                 .width(Length::Fixed(90.0))
@@ -705,7 +993,7 @@ fn view_media_converter(app: &JustDownItApp, window_id: window::Id) -> Element<'
             horizontal_space(),
             themed_toggle_label(
                 p,
-                "Replace original",
+                loc.tr("Conv_ReplaceOriginal"),
                 f.overwrite_original,
                 Message::ConverterOverwriteToggled,
             ),
@@ -718,13 +1006,17 @@ fn view_media_converter(app: &JustDownItApp, window_id: window::Id) -> Element<'
 
     column![
         row![
-            button(text("+ Pick Media Files").size(12))
+            button(text(loc.tr("Conv_PickFilesBtn")).size(12))
                 .padding([6, 12])
                 .style(move |_, st| p.primary_button(st))
                 .on_press(Message::ConverterPickFiles),
-            text(format!("{} file(s) queued", f.files.len()))
-                .size(12)
-                .color(p.text_secondary),
+            text(format!(
+                "{} {}",
+                f.files.len(),
+                loc.tr("Conv_FilesQueuedSuffix")
+            ))
+            .size(12)
+            .color(p.text_secondary),
         ]
         .spacing(10)
         .align_y(Vertical::Center),
@@ -743,17 +1035,17 @@ fn view_media_converter(app: &JustDownItApp, window_id: window::Id) -> Element<'
         text(&f.status).size(12).color(p.accent),
         row![
             horizontal_space(),
-            button(text("Close").size(12))
+            button(text(loc.tr("Common_Close")).size(12))
                 .padding([7, 14])
                 .style(move |_, st| p.secondary_button(false, st))
                 .on_press(Message::WindowCloseRequested(window_id)),
             button(
                 text(if f.running {
-                    "Processing..."
+                    loc.tr("Conv_Processing")
                 } else if f.mode_shrink {
-                    "Shrink Now"
+                    loc.tr("Conv_ShrinkNow")
                 } else {
-                    "Convert Now"
+                    loc.tr("Conv_ConvertNow")
                 })
                 .size(12.5)
             )
@@ -769,14 +1061,15 @@ fn view_media_converter(app: &JustDownItApp, window_id: window::Id) -> Element<'
 
 fn view_torrent_selection(app: &JustDownItApp, window_id: window::Id) -> Element<'_, Message> {
     let p = app.palette;
+    let loc = &app.loc;
     let f = &app.torrent_form;
 
     let filters = [
-        (TorrentFileFilter::All, "All"),
-        (TorrentFileFilter::Video, "Video"),
-        (TorrentFileFilter::Audio, "Audio"),
-        (TorrentFileFilter::Archives, "Archives"),
-        (TorrentFileFilter::Documents, "Docs"),
+        (TorrentFileFilter::All, loc.tr("Filter_All")),
+        (TorrentFileFilter::Video, loc.tr("Filter_Video")),
+        (TorrentFileFilter::Audio, loc.tr("Filter_Audio")),
+        (TorrentFileFilter::Archives, loc.tr("Filter_Archives")),
+        (TorrentFileFilter::Documents, loc.tr("Filter_Documents")),
     ];
     let mut filter_row = row![].spacing(5).align_y(Vertical::Center);
     for (fl, lbl) in filters {
@@ -793,10 +1086,11 @@ fn view_torrent_selection(app: &JustDownItApp, window_id: window::Id) -> Element
     if let Some(meta) = &f.metadata {
         files_col = files_col.push(
             text(format!(
-                "{} ({}) — {} files",
+                "{} ({}) — {} {}",
                 meta.name,
                 format_bytes(meta.total_bytes as i64),
-                meta.files.len()
+                meta.files.len(),
+                loc.tr("Torrent_FilesSuffix")
             ))
             .size(12.5)
             .color(p.text_primary),
@@ -820,43 +1114,51 @@ fn view_torrent_selection(app: &JustDownItApp, window_id: window::Id) -> Element
         files_col = files_col.push(text(err).size(12).color(p.danger));
     } else {
         files_col = files_col.push(
-            text(
-                "Paste a magnet:? URI or pick a .torrent file, then click Inspect to select files.",
-            )
-            .size(12)
-            .color(p.text_muted),
+            text(loc.tr("Torrent_EmptyHint"))
+                .size(12)
+                .color(p.text_muted),
         );
     }
 
     column![
         row![
-            text_input("magnet:?xt=urn:btih:... or .torrent path", &f.source)
+            text_input(loc.tr("Torrent_SourcePlaceholder"), &f.source)
                 .on_input(Message::TorrentSourceChanged)
                 .padding([6, 8])
                 .width(Length::Fill)
                 .style(move |_, st| p.text_input_style(st)),
-            button(text("Pick .torrent").size(12))
+            button(text(loc.tr("Torrent_PickBtn")).size(12))
                 .padding([6, 10])
                 .style(move |_, st| p.secondary_button(false, st))
                 .on_press(Message::TorrentPickFile),
-            button(text(if f.loading { "Loading..." } else { "Inspect" }).size(12))
-                .padding([6, 12])
-                .style(move |_, st| p.primary_button(st))
-                .on_press(Message::TorrentInspect),
+            button(
+                text(if f.loading {
+                    loc.tr("Torrent_Loading")
+                } else {
+                    loc.tr("Media_BtnInspect")
+                })
+                .size(12)
+            )
+            .padding([6, 12])
+            .style(move |_, st| p.primary_button(st))
+            .on_press(Message::TorrentInspect),
         ]
         .spacing(6),
         row![
-            text_input("Save directory", &f.save_dir)
+            text_input(loc.tr("Add_SaveDirPlaceholder"), &f.save_dir)
                 .on_input(Message::TorrentSaveDirChanged)
                 .padding([6, 8])
                 .width(Length::Fill)
                 .style(move |_, st| p.text_input_style(st)),
-            text_input("Share Ratio (e.g. 1.0)", &f.share_ratio_limit)
-                .on_input(Message::TorrentShareRatioChanged)
-                .padding([6, 8])
-                .width(Length::Fixed(140.0))
-                .style(move |_, st| p.text_input_style(st)),
-            text_input("UL KB/s", &f.upload_limit_kbps)
+            text_input(
+                loc.tr("Torrent_ShareRatioPlaceholder"),
+                &f.share_ratio_limit
+            )
+            .on_input(Message::TorrentShareRatioChanged)
+            .padding([6, 8])
+            .width(Length::Fixed(140.0))
+            .style(move |_, st| p.text_input_style(st)),
+            text_input(loc.tr("Torrent_UlLimitPlaceholder"), &f.upload_limit_kbps)
                 .on_input(Message::TorrentUploadLimitChanged)
                 .padding([6, 8])
                 .width(Length::Fixed(90.0))
@@ -866,7 +1168,7 @@ fn view_torrent_selection(app: &JustDownItApp, window_id: window::Id) -> Element
         row![
             filter_row,
             horizontal_space(),
-            text_input("Filter files...", &f.search_query)
+            text_input(loc.tr("Torrent_FilterPlaceholder"), &f.search_query)
                 .on_input(Message::TorrentSearchChanged)
                 .padding([4, 8])
                 .width(Length::Fixed(180.0))
@@ -883,18 +1185,16 @@ fn view_torrent_selection(app: &JustDownItApp, window_id: window::Id) -> Element
         .width(Length::Fill)
         .height(Length::Fill)
         .style(move |_| p.card_container()),
-        text(
-            "Legal Notice: Use BitTorrent strictly for authorized, legal, or open-source content."
-        )
-        .size(10.5)
-        .color(p.text_muted),
+        text(loc.tr("Torrent_LegalNotice"))
+            .size(10.5)
+            .color(p.text_muted),
         row![
             horizontal_space(),
-            button(text("Cancel").size(12))
+            button(text(loc.tr("Common_Cancel")).size(12))
                 .padding([7, 14])
                 .style(move |_, st| p.secondary_button(false, st))
                 .on_press(Message::WindowCloseRequested(window_id)),
-            button(text("Start Torrent").size(12.5))
+            button(text(loc.tr("Torrent_StartBtn")).size(12.5))
                 .padding([7, 16])
                 .style(move |_, st| p.primary_button(st))
                 .on_press(Message::TorrentSubmit),
@@ -909,13 +1209,12 @@ fn view_browser_popup(app: &JustDownItApp) -> Element<'_, Message> {
     let p = app.palette;
     let loc = &app.loc;
     let Some(bp) = &app.browser_popup else {
-        return text("No pending browser download.").into();
+        return text(loc.tr("BrowserPopup_NonePending")).into();
     };
 
     let (badge_txt, badge_col) =
         file_type_badge(&bp.filename, jdi_core::models::DownloadProtocol::Http);
     let host = extract_url_host(&bp.url);
-    let phase_slide = ((1.0 - ease_out_quint(app.tab_transition_t)) * 10.0).max(0.0);
 
     // ===== PHASE 2: INTEGRATED LIVE PROGRESS TRACKER (no need to open Main Window) =====
     if let Some(dl_id) = &bp.active_download_id {
@@ -1090,9 +1389,11 @@ fn view_browser_popup(app: &JustDownItApp) -> Element<'_, Message> {
                 ]
                 .spacing(6)
                 .align_y(Vertical::Center),
-                grid_speed_graph(
+                telemetry_chart(
                     &samples,
+                    None,
                     72.0,
+                    app.active_chart_style(),
                     p.progress_fill,
                     with_alpha(p.card_border, 0.60),
                     p.graph_bg,
@@ -1271,19 +1572,10 @@ fn view_browser_popup(app: &JustDownItApp) -> Element<'_, Message> {
             }
         }
 
-        return container(
-            column![content_col, horizontal_space(), actions]
-                .spacing(10)
-                .height(Length::Fill),
-        )
-        .padding(Padding {
-            top: phase_slide,
-            right: 0.0,
-            bottom: 0.0,
-            left: 0.0,
-        })
-        .height(Length::Fill)
-        .into();
+        return column![content_col, horizontal_space(), actions]
+            .spacing(10)
+            .height(Length::Fill)
+            .into();
     }
 
     // ===== PHASE 1: CAPTURED DOWNLOAD CONFIRMATION =====
@@ -1393,7 +1685,7 @@ fn view_browser_popup(app: &JustDownItApp) -> Element<'_, Message> {
                 .font(ui_semibold())
                 .size(11.0)
                 .color(p.text_secondary),
-            text_input("Filename", &bp.filename)
+            text_input(loc.tr("BrowserPopup_FilenameLabel"), &bp.filename)
                 .on_input(Message::BrowserPopupFilenameChanged)
                 .padding([7, 10])
                 .size(12.5)
@@ -1403,7 +1695,7 @@ fn view_browser_popup(app: &JustDownItApp) -> Element<'_, Message> {
                 .size(11.0)
                 .color(p.text_secondary),
             row![
-                text_input("Directory", &bp.save_dir)
+                text_input(loc.tr("Add_SaveDirPlaceholder"), &bp.save_dir)
                     .on_input(Message::BrowserPopupSaveDirChanged)
                     .padding([7, 10])
                     .size(12.0)
@@ -1498,6 +1790,7 @@ fn view_browser_popup(app: &JustDownItApp) -> Element<'_, Message> {
 
 fn view_remote_zip(app: &JustDownItApp, window_id: window::Id) -> Element<'_, Message> {
     let p = app.palette;
+    let loc = &app.loc;
     let f = &app.remote_zip_form;
 
     let mut list = Column::new().spacing(4);
@@ -1513,7 +1806,7 @@ fn view_remote_zip(app: &JustDownItApp, window_id: window::Id) -> Element<'_, Me
                 text(format_bytes(entry.uncompressed_size as i64))
                     .size(11)
                     .color(p.text_muted),
-                button(text("Extract File").size(11))
+                button(text(loc.tr("RemoteZip_ExtractFile")).size(11))
                     .padding([3, 9])
                     .style(move |_, st| p.primary_button(st))
                     .on_press(Message::RemoteZipExtract(ent)),
@@ -1532,9 +1825,9 @@ fn view_remote_zip(app: &JustDownItApp, window_id: window::Id) -> Element<'_, Me
                 .style(move |_, st| p.text_input_style(st)),
             button(
                 text(if f.loading {
-                    "Reading..."
+                    loc.tr("RemoteZip_Reading")
                 } else {
-                    "Inspect ZIP"
+                    loc.tr("RemoteZip_InspectBtn")
                 })
                 .size(12)
             )
@@ -1543,7 +1836,7 @@ fn view_remote_zip(app: &JustDownItApp, window_id: window::Id) -> Element<'_, Me
             .on_press(Message::RemoteZipInspect),
         ]
         .spacing(8),
-        text_input("Extract output folder", &f.save_dir)
+        text_input(loc.tr("RemoteZip_OutDirPlaceholder"), &f.save_dir)
             .on_input(Message::RemoteZipSaveDirChanged)
             .padding([6, 8])
             .style(move |_, st| p.text_input_style(st)),
@@ -1559,7 +1852,7 @@ fn view_remote_zip(app: &JustDownItApp, window_id: window::Id) -> Element<'_, Me
         .style(move |_| p.card_container()),
         row![
             horizontal_space(),
-            button(text("Close").size(12))
+            button(text(loc.tr("Common_Close")).size(12))
                 .padding([7, 14])
                 .style(move |_, st| p.secondary_button(false, st))
                 .on_press(Message::WindowCloseRequested(window_id)),
@@ -1571,27 +1864,28 @@ fn view_remote_zip(app: &JustDownItApp, window_id: window::Id) -> Element<'_, Me
 
 fn view_refresh_address(app: &JustDownItApp, window_id: window::Id) -> Element<'_, Message> {
     let p = app.palette;
+    let loc = &app.loc;
     let f = &app.refresh_form;
 
     column![
-        text("Paste the fresh download URL (for expired 403/410 links) to resume seamlessly from existing chunks:")
+        text(loc.tr("Refresh_Desc"))
             .size(12)
             .color(p.text_secondary),
         text_input("https://fresh-link.example.com/file.bin", &f.new_url)
             .on_input(Message::RefreshUrlChanged)
             .padding([7, 10])
             .style(move |_, st| p.text_input_style(st)),
-        text_input("Updated Cookie header (optional)", &f.cookies)
+        text_input(loc.tr("Refresh_CookiePlaceholder"), &f.cookies)
             .on_input(Message::RefreshCookiesChanged)
             .padding([7, 10])
             .style(move |_, st| p.text_input_style(st)),
         row![
             horizontal_space(),
-            button(text("Cancel").size(12))
+            button(text(loc.tr("Common_Cancel")).size(12))
                 .padding([7, 14])
                 .style(move |_, st| p.secondary_button(false, st))
                 .on_press(Message::WindowCloseRequested(window_id)),
-            button(text("Refresh & Resume").size(12.5))
+            button(text(loc.tr("Refresh_SubmitBtn")).size(12.5))
                 .padding([7, 16])
                 .style(move |_, st| p.primary_button(st))
                 .on_press(Message::RefreshSubmit),
@@ -1610,7 +1904,7 @@ fn view_task_details<'a>(
     let p = app.palette;
     let loc = &app.loc;
     let Some(item) = app.downloads.iter().find(|d| d.id == download_id) else {
-        return text("Download task not found.").into();
+        return text(loc.tr("Details_TaskNotFound")).into();
     };
     let live = app.live_snapshots.get(&item.id);
     let display_status = live.map(|s| s.status).unwrap_or(item.status);
@@ -1673,8 +1967,9 @@ fn view_task_details<'a>(
         let base = format_size_pair(downloaded, total);
         if let Some(actual) = inspect.and_then(|s| s.actual_disk_bytes) {
             format!(
-                "{base}  ({} on disk · {pct:.1}%)",
-                format_bytes(actual as i64)
+                "{base}  ({} {} · {pct:.1}%)",
+                format_bytes(actual as i64),
+                loc.tr("Details_OnDiskSuffix")
             )
         } else {
             format!("{base}  ({pct:.1}%)")
@@ -1778,12 +2073,14 @@ fn view_task_details<'a>(
                 ]
                 .spacing(10)
                 .align_y(Vertical::Center),
-                grid_speed_graph(
+                telemetry_chart(
                     &speed_samples,
+                    None,
                     48.0,
+                    app.active_chart_style(),
                     media_accent,
                     p.card_border,
-                    p.card_inner
+                    p.card_inner,
                 ),
             ]
             .spacing(8)
@@ -2196,6 +2493,7 @@ fn view_task_details<'a>(
 
 fn view_queue_manager(app: &JustDownItApp, window_id: window::Id) -> Element<'_, Message> {
     let p = app.palette;
+    let loc = &app.loc;
     let f = &app.queue_form;
 
     let mut q_list = Column::new().spacing(4);
@@ -2203,11 +2501,19 @@ fn view_queue_manager(app: &JustDownItApp, window_id: window::Id) -> Element<'_,
         let qc = q.clone();
         q_list = q_list.push(
             row![
-                button(text(format!("{} (max {})", q.name, q.max_concurrent)).size(12))
-                    .width(Length::Fill)
-                    .padding([6, 8])
-                    .style(move |_, st| p.sidebar_item_button(f.id == q.id, st))
-                    .on_press(Message::QueueSelectEdit(qc)),
+                button(
+                    text(format!(
+                        "{} ({} {})",
+                        q.name,
+                        loc.tr("Queue_MaxPrefix"),
+                        q.max_concurrent
+                    ))
+                    .size(12)
+                )
+                .width(Length::Fill)
+                .padding([6, 8])
+                .style(move |_, st| p.sidebar_item_button(f.id == q.id, st))
+                .on_press(Message::QueueSelectEdit(qc)),
                 button(icon(IconKind::Trash, 12.0, Color::WHITE))
                     .padding([5, 8])
                     .style(move |_, st| p.colored_button(p.danger, st))
@@ -2218,13 +2524,18 @@ fn view_queue_manager(app: &JustDownItApp, window_id: window::Id) -> Element<'_,
     }
 
     let post_actions = [
-        (PostCompletionAction::None, "None"),
-        (PostCompletionAction::Hibernate, "Hibernate"),
-        (PostCompletionAction::Shutdown, "Shutdown"),
+        (PostCompletionAction::None, loc.tr("Queue_PostNone")),
+        (
+            PostCompletionAction::Hibernate,
+            loc.tr("Queue_PostHibernate"),
+        ),
+        (PostCompletionAction::Shutdown, loc.tr("Queue_PostShutdown")),
     ];
-    let mut post_row = row![text("Post Action:").size(11.5).color(p.text_secondary)]
-        .spacing(6)
-        .align_y(Vertical::Center);
+    let mut post_row = row![text(loc.tr("Queue_PostActionLabel"))
+        .size(11.5)
+        .color(p.text_secondary)]
+    .spacing(6)
+    .align_y(Vertical::Center);
     for (act, lbl) in post_actions {
         let active = f.post_action == act;
         post_row = post_row.push(
@@ -2237,28 +2548,30 @@ fn view_queue_manager(app: &JustDownItApp, window_id: window::Id) -> Element<'_,
 
     let editor = container(
         column![
-            text("Queue Configuration").size(14).color(p.text_primary),
-            text_input("Queue name", &f.name)
+            text(loc.tr("Queue_ConfigTitle"))
+                .size(14)
+                .color(p.text_primary),
+            text_input(loc.tr("Queue_NamePlaceholder"), &f.name)
                 .on_input(Message::QueueNameChanged)
                 .padding([6, 8])
                 .style(move |_, st| p.text_input_style(st)),
-            text_input("Max concurrent", &f.max_concurrent)
+            text_input(loc.tr("Queue_MaxConcurrentPlaceholder"), &f.max_concurrent)
                 .on_input(Message::QueueMaxConcurrentChanged)
                 .padding([6, 8])
                 .style(move |_, st| p.text_input_style(st)),
             themed_toggle_label(
                 p,
-                "Enable scheduled time window",
+                loc.tr("Queue_ScheduleToggle"),
                 f.schedule_enabled,
                 Message::QueueScheduleToggled,
             ),
             row![
-                text_input("Start (HH:MM)", &f.start_time)
+                text_input(loc.tr("Queue_StartTimePlaceholder"), &f.start_time)
                     .on_input(Message::QueueStartTimeChanged)
                     .padding([6, 8])
                     .width(Length::Fill)
                     .style(move |_, st| p.text_input_style(st)),
-                text_input("Stop (HH:MM)", &f.stop_time)
+                text_input(loc.tr("Queue_StopTimePlaceholder"), &f.stop_time)
                     .on_input(Message::QueueStopTimeChanged)
                     .padding([6, 8])
                     .width(Length::Fill)
@@ -2267,11 +2580,11 @@ fn view_queue_manager(app: &JustDownItApp, window_id: window::Id) -> Element<'_,
             .spacing(8),
             post_row,
             row![
-                button(text("+ New").size(12))
+                button(text(loc.tr("Common_New")).size(12))
                     .padding([6, 12])
                     .style(move |_, st| p.secondary_button(false, st))
                     .on_press(Message::QueueNew),
-                button(text("Save Queue").size(12))
+                button(text(loc.tr("Queue_SaveBtn")).size(12))
                     .padding([6, 14])
                     .style(move |_, st| p.primary_button(st))
                     .on_press(Message::QueueSave),
@@ -2297,7 +2610,7 @@ fn view_queue_manager(app: &JustDownItApp, window_id: window::Id) -> Element<'_,
         .height(Length::Fill),
         row![
             horizontal_space(),
-            button(text("Close").size(12))
+            button(text(loc.tr("Common_Close")).size(12))
                 .padding([6, 14])
                 .style(move |_, st| p.secondary_button(false, st))
                 .on_press(Message::WindowCloseRequested(window_id)),
@@ -2309,6 +2622,7 @@ fn view_queue_manager(app: &JustDownItApp, window_id: window::Id) -> Element<'_,
 
 fn view_category_rules(app: &JustDownItApp, window_id: window::Id) -> Element<'_, Message> {
     let p = app.palette;
+    let loc = &app.loc;
     let f = &app.rule_form;
 
     let mut list = Column::new().spacing(4);
@@ -2337,9 +2651,15 @@ fn view_category_rules(app: &JustDownItApp, window_id: window::Id) -> Element<'_
     }
 
     let types = [
-        (CategoryRuleType::Extension, "Extension"),
-        (CategoryRuleType::RegexFilename, "Regex Filename"),
-        (CategoryRuleType::RegexDomain, "Regex Domain"),
+        (CategoryRuleType::Extension, loc.tr("Rule_TypeExtension")),
+        (
+            CategoryRuleType::RegexFilename,
+            loc.tr("Rule_TypeRegexFile"),
+        ),
+        (
+            CategoryRuleType::RegexDomain,
+            loc.tr("Rule_TypeRegexDomain"),
+        ),
     ];
     let mut type_row = row![].spacing(5).align_y(Vertical::Center);
     for (t, lbl) in types {
@@ -2354,23 +2674,25 @@ fn view_category_rules(app: &JustDownItApp, window_id: window::Id) -> Element<'_
 
     let editor = container(
         column![
-            text("Rule Editor").size(13.5).color(p.text_primary),
-            text_input("Category Name", &f.category_name)
+            text(loc.tr("Rule_EditorTitle"))
+                .size(13.5)
+                .color(p.text_primary),
+            text_input(loc.tr("Rule_CategoryPlaceholder"), &f.category_name)
                 .on_input(Message::RuleCategoryChanged)
                 .padding([6, 8])
                 .style(move |_, st| p.text_input_style(st)),
-            text_input("Pattern (e.g. .zip,.7z or .*github\\.com)", &f.pattern)
+            text_input(loc.tr("Rule_PatternPlaceholder"), &f.pattern)
                 .on_input(Message::RulePatternChanged)
                 .padding([6, 8])
                 .style(move |_, st| p.text_input_style(st)),
-            text_input("Target Directory", &f.target_directory)
+            text_input(loc.tr("Rule_TargetDirPlaceholder"), &f.target_directory)
                 .on_input(Message::RuleTargetDirChanged)
                 .padding([6, 8])
                 .style(move |_, st| p.text_input_style(st)),
             row![
                 type_row,
                 horizontal_space(),
-                text_input("Priority", &f.priority)
+                text_input(loc.tr("Rule_PriorityPlaceholder"), &f.priority)
                     .on_input(Message::RulePriorityChanged)
                     .width(Length::Fixed(80.0))
                     .padding([6, 8])
@@ -2379,17 +2701,19 @@ fn view_category_rules(app: &JustDownItApp, window_id: window::Id) -> Element<'_
             .spacing(8)
             .align_y(Vertical::Center),
             row![
-                button(text("+ New").size(11.5))
+                button(text(loc.tr("Common_New")).size(11.5))
                     .padding([5, 10])
                     .style(move |_, st| p.secondary_button(false, st))
                     .on_press(Message::RuleNew),
-                button(text("Save Rule").size(11.5))
+                button(text(loc.tr("Rule_SaveBtn")).size(11.5))
                     .padding([5, 12])
                     .style(move |_, st| p.primary_button(st))
                     .on_press(Message::RuleSave),
             ]
             .spacing(8),
-            text("Live Rule Simulator").size(13).color(p.text_primary),
+            text(loc.tr("Rule_SimulatorTitle"))
+                .size(13)
+                .color(p.text_primary),
             row![
                 text_input("sample.zip", &f.sim_filename)
                     .on_input(Message::RuleSimFilenameChanged)
@@ -2401,7 +2725,7 @@ fn view_category_rules(app: &JustDownItApp, window_id: window::Id) -> Element<'_
                     .padding([5, 8])
                     .width(Length::Fill)
                     .style(move |_, st| p.text_input_style(st)),
-                button(text("Test").size(11.5))
+                button(text(loc.tr("Rule_TestBtn")).size(11.5))
                     .padding([5, 10])
                     .style(move |_, st| p.secondary_button(false, st))
                     .on_press(Message::RuleSimulate),
@@ -2428,7 +2752,7 @@ fn view_category_rules(app: &JustDownItApp, window_id: window::Id) -> Element<'_
         .height(Length::Fill),
         row![
             horizontal_space(),
-            button(text("Close").size(12))
+            button(text(loc.tr("Common_Close")).size(12))
                 .padding([6, 14])
                 .style(move |_, st| p.secondary_button(false, st))
                 .on_press(Message::WindowCloseRequested(window_id)),
@@ -2808,17 +3132,29 @@ fn view_donate(app: &JustDownItApp, window_id: window::Id) -> Element<'_, Messag
 
 fn view_power_countdown(app: &JustDownItApp) -> Element<'_, Message> {
     let p = app.palette;
+    let loc = &app.loc;
     let Some(pc) = &app.power_countdown else {
-        return text("No scheduled power action.").into();
+        return text(loc.tr("Power_NoneScheduled")).into();
+    };
+    let action_name = match pc.action {
+        PostCompletionAction::None => loc.tr("Queue_PostNone"),
+        PostCompletionAction::Hibernate => loc.tr("Queue_PostHibernate"),
+        PostCompletionAction::Shutdown => loc.tr("Queue_PostShutdown"),
     };
 
     column![
-        text(format!("Queue '{}' completed!", pc.queue_name))
-            .size(15)
-            .color(p.text_primary),
         text(format!(
-            "Executing {:?} in {} second(s)...",
-            pc.action, pc.seconds_remaining
+            "{} '{}'!",
+            loc.tr("Power_QueueFinished"),
+            pc.queue_name
+        ))
+        .size(15)
+        .color(p.text_primary),
+        text(format!(
+            "{}: {} ({}s)",
+            loc.tr("Power_ExecutingIn"),
+            action_name,
+            pc.seconds_remaining
         ))
         .size(13.5)
         .color(p.warning),
@@ -2827,11 +3163,11 @@ fn view_power_countdown(app: &JustDownItApp) -> Element<'_, Message> {
             .style(move |_| p.progress_bar_style()),
         row![
             horizontal_space(),
-            button(text("Cancel").size(12.5))
+            button(text(loc.tr("Common_Cancel")).size(12.5))
                 .padding([7, 16])
                 .style(move |_, st| p.secondary_button(false, st))
                 .on_press(Message::PowerCancel),
-            button(text("Execute Now").size(12.5))
+            button(text(loc.tr("Power_ExecuteNow")).size(12.5))
                 .padding([7, 16])
                 .style(move |_, st| p.colored_button(p.danger, st))
                 .on_press(Message::PowerExecuteNow),
@@ -3081,7 +3417,7 @@ fn view_drop_zone(app: &JustDownItApp, window_id: window::Id) -> Element<'_, Mes
 
     let body_drag = mouse_area(
         container(
-            text("Drop .torrent, media, or theme files here")
+            text(loc.tr("DropZone_Hint"))
                 .size(11.5)
                 .color(p.text_secondary),
         )
@@ -3105,10 +3441,14 @@ fn view_drop_zone(app: &JustDownItApp, window_id: window::Id) -> Element<'_, Mes
             .spacing(6)
             .align_y(Vertical::Center),
             body_drag,
-            button(text("+ Add URL").font(ui_semibold()).size(11.5))
-                .padding([5, 14])
-                .style(move |_, st| p.primary_button(st))
-                .on_press(Message::OpenWindow(WindowKind::AddDownload)),
+            button(
+                text(format!("+ {}", loc.tr("Nav_AddUrl")))
+                    .font(ui_semibold())
+                    .size(11.5)
+            )
+            .padding([5, 14])
+            .style(move |_, st| p.primary_button(st))
+            .on_press(Message::OpenWindow(WindowKind::AddDownload)),
         ]
         .spacing(8)
         .align_x(iced::Alignment::Center),
@@ -3122,6 +3462,7 @@ fn view_drop_zone(app: &JustDownItApp, window_id: window::Id) -> Element<'_, Mes
 
 fn view_legal_notice(app: &JustDownItApp, window_id: window::Id) -> Element<'_, Message> {
     let p = app.palette;
+    let loc = &app.loc;
     let accepted = app.has_accepted_legal_notice();
 
     let tab_btn = |label: &'static str, tab: LegalDocTab| {
@@ -3134,10 +3475,13 @@ fn view_legal_notice(app: &JustDownItApp, window_id: window::Id) -> Element<'_, 
 
     let tabs_row = container(
         row![
-            tab_btn("Disclaimer & Terms", LegalDocTab::Disclaimer),
-            tab_btn("Apache-2.0 License", LegalDocTab::ApacheLicense),
-            tab_btn("Privacy Policy", LegalDocTab::Privacy),
-            tab_btn("NOTICE & Third-Party", LegalDocTab::ThirdPartyNotice),
+            tab_btn(loc.tr("Legal_Tab_Disclaimer"), LegalDocTab::Disclaimer),
+            tab_btn(loc.tr("Settings_About_Apache"), LegalDocTab::ApacheLicense),
+            tab_btn(loc.tr("Settings_About_Privacy"), LegalDocTab::Privacy),
+            tab_btn(
+                loc.tr("Settings_About_Notice"),
+                LegalDocTab::ThirdPartyNotice
+            ),
         ]
         .spacing(2),
     )
@@ -3159,22 +3503,20 @@ fn view_legal_notice(app: &JustDownItApp, window_id: window::Id) -> Element<'_, 
     };
 
     let header_note = if accepted {
-        text("You have accepted the JustDownIt V2 Legal Notice & Apache-2.0 Terms (v1.0). You may review any document below at any time.")
+        text(loc.tr("Legal_HeaderAccepted"))
             .size(11.5)
             .color(p.text_secondary)
     } else {
-        text("Before using JustDownIt V2, please review and accept the Legal Disclaimer, Privacy Policy, and Apache License 2.0 terms below.")
-            .size(12)
-            .color(p.accent)
+        text(loc.tr("Legal_HeaderPrompt")).size(12).color(p.accent)
     };
 
     let footer: Element<'_, Message> = if accepted {
         row![
-            text("License: Apache-2.0  |  Copyright 2026 Longtygu")
+            text(loc.tr("Settings_About_LicenseLine"))
                 .size(11)
                 .color(p.text_muted),
             horizontal_space(),
-            button(text("Close").size(12.5))
+            button(text(loc.tr("Common_Close")).size(12.5))
                 .padding([7, 16])
                 .style(move |_, st| p.primary_button(st))
                 .on_press(Message::WindowCloseRequested(window_id)),
@@ -3183,15 +3525,15 @@ fn view_legal_notice(app: &JustDownItApp, window_id: window::Id) -> Element<'_, 
         .into()
     } else {
         row![
-            text("Required once on first launch")
+            text(loc.tr("Legal_RequiredOnce"))
                 .size(11)
                 .color(p.text_muted),
             horizontal_space(),
-            button(text("Decline & Exit").size(12))
+            button(text(loc.tr("Legal_DeclineBtn")).size(12))
                 .padding([7, 14])
                 .style(move |_, st| p.colored_button(p.danger, st))
                 .on_press(Message::LegalDecline),
-            button(text("I Understand & Accept").size(12.5))
+            button(text(loc.tr("Legal_AcceptBtn")).size(12.5))
                 .padding([7, 18])
                 .style(move |_, st| p.primary_button(st))
                 .on_press(Message::LegalAccept),
@@ -3461,9 +3803,11 @@ fn view_app_update(app: &JustDownItApp, window_id: window::Id) -> Element<'_, Me
             ]
             .align_y(Vertical::Center),
             stack![
-                continuous_grid_speed_graph(
+                telemetry_chart(
                     &ui.speed_samples,
+                    None,
                     74.0,
+                    app.active_chart_style(),
                     p.accent_vivid,
                     p.card_border,
                     p.graph_bg,

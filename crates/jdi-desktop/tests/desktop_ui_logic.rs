@@ -929,9 +929,10 @@ fn test_browser_popup_live_progress_minimize_and_60fps_drawer_animations() {
     }
     assert!((app.categories_anim_t - 1.0).abs() < 0.01);
 
+    // Switching sidebar filter updates instantaneously without triggering wasteful full-window repaints
     let _ = app.update(Message::SetSidebarFilter(SidebarFilter::Completed));
-    assert_eq!(app.sidebar_view_anim_t, 0.0);
-    assert!(app.has_active_animation());
+    assert_eq!(app.sidebar_filter, SidebarFilter::Completed);
+    assert!(!app.has_active_animation());
 
     // 3. BrowserPopup: Phase 1 (Confirm) -> Phase 2 (Integrated Live Progress) -> Minimize to Main
     app.browser_popup = Some(BrowserPopupForm {
@@ -1342,6 +1343,7 @@ fn test_v106_hotfix_context_menu_update_guard_task_details_and_audio_scanner() {
         filesize_bytes: Some(24_000_000),
         display_label: "[AUDIO] FLAC · master.flac".into(),
         direct_url: Some("https://cdn.example.com/audio/master.flac".into()),
+        audio_bitrate_kbps: Some(950),
     };
     assert!(audio_fmt.is_audio_only());
 
@@ -1410,6 +1412,199 @@ fn test_v106_hotfix_context_menu_update_guard_task_details_and_audio_scanner() {
             assert!(
                 lookup_exact(lang, key).is_some(),
                 "Missing v1.0.6 key '{key}' in {lang:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_v107_perf_monitor_chart_styles_media_bitrate_and_i18n_parity() {
+    use jdi_core::media::parser::{MediaFormatOption, MediaInfo};
+    use jdi_desktop::i18n::{lookup_exact, Language};
+    use jdi_desktop::state::{
+        is_wheel_scrolling_recently, last_cursor_position, record_cursor_position,
+        record_wheel_scroll, DiagnosticsSubTab,
+    };
+    use jdi_desktop::widgets::speed_graph::{telemetry_chart, ChartStyle};
+    use jdi_platform::telemetry::AppResourceSnapshot;
+
+    let mut app = JustDownItApp::new_headless(PortableSettings::default());
+    assert_eq!(app.settings.chart_style, "TaskManager");
+    assert_eq!(app.active_chart_style(), ChartStyle::TaskManager);
+
+    // 1. All 5 ChartStyle modes roundtrip & render cleanly into cached RGBA images
+    let samples = [100_000.0, 500_000.0, 1_250_000.0, 900_000.0, 2_100_000.0];
+    for &style in ChartStyle::ALL {
+        assert_eq!(ChartStyle::from_id(style.id()), style);
+        let _ = app.update(Message::SettingsSelectChartStyle(style));
+        assert_eq!(app.draft_settings.chart_style, style.id());
+        let _el: iced::Element<'_, Message> = telemetry_chart(
+            &samples,
+            None,
+            80.0,
+            style,
+            app.palette.accent,
+            app.palette.card_border,
+            app.palette.graph_bg,
+        );
+    }
+
+    // 2. Lock-free cursor & wheel tracking work without dispatching Iced messages
+    record_cursor_position(iced::Point::new(345.5, 220.25));
+    assert_eq!(
+        last_cursor_position(),
+        Some(iced::Point::new(345.5, 220.25))
+    );
+    record_wheel_scroll();
+    assert!(is_wheel_scrolling_recently(1000));
+
+    // 3. Diagnostics sub-tab switching & TelemetrySampled history update
+    assert_eq!(app.diagnostics_sub_tab, DiagnosticsSubTab::Performance);
+    let _ = app.update(Message::SetDiagnosticsSubTab(
+        DiagnosticsSubTab::StorageLogs,
+    ));
+    assert_eq!(app.diagnostics_sub_tab, DiagnosticsSubTab::StorageLogs);
+    let _ = app.update(Message::SetDiagnosticsSubTab(
+        DiagnosticsSubTab::Performance,
+    ));
+    assert_eq!(app.diagnostics_sub_tab, DiagnosticsSubTab::Performance);
+    let _ = app.update(Message::TelemetrySampled(AppResourceSnapshot {
+        app_cpu_pct: 4.5,
+        system_cpu_pct: 18.2,
+        app_ram_bytes: 96 * 1024 * 1024,
+        app_commit_bytes: 120 * 1024 * 1024,
+        system_ram_used_bytes: 8 * 1024 * 1024 * 1024,
+        system_ram_total_bytes: 16 * 1024 * 1024 * 1024,
+        disk_read_bps: 1024.0,
+        disk_write_bps: 4096.0,
+        handle_count: 256,
+        thread_count: 14,
+        uptime_secs: 42,
+    }));
+    assert!((app.perf_cpu_history.back().copied().unwrap_or(0.0) - 4.5).abs() < 0.01);
+    assert!((app.perf_ram_mb_history.back().copied().unwrap_or(0.0) - 96.0).abs() < 0.01);
+
+    // 4. MediaProbed auto-selects max detected audio bitrate & allows entering higher custom bitrate
+    let media_info = MediaInfo {
+        source_url: "https://www.youtube.com/watch?v=demo107".into(),
+        title: "Full Demo Track Name".into(),
+        uploader: Some("Demo Author".into()),
+        duration: Some(std::time::Duration::from_secs(185)),
+        thumbnail_url: None,
+        formats: vec![
+            MediaFormatOption {
+                format_id: "140".into(),
+                ext: "m4a".into(),
+                height: None,
+                width: None,
+                fps: None,
+                vcodec: None,
+                acodec: Some("aac".into()),
+                dynamic_range: None,
+                filesize_bytes: Some(3_000_000),
+                display_label: "Audio · M4A".into(),
+                direct_url: None,
+                audio_bitrate_kbps: Some(128),
+            },
+            MediaFormatOption {
+                format_id: "251".into(),
+                ext: "webm".into(),
+                height: None,
+                width: None,
+                fps: None,
+                vcodec: None,
+                acodec: Some("opus".into()),
+                dynamic_range: None,
+                filesize_bytes: Some(4_100_000),
+                display_label: "Audio · OPUS".into(),
+                direct_url: None,
+                audio_bitrate_kbps: Some(160),
+            },
+        ],
+        subtitles: Vec::new(),
+        resolved_stream_url: None,
+        resolved_referer: None,
+        extractor: Some("YouTube".into()),
+    };
+    let _ = app.update(Message::MediaProbed(Ok(media_info)));
+    assert_eq!(app.media_form.max_detected_audio_bitrate_kbps, Some(160));
+    assert_eq!(app.media_form.audio_bitrate_text, "160");
+    // User enters higher bitrate (320 > 160) -> allowed cleanly; UI triggers warning badge
+    let _ = app.update(Message::MediaAudioBitrateChanged("320".into()));
+    assert_eq!(app.media_form.audio_bitrate_text, "320");
+
+    // 5. 100% i18n key parity across ALL 7 languages for all new v1.0.7 keys
+    let v107_keys = [
+        "Action_Pause",
+        "Action_Resume",
+        "Titlebar_UpdatePrefix",
+        "Toolbar_SearchPlaceholder",
+        "Update_Cancel",
+        "Update_InstallNow",
+        "Common_Clear",
+        "Common_New",
+        "Common_Unknown",
+        "Dialog_Legal_Title",
+        "Appearance_Chart_Title",
+        "Appearance_Chart_LivePreview",
+        "Chart_Style_TaskManager",
+        "Chart_Style_TaskManager_Desc",
+        "Chart_Style_SmoothWave",
+        "Chart_Style_SmoothWave_Desc",
+        "Chart_Style_BarHistogram",
+        "Chart_Style_BarHistogram_Desc",
+        "Chart_Style_MinimalLine",
+        "Chart_Style_MinimalLine_Desc",
+        "Chart_Style_Oscilloscope",
+        "Chart_Style_Oscilloscope_Desc",
+        "Diag_SubTab_Performance",
+        "Diag_SubTab_StorageLogs",
+        "Diag_Perf_SysSpecTitle",
+        "Diag_Perf_AppResTitle",
+        "Diag_Perf_CpuCard",
+        "Diag_Perf_RamCard",
+        "Diag_Perf_NetCard",
+        "Diag_Perf_DiskCard",
+        "Settings_About_LicenseLine",
+        "Settings_About_DisclaimerNote",
+        "Media_AudioOnly",
+        "Media_AudioBitrateLabel",
+        "Media_SourceMaxBitrate",
+        "Media_BitrateNotGuaranteed",
+        "Media_SaveLocationBtn",
+        "Media_FormatsFoundSuffix",
+        "Media_Col_Id",
+        "Media_Col_Quality",
+        "Media_Col_Format",
+        "Media_Col_Size",
+        "Media_LiveSpeed",
+        "Media_BtnInspect",
+        "Media_DownloadBtn",
+        "Add_UrlLabel",
+        "Batch_TemplateLabel",
+        "Conv_ModeConvert",
+        "Torrent_StartBtn",
+        "RemoteZip_InspectBtn",
+        "Refresh_SubmitBtn",
+        "Queue_ConfigTitle",
+        "Rule_EditorTitle",
+        "Power_ExecuteNow",
+        "DropZone_Hint",
+        "Legal_AcceptBtn",
+    ];
+    for lang in [
+        Language::En,
+        Language::Vi,
+        Language::Ja,
+        Language::Ko,
+        Language::De,
+        Language::Ru,
+        Language::Th,
+    ] {
+        for key in v107_keys {
+            assert!(
+                lookup_exact(lang, key).is_some(),
+                "Missing v1.0.7 key '{key}' in {lang:?}"
             );
         }
     }

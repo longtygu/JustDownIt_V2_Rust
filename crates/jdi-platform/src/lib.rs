@@ -8,6 +8,7 @@ pub mod os_integration;
 pub mod paths;
 pub mod power;
 pub mod secrets;
+pub mod telemetry;
 
 use std::path::PathBuf;
 use std::sync::Arc;

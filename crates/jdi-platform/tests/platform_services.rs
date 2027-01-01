@@ -229,3 +229,28 @@ fn test_autostart_xml_and_desktop_exec_escaping() {
         "\"/opt/Just \\\"Down\\\" 100%%/jdi\""
     );
 }
+
+#[test]
+fn test_system_hardware_info_and_app_telemetry_sampler() {
+    use jdi_platform::telemetry::{AppTelemetrySampler, SystemHardwareInfo};
+
+    let hw = SystemHardwareInfo::collect();
+    assert!(!hw.os_name.trim().is_empty());
+    assert!(!hw.cpu_model.trim().is_empty());
+    assert!(hw.logical_cores >= 1);
+    assert!(hw.pid > 0);
+    assert!(!hw.gpu_name.trim().is_empty());
+
+    let mut sampler = AppTelemetrySampler::new();
+    let s1 = sampler.sample();
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    let s2 = sampler.sample();
+
+    assert!((0.0..=100.0).contains(&s2.app_cpu_pct));
+    assert!((0.0..=100.0).contains(&s2.system_cpu_pct));
+    assert!(s2.disk_read_bps >= 0.0);
+    assert!(s2.disk_write_bps >= 0.0);
+    assert!(s2.uptime_secs >= s1.uptime_secs);
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    assert!(s2.app_ram_bytes > 0);
+}

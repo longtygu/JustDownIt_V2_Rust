@@ -9,20 +9,21 @@ use jdi_core::media::updater::{ManagedToolId, ToolCompatibility, ToolTransferSta
 use jdi_core::models::{DownloadPerformanceMode, PostProcessActionType};
 use jdi_core::updates::github_updater::UpdateTransferStage;
 
-use crate::format::{format_bytes, format_size_pair, format_speed};
+use crate::format::{format_bytes, format_size_pair, format_speed, format_uptime};
 use crate::i18n::Language;
 use crate::state::{
-    JustDownItApp, LegalDocTab, Message, SettingsTab, ThemeCategoryFilter, WindowKind,
+    DiagnosticsSubTab, JustDownItApp, LegalDocTab, Message, SettingsTab, ThemeCategoryFilter,
+    WindowKind,
 };
 use crate::theme::{
-    ease_out_quint, mix, mode_signature_color, mono_font, parse_hex, try_parse_hex, ui_bold,
-    ui_medium, ui_regular, ui_semibold, ui_shaping, ui_text as text, with_alpha, AppearancePalette,
+    mix, mode_signature_color, mono_font, parse_hex, try_parse_hex, ui_bold, ui_medium, ui_regular,
+    ui_semibold, ui_shaping, ui_text as text, with_alpha, AppearancePalette,
     AppearancePaletteBuilder, GlassMaterial, OsChromeStyle, BUILT_IN_PRESETS, FONT_MD,
     FONT_PRESETS, FONT_SM, FONT_SUBTITLE, FONT_XS,
 };
 use crate::widgets::brand::app_icon_handle;
 use crate::widgets::icons::{icon, IconKind};
-use crate::widgets::speed_graph::{grid_speed_graph, waveform_progress_speed_graph};
+use crate::widgets::speed_graph::{telemetry_chart, waveform_progress_speed_graph, ChartStyle};
 use crate::widgets::titlebar::themed_titlebar;
 use crate::widgets::toggle::{
     help_badge, themed_radio_row, themed_toggle, themed_toggle_help, themed_toggle_label,
@@ -163,7 +164,6 @@ pub fn view(app: &JustDownItApp, window_id: window::Id) -> Element<'_, Message> 
         SettingsTab::About => tab_about(app),
     };
 
-    let tab_slide_top = ((1.0 - ease_out_quint(app.tab_transition_t)) * 14.0).max(0.0);
     let right_pane: Element<'_, Message> = scrollable(
         container(
             container(content)
@@ -172,12 +172,13 @@ pub fn view(app: &JustDownItApp, window_id: window::Id) -> Element<'_, Message> 
         )
         .width(Length::Fill)
         .padding(Padding {
-            top: 2.0 + tab_slide_top,
+            top: 2.0,
             right: 8.0,
             bottom: 12.0,
             left: 6.0,
         }),
     )
+    .id(scrollable::Id::new("jdi_settings_content"))
     .width(Length::Fill)
     .height(Length::Fill)
     .style(move |_, st| p.scrollable_style(st))
@@ -413,7 +414,8 @@ fn tab_appearance(app: &JustDownItApp) -> Element<'_, Message> {
 
     let filtered = app.filtered_presets();
     let active_preset = AppearancePaletteBuilder::resolve_preset(Some(&s.theme_preset));
-    let preview_palette = AppearancePaletteBuilder::from_settings(s);
+    // Reuse the live-synced palette directly instead of rebuilding AppearancePaletteBuilder every frame.
+    let preview_palette = p;
 
     // Preset List with authentic 3-color Swatches (TitleBar, Accent, Progress) per preset
     let mut preset_list = Column::new().spacing(3).padding([3, 4]);
@@ -857,7 +859,7 @@ fn tab_appearance(app: &JustDownItApp) -> Element<'_, Message> {
                     shadow: Shadow::default(),
                 }),
             container(
-                text("Search...")
+                text(loc.tr("Toolbar_SearchPlaceholder"))
                     .size(9.0)
                     .color(preview_palette.text_muted)
             )
@@ -874,23 +876,26 @@ fn tab_appearance(app: &JustDownItApp) -> Element<'_, Message> {
 
     let mini_sidebar = container(
         column![
-            container(text("All (2)").font(ui_semibold()).size(9.5).color(
-                if preview_palette.is_dark {
-                    Color::WHITE
-                } else {
-                    preview_palette.accent
-                }
-            ))
+            container(
+                text(format!("{} (2)", loc.tr("Filter_All")))
+                    .font(ui_semibold())
+                    .size(9.5)
+                    .color(if preview_palette.is_dark {
+                        Color::WHITE
+                    } else {
+                        preview_palette.accent
+                    })
+            )
             .padding([3, 6])
             .width(Length::Fill)
             .style(move |_| preview_palette.count_badge_container(true)),
-            text("Active (1)")
+            text(format!("{} (1)", loc.tr("Filter_Active")))
                 .size(9.0)
                 .color(preview_palette.text_secondary),
-            text("Done (1)")
+            text(format!("{} (1)", loc.tr("Filter_Completed")))
                 .size(9.0)
                 .color(preview_palette.text_secondary),
-            text("Torrent (0)")
+            text(format!("{} (0)", loc.tr("Sidebar_Torrent")))
                 .size(9.0)
                 .color(preview_palette.text_muted),
         ]
@@ -938,7 +943,7 @@ fn tab_appearance(app: &JustDownItApp) -> Element<'_, Message> {
                         .style(
                             move |_| preview_palette.status_dot_container(preview_palette.success)
                         ),
-                    text("Done")
+                    text(loc.tr("Status_Completed"))
                         .font(ui_semibold())
                         .size(9.0)
                         .color(preview_palette.text_primary),
@@ -1526,6 +1531,70 @@ fn tab_appearance(app: &JustDownItApp) -> Element<'_, Message> {
     .width(Length::Fill)
     .style(move |_| p.card_container());
 
+    // 4b. Chart Style Customization Card (Task Manager, Smooth Wave, Histogram, Minimal, Oscilloscope)
+    let active_chart = ChartStyle::from_id(&s.chart_style);
+    let mut chart_pills = Row::new().spacing(6).align_y(Vertical::Center);
+    for &style in ChartStyle::ALL {
+        let selected = active_chart == style;
+        chart_pills = chart_pills.push(
+            button(
+                text(loc.tr(style.i18n_label_key()))
+                    .font(if selected { ui_bold() } else { ui_medium() })
+                    .size(11.5)
+                    .color(if selected {
+                        Color::WHITE
+                    } else {
+                        p.text_primary
+                    })
+                    .wrapping(iced::widget::text::Wrapping::None),
+            )
+            .padding([7, 10])
+            .style(move |_, st| p.segmented_pill_button(selected, p.accent, 7.0, st))
+            .on_press(Message::SettingsSelectChartStyle(style)),
+        );
+    }
+
+    const SAMPLE_CHART_CURVE: [f64; 32] = [
+        4.2e6, 5.1e6, 6.8e6, 8.9e6, 11.4e6, 10.2e6, 13.5e6, 16.8e6, 15.1e6, 18.4e6, 21.0e6, 19.6e6,
+        22.8e6, 24.5e6, 21.3e6, 18.7e6, 20.4e6, 25.2e6, 28.9e6, 27.1e6, 29.8e6, 31.4e6, 28.2e6,
+        26.5e6, 30.1e6, 33.0e6, 31.8e6, 29.4e6, 32.6e6, 34.2e6, 33.5e6, 35.1e6,
+    ];
+    let chart_style_card = container(
+        column![
+            row![
+                card_heading(p, IconKind::Activity, loc.tr("Appearance_Chart_Title")),
+                horizontal_space(),
+                text(loc.tr("Appearance_Chart_LivePreview"))
+                    .font(ui_medium())
+                    .size(11.0)
+                    .color(p.text_muted),
+            ]
+            .align_y(Vertical::Center),
+            h_divider(p),
+            container(chart_pills)
+                .padding(4)
+                .width(Length::Fill)
+                .style(move |_| p.segmented_track_container(10.0)),
+            text(loc.tr(active_chart.i18n_desc_key()))
+                .font(ui_regular())
+                .size(FONT_SM)
+                .color(p.accent_vivid),
+            telemetry_chart(
+                &SAMPLE_CHART_CURVE,
+                None,
+                82.0,
+                active_chart,
+                p.progress_fill,
+                with_alpha(p.card_border, 0.60),
+                p.graph_bg,
+            ),
+        ]
+        .spacing(9),
+    )
+    .padding(p.card_padding)
+    .width(Length::Fill)
+    .style(move |_| p.card_container());
+
     // 5. Transparency & OS Glass Material Studio (Win 7 Aero, Win 10 Acrylic, iOS 26 Liquid Glass, macOS Latest)
     let active_glass = GlassMaterial::from_id(Some(&s.window_backdrop));
     let mut glass_pills = Row::new().spacing(6).align_y(Vertical::Center);
@@ -1567,7 +1636,7 @@ fn tab_appearance(app: &JustDownItApp) -> Element<'_, Message> {
                 .color(p.accent_vivid),
             if cfg!(windows)
                 && active_glass != GlassMaterial::Solid
-                && !jdi_platform::os_integration::is_windows_transparency_enabled()
+                && !app.windows_transparency_enabled
             {
                 container(
                     row![
@@ -1674,6 +1743,7 @@ fn tab_appearance(app: &JustDownItApp) -> Element<'_, Message> {
         typography_card,
         layout_card,
         color_card,
+        chart_style_card,
         glass_card,
         renderer_card
     ]
@@ -3087,7 +3157,7 @@ fn tab_integrations(app: &JustDownItApp) -> Element<'_, Message> {
                 Message::SettingsToggleRemoteWeb,
             ),
             row![
-                text("Port:")
+                text(loc.tr("Settings_Int_PortLabel"))
                     .font(ui_medium())
                     .size(FONT_SM)
                     .color(p.text_secondary),
@@ -3110,10 +3180,18 @@ fn tab_integrations(app: &JustDownItApp) -> Element<'_, Message> {
             .spacing(10)
             .align_y(Vertical::Center),
             text(if s.remote_web_api_key.is_empty() {
-                "API Key: (not generated yet)".to_string()
+                format!(
+                    "{} ({})",
+                    loc.tr("Settings_Int_ApiKeyLabel"),
+                    loc.tr("Settings_Int_ApiKeyNotSet")
+                )
             } else {
                 let prefix: String = s.remote_web_api_key.chars().take(12).collect();
-                format!("API Key: {prefix}... (encrypted at rest)")
+                format!(
+                    "{} {prefix}... ({})",
+                    loc.tr("Settings_Int_ApiKeyLabel"),
+                    loc.tr("Settings_Int_EncryptedRest")
+                )
             })
             .font(mono_font(Weight::Normal))
             .size(11.5)
@@ -3133,7 +3211,7 @@ fn tab_integrations(app: &JustDownItApp) -> Element<'_, Message> {
             container(
                 column![
                     row![
-                        text("AI Agents (Stdio MCP) & Scriptable CLI (Zero Open Ports)")
+                        text(loc.tr("Settings_Int_McpStdioTitle"))
                             .font(ui_semibold())
                             .size(FONT_MD)
                             .color(p.text_primary),
@@ -3154,7 +3232,8 @@ fn tab_integrations(app: &JustDownItApp) -> Element<'_, Message> {
                     ]
                     .align_y(Vertical::Center),
                     text(format!(
-                        "Helper binary: {}   |   CLI: jdi-native-host add <url> --wait | list | pause --all | limit 2M",
+                        "{}: {}   |   CLI: jdi-native-host add <url> --wait | list | pause --all | limit 2M",
+                        loc.tr("Settings_Int_HelperBin"),
                         app.native_host_binary_path().display()
                     ))
                     .font(mono_font(Weight::Normal))
@@ -3183,7 +3262,7 @@ fn tab_integrations(app: &JustDownItApp) -> Element<'_, Message> {
                 Message::SettingsToggleDebrid,
             ),
             row![
-                text("Provider:")
+                text(loc.tr("Settings_Int_ProviderLabel"))
                     .font(ui_medium())
                     .size(FONT_SM)
                     .color(p.text_secondary),
@@ -3196,11 +3275,11 @@ fn tab_integrations(app: &JustDownItApp) -> Element<'_, Message> {
                 .padding([6, 9])
                 .size(FONT_SM)
                 .style(move |_, st| p.text_input_style(st)),
-                text("API Key:")
+                text(loc.tr("Settings_Int_ApiKeyLabel"))
                     .font(ui_medium())
                     .size(FONT_SM)
                     .color(p.text_secondary),
-                text_input("Encrypted at rest", &s.debrid_api_key)
+                text_input(loc.tr("Settings_Int_EncryptedRest"), &s.debrid_api_key)
                     .secure(true)
                     .on_input(Message::SettingsDebridKeyChanged)
                     .width(Length::Fill)
@@ -4113,7 +4192,15 @@ fn tab_updates(app: &JustDownItApp) -> Element<'_, Message> {
                     ]
                     .spacing(8)
                     .align_y(Vertical::Center),
-                    grid_speed_graph(&samples, 68.0, p.accent_vivid, p.card_border, p.graph_bg,),
+                    telemetry_chart(
+                        &samples,
+                        None,
+                        68.0,
+                        app.active_chart_style(),
+                        p.accent_vivid,
+                        p.card_border,
+                        p.graph_bg,
+                    ),
                     row![
                         container(
                             progress_bar(0.0..=100.0, pct)
@@ -4232,6 +4319,371 @@ fn tab_diagnostics(app: &JustDownItApp) -> Element<'_, Message> {
     let p = app.palette;
     let loc = &app.loc;
 
+    let is_perf = app.diagnostics_sub_tab == DiagnosticsSubTab::Performance;
+    let sub_tabs = container(
+        row![
+            button(
+                row![
+                    icon(
+                        IconKind::Activity,
+                        13.5,
+                        if is_perf {
+                            Color::WHITE
+                        } else {
+                            p.accent_vivid
+                        }
+                    ),
+                    text(loc.tr("Diag_SubTab_Performance"))
+                        .font(if is_perf { ui_bold() } else { ui_semibold() })
+                        .size(12.0)
+                        .wrapping(iced::widget::text::Wrapping::None),
+                ]
+                .spacing(6)
+                .align_y(Vertical::Center)
+            )
+            .padding([7, 16])
+            .style(move |_, st| p.segmented_pill_button(is_perf, p.accent, 7.0, st))
+            .on_press(Message::SetDiagnosticsSubTab(
+                DiagnosticsSubTab::Performance
+            )),
+            button(
+                row![
+                    icon(
+                        IconKind::Terminal,
+                        13.5,
+                        if !is_perf {
+                            Color::WHITE
+                        } else {
+                            p.text_secondary
+                        }
+                    ),
+                    text(loc.tr("Diag_SubTab_StorageLogs"))
+                        .font(if !is_perf { ui_bold() } else { ui_semibold() })
+                        .size(12.0)
+                        .wrapping(iced::widget::text::Wrapping::None),
+                ]
+                .spacing(6)
+                .align_y(Vertical::Center)
+            )
+            .padding([7, 16])
+            .style(move |_, st| p.segmented_pill_button(!is_perf, p.accent, 7.0, st))
+            .on_press(Message::SetDiagnosticsSubTab(
+                DiagnosticsSubTab::StorageLogs
+            )),
+            horizontal_space(),
+        ]
+        .spacing(4)
+        .align_y(Vertical::Center),
+    )
+    .padding(4)
+    .width(Length::Fill)
+    .style(move |_| p.segmented_track_container(10.0));
+
+    if is_perf {
+        let hw = &app.hardware_info;
+        let snap = &app.latest_resource_snap;
+        let chart_style = app.active_chart_style();
+        let portable = app.boot.paths.is_portable_mode();
+
+        let total_ram_bytes = snap.system_ram_total_bytes.max(hw.total_ram_bytes);
+        let used_ram_bytes = snap.system_ram_used_bytes;
+        let ram_pct = if total_ram_bytes > 0 {
+            (used_ram_bytes as f64 / total_ram_bytes as f64 * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        let app_ram_pct = if total_ram_bytes > 0 {
+            (snap.app_ram_bytes as f64 / total_ram_bytes as f64 * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        let cpu_clock = hw
+            .cpu_mhz
+            .map(|mhz| format!(" · {:.2} GHz", mhz as f64 / 1000.0))
+            .unwrap_or_default();
+        let renderer_name = if app.settings.enable_gpu_acceleration {
+            "GPU (wgpu)"
+        } else {
+            "CPU (tiny-skia)"
+        };
+        let storage_mode_name = if portable {
+            loc.tr("Diag_Storage_Portable")
+        } else {
+            loc.tr("Diag_Storage_UserAppData")
+        };
+
+        let spec_cell = |ic: IconKind,
+                         ic_col: Color,
+                         label: &'static str,
+                         primary: String,
+                         sub: String|
+         -> Element<'_, Message> {
+            container(
+                column![
+                    row![
+                        icon(ic, 13.0, ic_col),
+                        text(label)
+                            .font(ui_semibold())
+                            .size(11.0)
+                            .color(p.text_muted),
+                    ]
+                    .spacing(6)
+                    .align_y(Vertical::Center),
+                    text(primary)
+                        .font(ui_semibold())
+                        .size(12.5)
+                        .color(p.text_primary),
+                    text(sub).size(11.0).color(p.text_secondary),
+                ]
+                .spacing(4),
+            )
+            .padding([10, 12])
+            .width(Length::FillPortion(1))
+            .style(move |_| p.inner_card_container())
+            .into()
+        };
+
+        let hw_card = container(
+            column![
+                row![
+                    card_heading(p, IconKind::Layers, loc.tr("Diag_Perf_SysSpecTitle")),
+                    horizontal_space(),
+                    container(
+                        text(format!(
+                            "PID {}  ·  {} {}",
+                            hw.pid,
+                            loc.tr("Diag_Perf_Uptime"),
+                            format_uptime(snap.uptime_secs)
+                        ))
+                        .font(mono_font(Weight::Normal))
+                        .size(10.5)
+                        .color(p.accent_vivid)
+                    )
+                    .padding([3, 9])
+                    .style(move |_| p.badge_container(with_alpha(p.accent, 0.14), p.accent_vivid)),
+                ]
+                .align_y(Vertical::Center),
+                h_divider(p),
+                row![
+                    spec_cell(
+                        IconKind::Info,
+                        Color::from_rgb8(0x38, 0xBD, 0xF8),
+                        loc.tr("Diag_Perf_SpecOs"),
+                        hw.os_name.clone(),
+                        format!("{}  ·  {}", hw.os_version, hw.arch),
+                    ),
+                    spec_cell(
+                        IconKind::Bolt,
+                        Color::from_rgb8(0x0E, 0xA5, 0xE9),
+                        loc.tr("Diag_Perf_SpecCpu"),
+                        hw.cpu_model.clone(),
+                        format!(
+                            "{} {}{}",
+                            hw.logical_cores,
+                            loc.tr("Diag_Perf_LogicalCores"),
+                            cpu_clock
+                        ),
+                    ),
+                ]
+                .spacing(10),
+                row![
+                    spec_cell(
+                        IconKind::Activity,
+                        Color::from_rgb8(0x8B, 0x5C, 0xF6),
+                        loc.tr("Diag_Perf_SpecRam"),
+                        format_bytes(total_ram_bytes as i64),
+                        if used_ram_bytes > 0 {
+                            format!(
+                                "{}: {} ({ram_pct:.0}%)",
+                                loc.tr("Diag_Perf_RamUsed"),
+                                format_bytes(used_ram_bytes as i64)
+                            )
+                        } else {
+                            loc.tr("Diag_Perf_Sampling").to_string()
+                        },
+                    ),
+                    spec_cell(
+                        IconKind::Palette,
+                        Color::from_rgb8(0x10, 0xB9, 0x81),
+                        loc.tr("Diag_Perf_SpecGpu"),
+                        hw.gpu_name.clone(),
+                        format!(
+                            "{}: {renderer_name}  ·  {storage_mode_name}",
+                            loc.tr("Diag_Perf_Renderer")
+                        ),
+                    ),
+                ]
+                .spacing(10),
+            ]
+            .spacing(10),
+        )
+        .padding(p.card_padding)
+        .width(Length::Fill)
+        .style(move |_| p.card_container());
+
+        // Task Manager 2x2 live resource telemetry grid for JustDownIt V2
+        let cpu_samples: Vec<f64> = app.perf_cpu_history.iter().copied().collect();
+        let ram_samples: Vec<f64> = app.perf_ram_mb_history.iter().copied().collect();
+        let net_samples: Vec<f64> = app.speed_history.iter().copied().collect();
+        let disk_samples: Vec<f64> = app.perf_disk_io_history.iter().copied().collect();
+
+        let ram_max_scale = ram_samples
+            .iter()
+            .copied()
+            .fold(64.0_f64, f64::max)
+            .mul_add(1.25, 0.0);
+
+        let tm_card = |title: &'static str,
+                       big_val: String,
+                       sub_left: String,
+                       sub_right: String,
+                       line_col: Color,
+                       samples: &[f64],
+                       max_scale: Option<f64>|
+         -> Element<'_, Message> {
+            container(
+                column![
+                    row![
+                        row![
+                            container(horizontal_space())
+                                .width(Length::Fixed(8.0))
+                                .height(Length::Fixed(8.0))
+                                .style(move |_| p.status_dot_container(line_col)),
+                            text(title)
+                                .font(ui_semibold())
+                                .size(12.0)
+                                .color(p.text_primary),
+                        ]
+                        .spacing(6)
+                        .align_y(Vertical::Center),
+                        horizontal_space(),
+                        text(big_val)
+                            .font(mono_font(Weight::Bold))
+                            .size(14.0)
+                            .color(line_col),
+                    ]
+                    .align_y(Vertical::Center),
+                    telemetry_chart(
+                        samples,
+                        max_scale,
+                        92.0,
+                        chart_style,
+                        line_col,
+                        with_alpha(p.card_border, 0.60),
+                        p.graph_bg,
+                    ),
+                    row![
+                        text(sub_left).size(10.5).color(p.text_secondary),
+                        horizontal_space(),
+                        text(sub_right)
+                            .font(mono_font(Weight::Normal))
+                            .size(10.5)
+                            .color(p.text_muted),
+                    ]
+                    .align_y(Vertical::Center),
+                ]
+                .spacing(6),
+            )
+            .padding([10, 12])
+            .width(Length::FillPortion(1))
+            .style(move |_| p.inner_card_container())
+            .into()
+        };
+
+        let cpu_col = Color::from_rgb8(0x0E, 0xA5, 0xE9);
+        let ram_col = Color::from_rgb8(0x8B, 0x5C, 0xF6);
+        let net_col = Color::from_rgb8(0x10, 0xB9, 0x81);
+        let disk_col = Color::from_rgb8(0xF5, 0x9E, 0x0B);
+
+        let disk_total_bps = snap.disk_read_bps + snap.disk_write_bps;
+        let app_res_card = container(
+            column![
+                row![
+                    card_heading(p, IconKind::Activity, loc.tr("Diag_Perf_AppResTitle")),
+                    horizontal_space(),
+                    text(loc.tr("Diag_Perf_LiveInterval"))
+                        .size(11.0)
+                        .color(p.text_muted),
+                ]
+                .align_y(Vertical::Center),
+                h_divider(p),
+                row![
+                    tm_card(
+                        loc.tr("Diag_Perf_CpuCard"),
+                        format!("{:.1}%", snap.app_cpu_pct),
+                        format!(
+                            "{}: {:.1}%",
+                            loc.tr("Diag_Perf_SysCpu"),
+                            snap.system_cpu_pct
+                        ),
+                        if snap.thread_count > 0 {
+                            format!("{} {}", snap.thread_count, loc.tr("Diag_Perf_Threads"))
+                        } else {
+                            format!("{} {}", hw.logical_cores, loc.tr("Diag_Perf_LogicalCores"))
+                        },
+                        cpu_col,
+                        &cpu_samples,
+                        Some(100.0),
+                    ),
+                    tm_card(
+                        loc.tr("Diag_Perf_RamCard"),
+                        format_bytes(snap.app_ram_bytes as i64),
+                        format!("{app_ram_pct:.2}% {}", loc.tr("Diag_Perf_OfTotalRam")),
+                        format!(
+                            "{}: {}",
+                            loc.tr("Diag_Perf_CommitRam"),
+                            format_bytes(snap.app_commit_bytes as i64)
+                        ),
+                        ram_col,
+                        &ram_samples,
+                        Some(ram_max_scale),
+                    ),
+                ]
+                .spacing(10),
+                row![
+                    tm_card(
+                        loc.tr("Diag_Perf_NetCard"),
+                        format_speed(app.aggregate_speed_bps),
+                        format!(
+                            "{}: {} / {}",
+                            loc.tr("Status_TasksLabel"),
+                            app.active_count,
+                            app.downloads.len()
+                        ),
+                        format!(
+                            "{}: {}",
+                            loc.tr("Diag_Perf_Peak"),
+                            format_speed(net_samples.iter().copied().fold(0.0_f64, f64::max))
+                        ),
+                        net_col,
+                        &net_samples,
+                        None,
+                    ),
+                    tm_card(
+                        loc.tr("Diag_Perf_DiskCard"),
+                        format_speed(disk_total_bps),
+                        format!(
+                            "R: {} · W: {}",
+                            format_speed(snap.disk_read_bps),
+                            format_speed(snap.disk_write_bps)
+                        ),
+                        format!("{}: {}", loc.tr("Diag_Perf_Handles"), snap.handle_count),
+                        disk_col,
+                        &disk_samples,
+                        None,
+                    ),
+                ]
+                .spacing(10),
+            ]
+            .spacing(10),
+        )
+        .padding(p.card_padding)
+        .width(Length::Fill)
+        .style(move |_| p.card_container());
+
+        return column![sub_tabs, hw_card, app_res_card].spacing(12).into();
+    }
+
     let base_dir = app.boot.paths.base_dir().display().to_string();
     let logs_dir = app
         .boot
@@ -4249,17 +4701,19 @@ fn tab_diagnostics(app: &JustDownItApp) -> Element<'_, Message> {
             h_divider(p),
             container(
                 column![
-                    text(format!("Data Directory: {base_dir}"))
+                    text(format!("{}: {base_dir}", loc.tr("Diag_Storage_DataDir")))
                         .font(mono_font(Weight::Normal))
                         .size(11.5)
                         .color(p.text_primary),
                     text(format!(
-                        "Storage Mode: {}   |   Renderer: {}",
+                        "{}: {}   |   {}: {}",
+                        loc.tr("Diag_Storage_ModeLabel"),
                         if portable {
-                            "Portable"
+                            loc.tr("Diag_Storage_Portable")
                         } else {
-                            "User Local AppData / XDG"
+                            loc.tr("Diag_Storage_UserAppData")
                         },
+                        loc.tr("Diag_Perf_Renderer"),
                         if app.settings.enable_gpu_acceleration {
                             "GPU (wgpu)"
                         } else {
@@ -4416,7 +4870,9 @@ fn tab_diagnostics(app: &JustDownItApp) -> Element<'_, Message> {
     .width(Length::Fill)
     .style(move |_| p.card_container());
 
-    column![storage_card, activity_card].spacing(14).into()
+    column![sub_tabs, storage_card, activity_card]
+        .spacing(12)
+        .into()
 }
 
 fn tab_about(app: &JustDownItApp) -> Element<'_, Message> {
@@ -4579,14 +5035,14 @@ fn tab_about(app: &JustDownItApp) -> Element<'_, Message> {
                     IconKind::Bolt,
                     Color::from_rgb8(0x38, 0xBD, 0xF8),
                     "About_Tech1_Title",
-                    "HTTP/1.1 · HTTP/2 · Multi-IP DNS · Work-Stealing",
+                    "HTTP/1.1 · HTTP/2 · Multi-IP DNS · Work-Stealing · 48 Conns",
                     "About_Tech1_Desc",
                 ),
                 tech_card(
                     IconKind::Download,
                     Color::from_rgb8(0x34, 0xD3, 0x99),
                     "About_Tech2_Title",
-                    "Zero-Merge Positional I/O · Sparse · SQLite WAL",
+                    "Zero-Merge Positional I/O · Bounded SQLite Pool · 64B Overlap",
                     "About_Tech2_Desc",
                 ),
             ]
@@ -4596,14 +5052,14 @@ fn tab_about(app: &JustDownItApp) -> Element<'_, Message> {
                     IconKind::Film,
                     Color::from_rgb8(0xA7, 0x8B, 0xFA),
                     "About_Tech3_Title",
-                    "yt-dlp · FFmpeg 2-Pass · SponsorBlock · Zip-Slip",
+                    "yt-dlp · FFmpeg 2-Pass · Direct Audio Scanner · Bitrate Control",
                     "About_Tech3_Desc",
                 ),
                 tech_card(
                     IconKind::Magnet,
                     Color::from_rgb8(0xFB, 0xBF, 0x24),
                     "About_Tech4_Title",
-                    "librqbit · FTP/FTPS · SFTP · Remote ZIP · Debrid",
+                    "librqbit Torrent · FTP/FTPS · SFTP · Remote ZIP · Debrid",
                     "About_Tech4_Desc",
                 ),
             ]
@@ -4613,14 +5069,14 @@ fn tab_about(app: &JustDownItApp) -> Element<'_, Message> {
                     IconKind::Plug,
                     Color::from_rgb8(0x2D, 0xD4, 0xBF),
                     "About_Tech5_Title",
-                    "MV3 Extension · Loopback · Named Pipe / UDS",
+                    "MV3 Extension V2 · Audio/Video Sniffer · Named Pipe / UDS",
                     "About_Tech5_Desc",
                 ),
                 tech_card(
                     IconKind::Palette,
                     Color::from_rgb8(0xF4, 0x72, 0xB6),
                     "About_Tech6_Title",
-                    "iced 0.13 · 31 Themes · 15 OS Skins · 7 Langs",
+                    "iced 0.13 · 31 Themes · 5 Chart Styles · Noto Sans · 7 Langs",
                     "About_Tech6_Desc",
                 ),
             ]
@@ -4630,14 +5086,14 @@ fn tab_about(app: &JustDownItApp) -> Element<'_, Message> {
                     IconKind::Terminal,
                     Color::from_rgb8(0x60, 0xA5, 0xFA),
                     "About_Tech7_Title",
-                    "Axum · WebSocket · Aria2 JSON-RPC · AI MCP",
+                    "Axum · WebSocket · Aria2 JSON-RPC · Stdio/HTTP MCP",
                     "About_Tech7_Desc",
                 ),
                 tech_card(
                     IconKind::CheckCircle,
                     Color::from_rgb8(0x4A, 0xDE, 0x80),
                     "About_Tech8_Title",
-                    "EcoQoS · 5 Power Modes · SHA-256 GitHub Updater",
+                    "Task Manager Telemetry · 5 Power Modes · SHA-256 Wave Updater",
                     "About_Tech8_Desc",
                 ),
             ]
@@ -4649,19 +5105,25 @@ fn tab_about(app: &JustDownItApp) -> Element<'_, Message> {
     .width(Length::Fill)
     .style(move |_| p.card_container());
 
-    // 3. Legal & Apache-2.0 Compliance Card
+    // 2. Legal & Apache-2.0 Compliance Card (promoted above Integrated Technologies Overview)
     let legal_card = container(
         column![
             card_heading(p, IconKind::Info, loc.tr("Settings_About_LegalTitle")),
             h_divider(p),
             text(format!(
-                "Licensed under Apache License, Version 2.0  |  Copyright 2026 Longtygu  |  Terms Status: {}",
-                if accepted { "Accepted (v1.0)" } else { "Pending Acceptance" }
+                "{}  |  {}: {}",
+                loc.tr("Settings_About_LicenseLine"),
+                loc.tr("Settings_About_TermsStatus"),
+                if accepted {
+                    loc.tr("Settings_About_Accepted")
+                } else {
+                    loc.tr("Settings_About_Pending")
+                }
             ))
             .font(ui_medium())
             .size(FONT_SM)
             .color(p.text_secondary),
-            text("JustDownIt V2 is a neutral download utility (zero telemetry, no DRM circumvention). External tools (yt-dlp, FFmpeg) are downloaded optionally from official upstream releases.")
+            text(loc.tr("Settings_About_DisclaimerNote"))
                 .size(11.5)
                 .color(p.text_muted),
             row![
@@ -4706,7 +5168,7 @@ fn tab_about(app: &JustDownItApp) -> Element<'_, Message> {
     .width(Length::Fill)
     .style(move |_| p.card_container());
 
-    column![hero_card, tech_overview_card, legal_card]
+    column![hero_card, legal_card, tech_overview_card]
         .spacing(14)
         .into()
 }
